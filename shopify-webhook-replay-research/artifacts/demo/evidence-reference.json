@@ -1,0 +1,297 @@
+{
+  "researchId": "research-webhook-replay-e2e",
+  "generatedAt": "2026-12-06T16:48:37.655Z",
+  "mode": "mock",
+  "liveTwoStoreVerified": false,
+  "blockedReason": "BLOCKED: no live Shopify test-store credentials in this environment, so the two-store replay was verified against a deterministic mock Admin API only.",
+  "reports": [
+    {
+      "researchId": "research-webhook-replay-e2e",
+      "captureId": "cap_387766380bb8e51e",
+      "sourceShop": "source-shop.myshopify.com",
+      "targetShop": "target-shop.myshopify.com",
+      "dryRun": false,
+      "attestationVerified": true,
+      "verdict": {
+        "accepted": true,
+        "reason": "accepted",
+        "checks": [
+          {
+            "name": "allowlist",
+            "passed": true,
+            "detail": "both shops are allowlisted and distinct"
+          },
+          {
+            "name": "attestation",
+            "passed": true,
+            "detail": "attestation verified for this research and target shop"
+          },
+          {
+            "name": "body-sha256",
+            "passed": true,
+            "detail": "captured body matches its stored digest"
+          },
+          {
+            "name": "body-only-hmac",
+            "passed": true,
+            "detail": "HMAC over the raw body verifies; the shop-domain header is NOT part of the signed input"
+          },
+          {
+            "name": "shopify-sdk-hmac",
+            "passed": true,
+            "detail": "shopify-api accepted the delivery and reported domain=source-shop.myshopify.com from the unsigned header"
+          },
+          {
+            "name": "unsigned-domain-selects-tenant",
+            "passed": true,
+            "detail": "receiver selected the tenant from the unsigned X-Shopify-Shop-Domain header (echo assertion, not Shopify routing)"
+          }
+        ]
+      },
+      "mutations": [
+        {
+          "action": "price_change",
+          "plannedPrice": "19.99",
+          "beforePrice": "42.00",
+          "afterPrice": "19.99",
+          "verified": true,
+          "dryRun": false,
+          "auditLine": 5
+        },
+        {
+          "action": "price_restore",
+          "plannedPrice": "42.00",
+          "beforePrice": "19.99",
+          "afterPrice": "42.00",
+          "verified": true,
+          "dryRun": false,
+          "auditLine": 6
+        }
+      ],
+      "restoreVerified": true,
+      "startedAt": "2026-12-06T16:48:37.649Z",
+      "finishedAt": "2026-12-06T16:48:37.653Z",
+      "evidencePath": null
+    },
+    {
+      "researchId": "research-webhook-replay-e2e",
+      "captureId": "cap_387766380bb8e51e",
+      "sourceShop": "source-shop.myshopify.com",
+      "targetShop": "target-shop.myshopify.com",
+      "dryRun": true,
+      "attestationVerified": true,
+      "verdict": {
+        "accepted": true,
+        "reason": "accepted",
+        "checks": [
+          {
+            "name": "allowlist",
+            "passed": true,
+            "detail": "both shops are allowlisted and distinct"
+          },
+          {
+            "name": "attestation",
+            "passed": true,
+            "detail": "attestation verified for this research and target shop"
+          },
+          {
+            "name": "body-sha256",
+            "passed": true,
+            "detail": "captured body matches its stored digest"
+          },
+          {
+            "name": "body-only-hmac",
+            "passed": true,
+            "detail": "HMAC over the raw body verifies; the shop-domain header is NOT part of the signed input"
+          },
+          {
+            "name": "shopify-sdk-hmac",
+            "passed": true,
+            "detail": "shopify-api accepted the delivery and reported domain=source-shop.myshopify.com from the unsigned header"
+          },
+          {
+            "name": "unsigned-domain-selects-tenant",
+            "passed": true,
+            "detail": "receiver selected the tenant from the unsigned X-Shopify-Shop-Domain header (echo assertion, not Shopify routing)"
+          }
+        ]
+      },
+      "mutations": [
+        {
+          "action": "price_change",
+          "plannedPrice": "19.99",
+          "beforePrice": "42.00",
+          "afterPrice": "42.00",
+          "verified": true,
+          "dryRun": true,
+          "auditLine": 10
+        }
+      ],
+      "restoreVerified": false,
+      "startedAt": "2026-12-06T16:48:37.653Z",
+      "finishedAt": "2026-12-06T16:48:37.653Z",
+      "evidencePath": null
+    },
+    {
+      "researchId": "research-webhook-replay-e2e",
+      "captureId": "cap_387766380bb8e51e",
+      "sourceShop": "source-shop.myshopify.com",
+      "targetShop": "target-shop.myshopify.com",
+      "dryRun": false,
+      "attestationVerified": true,
+      "verdict": {
+        "accepted": false,
+        "reason": "rejected",
+        "checks": [
+          {
+            "name": "allowlist",
+            "passed": true,
+            "detail": "both shops are allowlisted and distinct"
+          },
+          {
+            "name": "attestation",
+            "passed": true,
+            "detail": "attestation verified for this research and target shop"
+          },
+          {
+            "name": "body-sha256",
+            "passed": false,
+            "detail": "captured body was modified after capture"
+          },
+          {
+            "name": "body-only-hmac",
+            "passed": false,
+            "detail": "HMAC over the raw body does not verify with the configured webhook secret"
+          },
+          {
+            "name": "shopify-sdk-hmac",
+            "passed": false,
+            "detail": "shopify-api rejected the delivery: invalid_hmac"
+          },
+          {
+            "name": "unsigned-domain-selects-tenant",
+            "passed": false,
+            "detail": "receiver did not report the captured header domain"
+          }
+        ]
+      },
+      "mutations": [],
+      "restoreVerified": false,
+      "startedAt": "2026-12-06T16:48:37.653Z",
+      "finishedAt": "2026-12-06T16:48:37.654Z",
+      "evidencePath": null
+    },
+    {
+      "researchId": "research-webhook-replay-e2e",
+      "captureId": "cap_387766380bb8e51e",
+      "sourceShop": "source-shop.myshopify.com",
+      "targetShop": "target-shop.myshopify.com",
+      "dryRun": false,
+      "attestationVerified": true,
+      "verdict": {
+        "accepted": false,
+        "reason": "rejected",
+        "checks": [
+          {
+            "name": "allowlist",
+            "passed": true,
+            "detail": "both shops are allowlisted and distinct"
+          },
+          {
+            "name": "attestation",
+            "passed": true,
+            "detail": "attestation verified for this research and target shop"
+          },
+          {
+            "name": "body-sha256",
+            "passed": true,
+            "detail": "captured body matches its stored digest"
+          },
+          {
+            "name": "body-only-hmac",
+            "passed": false,
+            "detail": "HMAC over the raw body does not verify with the configured webhook secret"
+          },
+          {
+            "name": "shopify-sdk-hmac",
+            "passed": false,
+            "detail": "shopify-api rejected the delivery: invalid_hmac"
+          },
+          {
+            "name": "unsigned-domain-selects-tenant",
+            "passed": false,
+            "detail": "receiver did not report the captured header domain"
+          }
+        ]
+      },
+      "mutations": [],
+      "restoreVerified": false,
+      "startedAt": "2026-12-06T16:48:37.654Z",
+      "finishedAt": "2026-12-06T16:48:37.654Z",
+      "evidencePath": null
+    },
+    {
+      "researchId": "research-webhook-replay-e2e",
+      "captureId": "cap_387766380bb8e51e",
+      "sourceShop": "source-shop.myshopify.com",
+      "targetShop": "unauthorized-shop.myshopify.com",
+      "dryRun": false,
+      "attestationVerified": false,
+      "verdict": {
+        "accepted": false,
+        "reason": "rejected",
+        "checks": [
+          {
+            "name": "allowlist",
+            "passed": false,
+            "detail": "target shop unauthorized-shop.myshopify.com is not in RESEARCH_TARGET_SHOPS"
+          },
+          {
+            "name": "attestation",
+            "passed": false,
+            "detail": "attestation does not name target shop unauthorized-shop.myshopify.com"
+          },
+          {
+            "name": "body-sha256",
+            "passed": true,
+            "detail": "captured body matches its stored digest"
+          },
+          {
+            "name": "body-only-hmac",
+            "passed": true,
+            "detail": "HMAC over the raw body verifies; the shop-domain header is NOT part of the signed input"
+          },
+          {
+            "name": "shopify-sdk-hmac",
+            "passed": true,
+            "detail": "shopify-api accepted the delivery and reported domain=source-shop.myshopify.com from the unsigned header"
+          },
+          {
+            "name": "unsigned-domain-selects-tenant",
+            "passed": true,
+            "detail": "receiver selected the tenant from the unsigned X-Shopify-Shop-Domain header (echo assertion, not Shopify routing)"
+          }
+        ]
+      },
+      "mutations": [],
+      "restoreVerified": false,
+      "startedAt": "2026-12-06T16:48:37.654Z",
+      "finishedAt": "2026-12-06T16:48:37.654Z",
+      "evidencePath": null
+    }
+  ],
+  "proves": [
+    "A delivery signed for the source shop verifies against the same webhook secret on the target app instance.",
+    "The verifying receiver takes the shop domain from the unsigned X-Shopify-Shop-Domain header.",
+    "Both our byte-exact HMAC check and Shopify's own @shopify/shopify-api validator accept the replayed body.",
+    "The scoped demo action changes one product variant price and verifies the restore by readback."
+  ],
+  "doesNotProve": [
+    "That any specific production store is affected today; this harness tests the mechanism, not a live merchant.",
+    "That an attacker can reach a shop that has not installed the app.",
+    "That Shopify currently behaves differently from the documented body-only HMAC."
+  ],
+  "auditTail": [
+    "20 audit lines written to /data/tmp/shopify-replay-e2e-RBm1eO/audit.ndjson"
+  ]
+}

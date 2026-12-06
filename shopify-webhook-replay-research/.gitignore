@@ -1,0 +1,23 @@
+node_modules/
+.env
+.env.*
+!.env.example
+# Local runtime state written by `npm start` / `npm run replay`.
+# `data/sessions.json` holds each installed shop's plaintext OAuth access token and
+# `data/attestation.json` is the signed authorization attestation: neither belongs in git.
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.key
+artifacts/demo/runtime/
+artifacts/demo/*.ndjson
+artifacts/demo/evidence-*.json
+artifacts/demo/evidence-*.json.sha256
+!artifacts/demo/README.md
+!artifacts/demo/evidence-reference.json
+!artifacts/demo/evidence-reference.json.sha256
+coverage/
+*.tsbuildinfo

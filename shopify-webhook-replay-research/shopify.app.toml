@@ -1,0 +1,29 @@
+# Installable Shopify app manifest for the research harness.
+#
+# This app is a research/test app: it is installed only on stores whose owner
+# has consented to the research. Scopes are the minimum needed to read one
+# product variant price and restore it.
+
+name = "shopify-webhook-replay-research"
+handle = "shopify-webhook-replay-research"
+client_id = "REPLACE_WITH_YOUR_APP_CLIENT_ID"
+
+application_url = "https://REPLACE_WITH_YOUR_TUNNEL_HOST"
+embedded = false
+
+[access_scopes]
+scopes = "read_products,write_products"
+
+[auth]
+redirect_urls = [
+  "https://REPLACE_WITH_YOUR_TUNNEL_HOST/auth/callback"
+]
+
+[webhooks]
+api_version = "2025-01"
+
+  # The only topic this harness captures. Product webhooks, not customer or
+  # order webhooks, because the research needs price state and nothing else.
+  [[webhooks.subscriptions]]
+  topics = [ "products/update" ]
+  uri = "https://REPLACE_WITH_YOUR_TUNNEL_HOST/webhooks/shopify"

@@ -1,0 +1,34 @@
+{
+  "name": "shopify-webhook-replay-research",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Authorized two-shop Shopify webhook HMAC/tenant-binding research harness: offline-first, dry-run by default, reversible demo actions only.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src test scripts --max-warnings 0",
+    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "start": "node --import tsx scripts/serve.ts",
+    "demo": "node --import tsx scripts/demo.ts",
+    "attest": "node --import tsx scripts/attest.ts",
+    "capture": "node --import tsx scripts/capture.ts",
+    "replay": "node --import tsx scripts/replay.ts",
+    "check": "npm run typecheck && npm run lint && npm test"
+  },
+  "dependencies": {
+    "@shopify/shopify-api": "11.13.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.17.0",
+    "@types/node": "22.10.2",
+    "eslint": "9.17.0",
+    "globals": "15.14.0",
+    "tsx": "4.19.2",
+    "typescript": "5.7.2",
+    "typescript-eslint": "8.18.1"
+  }
+}

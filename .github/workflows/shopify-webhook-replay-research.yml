@@ -1,0 +1,96 @@
+name: shopify-webhook-replay-research
+
+# CI for the authorized Shopify webhook-replay research harness.
+#
+# Scoped by path so unrelated changes to this repo do not run it, and so a
+# change to the harness always does. The harness is its own npm project with a
+# committed lockfile; no workspace-level tooling is involved.
+
+on:
+  push:
+    branches: ["research/shopify-webhook-replay", main]
+    paths:
+      - "shopify-webhook-replay-research/**"
+      - ".github/workflows/shopify-webhook-replay-research.yml"
+  pull_request:
+    paths:
+      - "shopify-webhook-replay-research/**"
+      - ".github/workflows/shopify-webhook-replay-research.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: shopify-webhook-replay-research
+
+concurrency:
+  group: shopify-webhook-replay-research-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: typecheck, lint, tests, offline proof
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: shopify-webhook-replay-research/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Tests
+        run: npm test
+
+      - name: Deterministic offline proof (writes evidence)
+        run: npm run demo
+
+      - name: Verify evidence digest
+        run: |
+          set -euo pipefail
+          latest="$(ls -1t artifacts/demo/evidence-[0-9]*.json | head -n 1)"
+          echo "evidence: ${latest}"
+          cd artifacts/demo
+          sha256sum -c "$(basename "${latest}").sha256"
+
+      - name: Assert the run does not over-claim
+        run: |
+          set -euo pipefail
+          latest="$(ls -1t artifacts/demo/evidence-[0-9]*.json | head -n 1)"
+          node -e '
+            const { readFileSync } = require("node:fs");
+            const bundle = JSON.parse(readFileSync(process.argv[1], "utf8"));
+            if (bundle.liveTwoStoreVerified !== false) {
+              throw new Error("live two-store verification must stay false until it is really run");
+            }
+            if (!/BLOCKED/.test(bundle.blockedReason ?? "")) {
+              throw new Error("evidence must state why live verification is blocked");
+            }
+            if (!bundle.reports.some((r) => r.verdict.accepted) ||
+                !bundle.reports.some((r) => !r.verdict.accepted)) {
+              throw new Error("evidence must contain both an accepted and a refused replay");
+            }
+            console.log("evidence is honest about what it proves");
+          ' "${latest}"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shopify-webhook-replay-evidence
+          path: shopify-webhook-replay-research/artifacts/demo/
+          if-no-files-found: warn
+          retention-days: 30
