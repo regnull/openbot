@@ -187,10 +187,15 @@ anything. It is a snapshot, not a claim — it says `liveTwoStoreVerified: false
 live Shopify run has happened. Fresh timestamped bundles are gitignored to stop an old
 result from being mistaken for a new one; CI uploads them as build artifacts.
 
-CI for this directory lives at `.github/workflows/shopify-webhook-replay-research.yml`
+CI for this directory is defined in `ci/shopify-webhook-replay-research.yml`
 (path-filtered on `shopify-webhook-replay-research/**`): `npm ci`, typecheck, lint, tests,
 `npm run demo`, digest verification, and a check that the evidence still says live
 verification is BLOCKED.
+
+The file is staged at `ci/` instead of `.github/workflows/` because publishing a workflow
+requires the OAuth `workflow` scope, which the contributor token lacks. A follow-up PR
+copies it verbatim to `.github/workflows/shopify-webhook-replay-research.yml`; the contents
+do not change. Until then, `npm run check` runs the same sequence locally.
 
 ## Design notes
 
