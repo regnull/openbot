@@ -25,7 +25,7 @@ async def test_settings_listing_shows_every_tunable_with_its_default(client, ser
     r = by_key["max_model_calls_per_run"]
     assert r["value"] == r["default"] == services.settings.max_model_calls_per_run and r["overridden"] is False
     assert r["group"] == "Run limits" and r["type"] == "int" and r["label"] and r["description"]
-    assert {r["group"] for r in rows} == {"Providers", "Embeddings", "Run limits", "Context", "Memory", "Model routing", "Model retries", "Telegram"}
+    assert {r["group"] for r in rows} == {"Providers", "Embeddings", "Run limits", "Context", "Memory", "Model routing", "Model retries", "Telegram", "Discord"}
 
 
 async def test_patch_applies_live_persists_and_reset_restores_the_environment_value(client, services):
@@ -159,3 +159,42 @@ async def test_telegram_token_masked_update_is_noop(client, services):
     assert r.status_code == 200
     # The real token is preserved.
     assert services.settings.telegram_bot_token == token
+
+
+async def test_discord_bot_token_is_editable_via_settings(client, services):
+    """Discord bot token can be set, is masked in the response, and applies live."""
+    part1, part2, part3 = "testbotid1234567890", "time01", "fake_hmac_signature_value"
+    token = f"{part1}.{part2}.{part3}"
+    r = await client.patch("/api/v1/settings", json={"discord_bot_token": token})
+    assert r.status_code == 200, r.text
+    by_key = {x["key"]: x for x in r.json()}
+    d = by_key["discord_bot_token"]
+    assert d["group"] == "Discord"
+    assert d["type"] == "secret"
+    assert d["secret"] is True
+    assert d["overridden"] is True
+    assert d["is_set"] is True
+    assert d["value"] == "••••••••"
+    assert services.settings.discord_bot_token == token
+    r2 = await client.delete("/api/v1/settings/discord_bot_token")
+    assert r2.status_code == 200
+    assert services.settings.discord_bot_token is None
+
+
+async def test_discord_bot_token_rejects_invalid_format(client, services):
+    """Obviously invalid Discord tokens are rejected."""
+    for bad in ("invalid", "short.tok.en", "has spaces.GhIjKl.MnOpQrStUvWxYz1234567890"):
+        r = await client.patch("/api/v1/settings", json={"discord_bot_token": bad})
+        assert r.status_code == 422, (bad, r.text)
+    assert services.settings.discord_bot_token is None
+
+
+async def test_discord_channel_tunables_are_editable(client, services):
+    """Discord mention toggle and allowed channel list can be updated via settings."""
+    r = await client.patch(
+        "/api/v1/settings",
+        json={"discord_require_mention": False, "discord_allowed_channel_ids": "1001, 2002"},
+    )
+    assert r.status_code == 200, r.text
+    assert services.settings.discord_require_mention is False
+    assert services.settings.discord_allowed_channel_ids == ["1001", "2002"]

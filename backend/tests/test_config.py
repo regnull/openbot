@@ -273,6 +273,41 @@ def test_telegram_bot_token_not_set_is_none(monkeypatch):
     assert settings.telegram_bot_token is None
 
 
+def test_discord_bot_token_valid_format(monkeypatch):
+    part1, part2, part3 = "testbotid1234567890", "time01", "fake_hmac_signature_value"
+    token = f"{part1}.{part2}.{part3}"
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", token)
+    settings = Settings(_env_file=None)
+    assert settings.discord_bot_token == token
+
+
+def test_discord_bot_token_empty_becomes_none(monkeypatch):
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "")
+    settings = Settings(_env_file=None)
+    assert settings.discord_bot_token is None
+
+
+def test_discord_bot_token_invalid_format_raises(monkeypatch):
+    import pytest
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "not-a-discord-token")
+    with pytest.raises(Exception, match="Invalid Discord bot token format"):
+        Settings(_env_file=None)
+
+
+def test_discord_channel_settings_defaults_and_csv(monkeypatch):
+    monkeypatch.delenv("DISCORD_REQUIRE_MENTION", raising=False)
+    monkeypatch.delenv("DISCORD_ALLOWED_CHANNEL_IDS", raising=False)
+    defaults = Settings(_env_file=None)
+    assert defaults.discord_require_mention is True
+    assert defaults.discord_allowed_channel_ids == []
+
+    monkeypatch.setenv("DISCORD_REQUIRE_MENTION", "false")
+    monkeypatch.setenv("DISCORD_ALLOWED_CHANNEL_IDS", "111, 222 ,333")
+    custom = Settings(_env_file=None)
+    assert custom.discord_require_mention is False
+    assert custom.discord_allowed_channel_ids == ["111", "222", "333"]
+
+
 def test_an_existing_key_in_the_old_default_location_is_carried_over(monkeypatch, tmp_path):
     """Moving the default must not mint a new key: secrets stored with the old one would be unreadable."""
     monkeypatch.chdir(tmp_path)

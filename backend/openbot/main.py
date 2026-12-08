@@ -29,6 +29,7 @@ from openbot.api import (
     threads,
     tools,
 )
+from openbot.api import discord as discord_api
 from openbot.api import mcp as mcp_api
 from openbot.api import models as models_api
 from openbot.api import settings as settings_api
@@ -160,9 +161,25 @@ async def start_background(services: Services) -> None:
             services._telegram_poller = poller
         else:
             log.info("Telegram webhook transport selected; long-poller not started")
+    # Start the Discord delivery listener and Gateway client if a bot token is configured.
+    if services.settings.discord_bot_token:
+        from openbot.channels.discord import DiscordDeliveryListener, DiscordGatewayClient
+        discord_listener = DiscordDeliveryListener(services)
+        await discord_listener.start()
+        services._discord_listener = discord_listener
+        discord_gateway = DiscordGatewayClient(services)
+        await discord_gateway.start()
+        services._discord_gateway = discord_gateway
 
 
 async def stop_background(services: Services) -> None:
+    # Stop the Discord gateway and delivery listener (before actors, so no new events enter).
+    discord_gateway = services._discord_gateway
+    if discord_gateway is not None:
+        await discord_gateway.stop()
+    discord_listener = services._discord_listener
+    if discord_listener is not None:
+        await discord_listener.stop()
     # Stop the Telegram long-poller (before actors, so no new updates enter).
     poller = services._telegram_poller
     if poller is not None:
@@ -314,7 +331,7 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
     api = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_key)])
     for r in (actors.router, bots.router, threads.router, messages.router, inbox.router, runs.router, tools.router,
               providers.router, models_api.router, events.router, settings_api.router, mcp_api.router, setup_api.router,
-              workspace_api.router, activity_api.router, scheduled.router):
+              workspace_api.router, activity_api.router, scheduled.router, discord_api.router):
         api.include_router(r)
     app.include_router(public)
     app.include_router(api)
