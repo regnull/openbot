@@ -11,6 +11,8 @@ from sqlalchemy.engine import make_url
 LOCAL_PUBLIC_URL = "http://127.0.0.1:8000"
 # Shared regex for validating Telegram Bot API tokens (format: <bot_id>:<token>).
 TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{30,}$")
+# Shared regex for validating Discord Bot tokens (format: <base64_id>.<timestamp>.<hmac>).
+DISCORD_TOKEN_RE = re.compile(r"^[A-Za-z0-9_=-]{10,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{16,}$")
 
 
 class Settings(BaseSettings):
@@ -120,6 +122,11 @@ class Settings(BaseSettings):
     telegram_webhook_secret: str | None = None
     telegram_transport: str = "long_polling"  # "long_polling" or "webhook"
 
+    # Discord channel
+    discord_bot_token: str | None = None
+    discord_require_mention: bool = True
+    discord_allowed_channel_ids: Annotated[list[str], NoDecode] = []
+
     # Run run_shell commands as this user (name or uid), with a minimal environment instead of the
     # server's. Meant for the Docker setup (compose.yaml), where the backend runs as root and its
     # keys, database and secret.key stay out of the shell's reach. Env only on purpose, so a bot
@@ -180,7 +187,13 @@ class Settings(BaseSettings):
                 values["PUBLIC_URL"] = deployment
         return values
 
-    @field_validator("cors_origins", "webhook_retry_delays", "openrouter_provider_order", mode="before")
+    @field_validator(
+        "cors_origins",
+        "webhook_retry_delays",
+        "openrouter_provider_order",
+        "discord_allowed_channel_ids",
+        mode="before",
+    )
     @classmethod
     def _split_csv(cls, v):
         if isinstance(v, str):
@@ -234,6 +247,17 @@ class Settings(BaseSettings):
                 "Invalid Telegram bot token format. Expected '{bot_id}:{token}' (e.g. 123456:ABC-DEF...)."
             )
         return v
+
+    @field_validator("discord_bot_token", mode="before")
+    @classmethod
+    def _validate_discord_bot_token(cls, v):
+        if v == "":
+            return None
+        if v is not None and not DISCORD_TOKEN_RE.match(str(v).strip()):
+            raise ValueError(
+                "Invalid Discord bot token format. Expected three dot-separated segments."
+            )
+        return str(v).strip() if v is not None else None
 
     @field_validator("shell_user", mode="before")
     @classmethod

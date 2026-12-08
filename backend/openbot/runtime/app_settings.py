@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from openbot.config import TELEGRAM_TOKEN_RE, Settings
+from openbot.config import DISCORD_TOKEN_RE, TELEGRAM_TOKEN_RE, Settings
 from openbot.db.models import AppSetting, utcnow
 
 log = logging.getLogger(__name__)
@@ -110,6 +110,13 @@ TUNABLES: dict[str, Tunable] = {
         "Shared secret for X-Telegram-Bot-Api-Secret-Token header validation.", secret=True),
     "telegram_transport": Tunable("Telegram", "Transport mode",
         "long_polling (default, no public URL needed) or webhook (requires public URL and webhook setup)."),
+    # --- Discord ---------------------------------------------------------------------------------------------
+    "discord_bot_token": Tunable("Discord", "Bot token",
+        "Discord bot token from the Discord Developer Portal. Overrides the DISCORD_BOT_TOKEN env var.", secret=True),
+    "discord_require_mention": Tunable("Discord", "Require mention in server channels",
+        "When enabled, the bot responds in guild channels only when @mentioned or replied to. Direct messages always respond."),
+    "discord_allowed_channel_ids": Tunable("Discord", "Allowed channel IDs",
+        "Comma-separated Discord channel IDs where the bot will respond. Leave empty to allow all accessible channels and DMs."),
     # --- Model retries ---------------------------------------------------------------------------------------
     "model_retry_max_attempts": Tunable("Model retries", "Max model-call attempts",
         "Times a model call may be attempted when it fails with a transient upstream provider error "
@@ -180,6 +187,10 @@ def coerce(key: str, value: Any) -> Any:
     if key == "telegram_bot_token" and value is not None and not TELEGRAM_TOKEN_RE.match(str(value)):
         raise ValueError(
             "Invalid Telegram bot token format. Expected '{bot_id}:{token}' (e.g. 123456:ABC-DEF...)."
+        )
+    if key == "discord_bot_token" and value is not None and not DISCORD_TOKEN_RE.match(str(value)):
+        raise ValueError(
+            "Invalid Discord bot token format. Expected three dot-separated segments."
         )
     return value
 
