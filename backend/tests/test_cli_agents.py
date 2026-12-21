@@ -115,6 +115,53 @@ def script(home: Path, *steps: dict) -> None:
     (home / "script.json").write_text(json.dumps(list(steps)), encoding="utf-8")
 
 
+@pytest.fixture
+def fake_opencode(tmp_path, monkeypatch):
+    """An `opencode` executable that runs tests/fake_opencode.py with this interpreter."""
+    home = tmp_path / "fake_opencode"
+    home.mkdir()
+    script_file = Path(__file__).parent / "fake_opencode.py"
+    if sys.platform == "win32":
+        exe = home / "opencode.cmd"
+        exe.write_text(f'@"{sys.executable}" "{script_file}" %*\r\n', encoding="utf-8")
+    else:
+        exe = home / "opencode"
+        exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script_file}" "$@"\n', encoding="utf-8")
+        exe.chmod(0o755)
+    monkeypatch.setenv("FAKE_OPENCODE_DIR", str(home))
+    return home, exe
+
+
+def test_opencode_end_to_end_sends_the_system_prompt_and_the_permissions(settings, fake_opencode, tmp_path, monkeypatch):
+    """The parser tests never see argv/stdin, so they cannot show that the system prompt reaches the
+    CLI. This drives the adapter through the real base.run_turn with a fake executable that records
+    both, which is the check that was missing: the bot's instructions must be in what the CLI reads."""
+    from openbot.runtime.cli_agents.base import child_env, run_turn
+
+    home, exe = fake_opencode
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    script(home, {"lines": OPENCODE_TURN})
+    sent: list[str] = []
+    result = None
+    monkeypatch.setenv("OPENCODE_PERMISSION", "{}")     # must be overwritten by turn_env
+
+    async def main():
+        nonlocal result
+        result = await run_turn(OPENCODE, str(exe), cwd=str(cwd), env=child_env(), system_prompt="SYS_MARKER_XYZ",
+                                full_prompt="please build it", resume=None, model="", model_settings={},
+                                timeout=30, on_event=lambda kind, payload: sent.append(kind) or asyncio.sleep(0))
+
+    asyncio.run(main())
+    calls = [json.loads(line) for line in (home / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1
+    assert calls[0]["argv"] == ["run", "--format", "json"]
+    assert "SYS_MARKER_XYZ" in calls[0]["stdin"] and "please build it" in calls[0]["stdin"]
+    assert json.loads(calls[0]["permissions"])["external_directory"] == "deny"
+    assert result is not None and result.text == "DONE" and result.session_id == OPENCODE_SESSION
+    assert sent[:2] == ["session", "tool_call"]
+
+
 def calls(home: Path) -> list[dict]:
     f = home / "calls.jsonl"
     return [json.loads(line) for line in f.read_text(encoding="utf-8").splitlines()] if f.exists() else []
@@ -803,9 +850,11 @@ def test_settings_default_timeout(settings):
 HERMES = ADAPTERS["hermes"]
 OPENCODE = ADAPTERS["opencode"]
 HERMES_TURN = (FIXTURES / "hermes_turn.jsonl").read_text(encoding="utf-8").splitlines()
+# An anonymized capture of `opencode run --format json` (1.19.3): three steps, a glob and a read tool
+# call, and the reply. _build_opencode_fixture.py in the same directory rebuilds it from a capture.
 OPENCODE_TURN = (FIXTURES / "opencode_turn.jsonl").read_text(encoding="utf-8").splitlines()
 HERMES_SESSION = "local-f8a2486360628ec24a6bd3cc163cab1b48f1d40ada43388761337f1900caeb59"
-OPENCODE_SESSION = "ses_e781de948ffeGNRK4O3BZJgy62"
+OPENCODE_SESSION = "ses_1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d"
 
 
 def test_hermes_and_opencode_are_registered_with_their_install_hints():
@@ -879,6 +928,13 @@ def test_opencode_argv_formats_passes_session_and_model_and_nothing_privileged()
                                                "--session", OPENCODE_SESSION]
 
 
+def test_opencode_prefixes_the_system_prompt_onto_the_stdin_prompt():
+    # OpenCode has no system-prompt flag: without this the bot's instructions never reach the model.
+    assert OPENCODE.combine("please build it", "You are working for thread t.\n") == \
+        "You are working for thread t.\n\nplease build it"
+    assert OPENCODE.combine("please build it", "") == "please build it"
+
+
 @pytest.mark.parametrize("permission", [READ_ONLY, EDIT])
 def test_opencode_permissions_allow_reads_and_never_run_commands_or_reach_the_wider_web(permission):
     env = OPENCODE.turn_env(Turn(system_prompt_file="", session_id=None, model="", permission=permission))
@@ -887,35 +943,85 @@ def test_opencode_permissions_allow_reads_and_never_run_commands_or_reach_the_wi
     assert perms["edit"] == ("allow" if permission == EDIT else "deny")
     assert {k: perms[k] for k in ("bash", "task", "webfetch", "websearch", "skill")} == dict.fromkeys(
         ("bash", "task", "webfetch", "websearch", "skill"), "deny")
+    # external_directory "allow" let a read-only bot return the contents of any file on the host
+    # (verified against opencode 1.19.3); both levels stay inside the working directory.
+    assert perms["external_directory"] == "deny"
 
 
 def test_opencode_parser_turns_the_recorded_stream_into_run_actions():
     p = OPENCODE.parser()
     actions = [a for line in OPENCODE_TURN for a in p.feed(json.loads(line))]
-    assert [k for k, _ in actions] == ["session", "tool_call", "tool_result", "text"]
+    assert [k for k, _ in actions] == ["session", "tool_call", "tool_result", "tool_call", "tool_result", "text"]
     assert p.session_id == OPENCODE_SESSION
-    assert actions[1][1]["name"] == "glob" and actions[1][1]["args"]["pattern"] == "*"
+    # The call id is `part.callID` (`call_...`); `part.id` is the `prt_...` part id.
+    assert actions[1][1]["name"] == "glob" and actions[1][1]["args"]["pattern"] == "*.txt"
+    assert actions[1][1]["id"] == "call_00000000"
     assert actions[2][1]["status"] == "success" and actions[2][1]["tool_call_id"] == actions[1][1]["id"]
+    assert actions[3][1]["name"] == "read" and actions[3][1]["id"] == "call_00000001"
+    assert actions[4][1]["tool_call_id"] == actions[3][1]["id"] and "alpha line" in actions[4][1]["content"]
     result = p.finish(exit_code=0, stderr="", resumed=False, baseline=None)
-    assert result.text.endswith("done") and result.session_id == OPENCODE_SESSION
-    assert result.usage == {"prompt_tokens": 167981 + 1280, "completion_tokens": 43 + 27, "cache_read_tokens": 1280,
-                            "cache_write_tokens": 0, "reasoning_tokens": 27, "total_tokens": 167981 + 1280 + 70,
-                            "model_calls": 2, "cost_usd": 0.0}
+    assert result.text == "DONE" and result.session_id == OPENCODE_SESSION
+    # The three steps' own tokens, summed: 72+35+70 input, 3644+3715+3749 cache reads, 61+48+50 output.
+    assert result.usage == {"prompt_tokens": 177 + 11108, "completion_tokens": 159, "cache_read_tokens": 11108,
+                            "cache_write_tokens": 0, "reasoning_tokens": 0, "total_tokens": 3777 + 3798 + 3869,
+                            "model_calls": 3, "cost_usd": 0.0}
+
+
+def test_opencode_multi_step_usage_matches_the_clis_own_session_total():
+    """Each `step_finish` carries only that step's tokens (no accumulation), so the run's usage is their
+    sum — which is exactly what `opencode export <sessionID>` reports for the session. A single step's
+    number (or its `total`, which covers that step alone) would undercount a multi-step run."""
+    p = OPENCODE.parser()
+    for line in OPENCODE_TURN:
+        p.feed(json.loads(line))
+    usage = p.finish(exit_code=0, stderr="", resumed=False, baseline=None).usage
+    steps = [json.loads(line)["part"]["tokens"] for line in OPENCODE_TURN if json.loads(line)["type"] == "step_finish"]
+    assert len(steps) == 3
+    assert usage["prompt_tokens"] == sum(t["input"] + t["cache"]["read"] for t in steps) == 11285
+    assert usage["completion_tokens"] == sum(t["output"] for t in steps) == 159
+    assert usage["cache_read_tokens"] == sum(t["cache"]["read"] for t in steps) == 11108
+    # The last step alone reports 3869 total: it is not the run's total.
+    assert steps[-1]["total"] == 3869 and usage["total_tokens"] == 11444
 
 
 def test_opencode_a_pending_call_only_reports_its_result_once():
     p = OPENCODE.parser()
     p.feed({"type": "tool_use", "timestamp": 1, "sessionID": OPENCODE_SESSION,
-            "part": {"type": "tool", "id": "c1", "tool": "edit", "state": {"status": "pending", "input": {}}}})
+            "part": {"type": "tool", "callID": "call_1", "tool": "edit", "state": {"status": "pending", "input": {}}}})
     out = p.feed({"type": "tool_use", "timestamp": 2, "sessionID": OPENCODE_SESSION,
-                  "part": {"type": "tool", "id": "c1", "tool": "edit",
+                  "part": {"type": "tool", "callID": "call_1", "tool": "edit",
                            "state": {"status": "completed", "input": {}, "output": "ok"}}})
     assert [k for k, _ in out] == ["tool_result"] and out[0][1]["content"] == "ok"
 
 
+def test_opencode_a_refused_tool_call_reports_the_denial_not_an_empty_result():
+    # A permission denial carries no `output`; the reason lives in `state.error`.
+    p = OPENCODE.parser()
+    out = p.feed({"type": "tool_use", "timestamp": 1, "sessionID": OPENCODE_SESSION,
+                  "part": {"type": "tool", "callID": "call_2", "tool": "read",
+                           "state": {"status": "error", "input": {"filePath": "/etc/passwd"},
+                                     "error": "The user has specified a rule which prevents you from using this tool"}}})
+    assert [k for k, _ in out] == ["session", "tool_call", "tool_result"]
+    assert out[2][1]["status"] == "error" and "prevents you" in out[2][1]["content"]
+
+
 def test_opencode_an_error_stream_fails_the_run():
+    # The real envelope (1.19.3): the message is nested at error.data.message.
     p = OPENCODE.parser()
     p.feed({"type": "error", "timestamp": 1, "sessionID": "",
-            "error": {"type": "unknown", "message": 'Expected a string starting with "ses"'}})
-    with pytest.raises(base.CliAgentError, match='starting with "ses"'):
+            "error": {"name": "UnknownError", "data": {"message": "Unexpected server error.",
+                                                       "ref": "err_3518ed3d"}}})
+    with pytest.raises(base.CliAgentError, match="Unexpected server error"):
         p.finish(exit_code=1, stderr="", resumed=True, baseline=None)
+
+
+def test_opencode_an_error_event_fails_even_a_zero_exit():
+    # `opencode run` exits 1 on this, but the event alone must fail the run: a stream with an error is
+    # never a success, whatever the exit code says.
+    p = OPENCODE.parser()
+    p.feed({"type": "text", "timestamp": 1, "sessionID": OPENCODE_SESSION,
+            "part": {"type": "text", "text": "partial answer"}})
+    p.feed({"type": "error", "timestamp": 2, "sessionID": OPENCODE_SESSION,
+            "error": {"name": "UnknownError", "data": {"message": "unknown provider for model X"}}})
+    with pytest.raises(base.CliAgentError, match="unknown provider for model X"):
+        p.finish(exit_code=0, stderr="", resumed=False, baseline=None)
