@@ -113,7 +113,7 @@ TUNABLES: dict[str, Tunable] = {
     # --- Discord -------------------------------------------------------------------------------------------
     "discord_bot_token": Tunable("Discord", "Bot token",
         "Discord bot token. Overrides the DISCORD_BOT_TOKEN env var. The gateway transport needs the "
-        "Message Content intent enabled on the bot.", secret=True),
+        "DIRECT_MESSAGES intent; DM content arrives without the privileged MESSAGE_CONTENT intent.", secret=True),
     # --- Slack ---------------------------------------------------------------------------------------------
     "slack_bot_token": Tunable("Slack", "Bot token",
         "Slack bot token (xoxb-…), posts and reads DMs. Overrides the SLACK_BOT_TOKEN env var.", secret=True),

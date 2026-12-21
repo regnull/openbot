@@ -398,7 +398,8 @@ async def test_socket_mode_frame_processes_dm_and_command(services):
     try:
         frame = json.dumps({
             "type": "events_api",
-            "id": "env-1",
+            "envelope_id": "env-1",
+            "accepts_response_payload": False,
             "payload": {
                 "type": "event_callback",
                 "event": _dm_event_payload("/start", channel="D30000001"),
@@ -406,8 +407,10 @@ async def test_socket_mode_frame_processes_dm_and_command(services):
         })
         await client._handle_frame(frame)
 
-        acks = [m for m in client._ws.sent if m.get("id") == "env-1"]  # type: ignore[union-attr]
-        assert acks and acks[0]["type"] == "ack"
+        # Documented ack shape: the envelope id is echoed back as ``envelope_id``.
+        acks = [m for m in client._ws.sent if m.get("envelope_id") == "env-1"]  # type: ignore[union-attr]
+        assert len(acks) == 1
+        assert acks[0] == {"envelope_id": "env-1"}
         assert len(delivered) == 1
         assert delivered[0][0] == "D30000001"
         assert "Welcome" in delivered[0][1]
@@ -415,7 +418,7 @@ async def test_socket_mode_frame_processes_dm_and_command(services):
         # A regular DM frame posts to a thread and returns without direct delivery.
         frame2 = json.dumps({
             "type": "events_api",
-            "id": "env-2",
+            "envelope_id": "env-2",
             "payload": {
                 "type": "event_callback",
                 "event": _dm_event_payload("hi", channel="D30000002"),
@@ -423,6 +426,7 @@ async def test_socket_mode_frame_processes_dm_and_command(services):
         })
         await client._handle_frame(frame2)
         assert len(delivered) == 1
+        assert {"envelope_id": "env-2"} in client._ws.sent  # type: ignore[union-attr]
 
         async with services.session_factory() as session:
             thread = (
@@ -444,7 +448,7 @@ async def test_socket_mode_skips_reannounced_message(services):
     event = _dm_event_payload("Hello there", channel="D30000003")
     event["ts"] = "1700000999.000200"  # re-announcement bumps ts
     frame = json.dumps({
-        "type": "events_api", "id": "env-3",
+        "type": "events_api", "envelope_id": "env-3",
         "payload": {"type": "event_callback", "event": event},
     })
     await client._handle_frame(frame)
@@ -463,7 +467,16 @@ async def test_socket_mode_pings_are_acked(services):
     client = SlackSocketModeClient(services)
     client._ws = _FakeSocket()
     await client._handle_frame(json.dumps({"type": "ping", "id": "env-p"}))
-    assert client._ws.sent[-1] == {"type": "pong", "id": "env-p"}  # type: ignore[union-attr]
+    assert client._ws.sent[-1] == {"type": "pong"}  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_socket_mode_hello_is_not_acked(services):
+    """The ``hello`` handshake frame has no envelope id, so nothing is sent back."""
+    client = SlackSocketModeClient(services)
+    client._ws = _FakeSocket()
+    await client._handle_frame(json.dumps({"type": "hello", "num_connections": 1}))
+    assert client._ws.sent == []  # type: ignore[union-attr]
 
 
 # ---------------------------------------------------------------------------

@@ -325,8 +325,9 @@ class SlackSocketModeClient:
         - ``start()`` creates the background connection task.
         - ``stop()`` cancels it gracefully.
 
-    Each frame is acknowledged with its envelope id (Socket Mode redelivers
-    anything not acked). On any drop the client re-runs ``apps.connections.open``
+    Each event envelope is acknowledged by echoing its ``envelope_id`` (Socket
+    Mode redelivers anything not acked); ping frames are answered with a
+    ``pong``. On any drop the client re-runs ``apps.connections.open``
     and reconnects with exponential back-off.
     """
 
@@ -405,13 +406,26 @@ class SlackSocketModeClient:
             return
 
         payload = frame.get("payload") or {}
-        ack = {"type": "pong"} if frame.get("type") == "ping" else {"type": "ack"}
-        if frame.get("id"):
-            ack["id"] = frame["id"]
-        try:
-            await self._ws.send(json.dumps(ack))  # type: ignore[union-attr]
-        except Exception as exc:  # noqa: BLE001 - an unacked frame is redelivered by Slack
-            log.warning("Slack Socket Mode ack failed for envelope %s: %s", frame.get("id"), exc)
+        # Socket Mode ping frames ("type": "ping") expect a "pong" back. Every
+        # other envelope must be acknowledged with its ``envelope_id`` echoed in
+        # the response, exactly as Slack documents; anything not acked is
+        # redelivered. See https://docs.slack.dev/apis/events-api/using-socket-mode
+        if frame.get("type") == "ping":
+            ack: dict = {"type": "pong"}
+        else:
+            ack = {}
+            envelope_id = frame.get("envelope_id")
+            if envelope_id:
+                ack["envelope_id"] = envelope_id
+        if ack:
+            try:
+                await self._ws.send(json.dumps(ack))  # type: ignore[union-attr]
+            except Exception as exc:  # noqa: BLE001 - an unacked frame is redelivered by Slack
+                log.warning(
+                    "Slack Socket Mode ack failed for envelope %s: %s",
+                    frame.get("envelope_id"),
+                    exc,
+                )
 
         if frame.get("type") != "events_api" or payload.get("type") != "event_callback":
             return

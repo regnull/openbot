@@ -12,7 +12,10 @@ Transport:
 
 Usage (gateway):
     1. Create a Discord application at https://discord.com/developers/applications
-       and add a Bot to it. Enable the Message Content intent.
+       and add a Bot to it. The adapter identifies with the ``DIRECT_MESSAGES``
+       intent only: message content in DMs with the app is exempt from the
+       privileged ``MESSAGE_CONTENT`` intent, so no privileged intent needs to be
+       enabled in the Developer Portal.
     2. Invite the bot with the ``bot`` scope; users message it directly.
     3. Set DISCORD_BOT_TOKEN in your .env file (or the settings page).
     4. The adapter connects to the gateway automatically on server startup.
@@ -54,10 +57,12 @@ DISCORD_PREFIX = "discord:"
 DISCORD_THREAD_KIND = "chat"
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
-# Gateway v10; intents value 1 << 12 (Message Content), the only intent this
-# adapter needs to read DM text.
+# Gateway v10; intents value 1 << 12 (DIRECT_MESSAGES) is the only intent this
+# adapter needs to receive DM messages. The privileged MESSAGE_CONTENT intent
+# (1 << 15) is deliberately NOT requested: content in DMs with the app is one of
+# the documented exceptions that arrive without it.
 DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
-DISCORD_MESSAGE_CONTENT_INTENT = 1 << 12
+DISCORD_DIRECT_MESSAGES_INTENT = 1 << 12
 
 # Gateway opcodes (https://discord.com/developers/docs/topics/opcodes-and-status-codes#gateway)
 OP_DISPATCH = 0
@@ -85,8 +90,8 @@ def parse_discord_message(data: dict) -> DiscordMessage | None:
     Only DMs (channels without a ``guild_id``) are accepted; guild messages are
     ignored so the bot never answers in shared servers.
     """
-    channel = data.get("channel") or {}
-    if data.get("guild_id") is not None or channel.get("type") != 1:
+    if data.get("guild_id") is not None:
+        # A message in a guild channel: the bot must never answer in shared servers.
         return None
 
     author = data.get("author") or {}
@@ -97,7 +102,7 @@ def parse_discord_message(data: dict) -> DiscordMessage | None:
         # Never reply to ourselves or other bots: that is a reply loop.
         return None
 
-    channel_id = data.get("channel_id") or channel.get("id")
+    channel_id = data.get("channel_id")
     author_id = author.get("id")
     if not channel_id or not author_id:
         return None
@@ -314,7 +319,8 @@ class DiscordGatewayClient:
 
     The client identifies with the bot token, answers heartbeats on the
     interval the gateway asks for, and reconnects with exponential back-off on
-    any drop. Requires the Message Content intent to be enabled on the bot.
+    any drop. Identifies with the ``DIRECT_MESSAGES`` intent only; DM content
+    needs no privileged ``MESSAGE_CONTENT`` intent.
     """
 
     def __init__(self, services: Services) -> None:
@@ -382,7 +388,7 @@ class DiscordGatewayClient:
                 "op": OP_IDENTIFY,
                 "d": {
                     "token": bot_token,
-                    "intents": DISCORD_MESSAGE_CONTENT_INTENT,
+                    "intents": DISCORD_DIRECT_MESSAGES_INTENT,
                     "properties": {"os": "linux", "browser": "openbot", "device": "openbot"},
                 },
             }

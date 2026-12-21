@@ -18,6 +18,7 @@ import json
 import pytest
 
 from openbot.channels.discord import (
+    DISCORD_DIRECT_MESSAGES_INTENT,
     DiscordDeliveryListener,
     DiscordGatewayClient,
     DiscordMessage,
@@ -38,17 +39,25 @@ from openbot.db.models import Thread
 
 def _dm_event_payload(content: str = "Hello bot", channel_id: str = "900000000000000001",
                       author_id: str = "111111111111111111", username: str = "alice",
-                      bot: bool = False, guild: bool = False) -> dict:
-    """A raw Discord MESSAGE_CREATE `d` payload shaped like the gateway sends it."""
+                      bot: bool = False, guild: bool = False,
+                      channel_type: int = 1) -> dict:
+    """A raw Discord MESSAGE_CREATE `d` payload shaped like the gateway sends it.
+
+    Documented shape (https://docs.discord.com/developers/events/gateway-events#message-create):
+    the inner payload is a message object plus the extra fields ``guild_id?``,
+    ``member?``, ``mentions`` and ``channel_type?``. There is no nested
+    ``channel`` object — a DM is a message without ``guild_id``.
+    """
     data = {
         "id": "500000000000000001",
         "channel_id": channel_id,
+        "channel_type": channel_type,
         "author": {"id": author_id, "username": username, "bot": bot},
         "content": content,
-        "channel": {"id": channel_id, "type": 1 if not guild else 0},
     }
     if guild:
         data["guild_id"] = "700000000000000001"
+        data["channel_type"] = 0
     return data
 
 
@@ -88,6 +97,37 @@ class TestParseDiscordMessage:
     def test_missing_author_returns_none(self):
         data = _dm_event_payload()
         del data["author"]
+        assert parse_discord_message(data) is None
+
+    def test_documented_dm_shape_without_nested_channel(self):
+        """Regression: a real MESSAGE_CREATE has no ``channel`` object.
+
+        The DM predicate must key off the absence of ``guild_id``, not a nested
+        ``data["channel"]["type"]`` that never exists on the wire — otherwise
+        every real DM is dropped.
+        """
+        data = {
+            "id": "500000000000000002",
+            "channel_id": "900000000000000002",
+            "channel_type": 1,  # DM channel type, a top-level extra field
+            "author": {"id": "111111111111111112", "username": "bob", "bot": False},
+            "content": "hello from a real DM",
+        }
+        message = parse_discord_message(data)
+        assert message is not None
+        assert message.channel_id == "900000000000000002"
+        assert message.content == "hello from a real DM"
+
+    def test_guild_message_with_channel_type_zero_returns_none(self):
+        """A guild message carries ``guild_id`` and channel_type 0."""
+        data = _dm_event_payload(guild=True)
+        assert data["guild_id"] == "700000000000000001"
+        assert data["channel_type"] == 0
+        assert parse_discord_message(data) is None
+
+    def test_missing_channel_id_returns_none(self):
+        data = _dm_event_payload()
+        del data["channel_id"]
         assert parse_discord_message(data) is None
 
 
@@ -416,6 +456,37 @@ async def test_gateway_ignores_non_message_frames(services):
     await client._handle_frame(json.dumps({"op": 0, "s": 9, "t": "READY", "d": {}}))
     await client._handle_frame("not json")
     assert client._seq == 9
+
+
+@pytest.mark.asyncio
+async def test_gateway_drops_guild_message_create(services):
+    """A MESSAGE_CREATE carrying guild_id must never reach the pipeline."""
+    client = DiscordGatewayClient(services)
+    delivered: list[tuple[str, str]] = []
+
+    async def mock_deliver(services, channel_id, text):
+        delivered.append((channel_id, text))
+        return True
+
+    import openbot.channels.discord as dc_mod
+    original = dc_mod.deliver_to_discord
+    dc_mod.deliver_to_discord = mock_deliver
+    try:
+        frame = json.dumps({
+            "op": 0, "s": 11, "t": "MESSAGE_CREATE",
+            "d": _dm_event_payload("/start", channel_id="900000000000000070", guild=True),
+        })
+        await client._handle_frame(frame)
+        assert delivered == []
+    finally:
+        dc_mod.deliver_to_discord = original
+
+
+def test_identify_intent_is_direct_messages_not_message_content():
+    """The adapter must ask for DIRECT_MESSAGES (1 << 12), never the privileged
+    MESSAGE_CONTENT intent (1 << 15)."""
+    assert DISCORD_DIRECT_MESSAGES_INTENT == 1 << 12
+    assert DISCORD_DIRECT_MESSAGES_INTENT & (1 << 15) == 0
 
 
 # ---------------------------------------------------------------------------
