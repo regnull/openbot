@@ -415,11 +415,10 @@ def get_time() -> str:
 A bot can run its turns through a coding agent CLI installed on the machine instead of an
 OpenBot-managed model, so it uses the login you already set up for that CLI. The bot still lives in
 threads, streams into the run card, hands off with `@mentions` and can be stopped like any other.
-Claude Code is supported; other CLIs can be added as adapters (`backend/openbot/runtime/cli_agents`).
-
-Install the CLI and log in once in a terminal. The bot editor then offers Claude Code as a provider,
-with the model and access level below, and shows where it found the CLI, its version and whether it
-is logged in (as `claude auth status` reports it). The same through the API:
+Claude Code, Hermes and OpenCode are supported; other CLIs can be added as adapters
+(`backend/openbot/runtime/cli_agents`). Install the CLI and log in once in a terminal. The bot editor
+then offers each of them as a provider, with the model and access level below, and shows where it
+found the CLI, its version and whether it is logged in. The same through the API:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/v1/bots -H 'Content-Type: application/json' -d '{
@@ -435,8 +434,14 @@ curl -X POST http://127.0.0.1:8000/api/v1/bots -H 'Content-Type: application/jso
   Claude settings, allow rules, hooks and MCP servers are not loaded, nor the directory's. There is
   no level that turns the CLI's permission checks off. A bot that has to run tests needs another
   bot with `run_shell` to do that for it.
+  Hermes and OpenCode get the same two levels mapped onto their own permission names: both allow
+  reading inside the working directory, `edit` adds writing there, and neither ever allows a command,
+  a sub-agent, a web fetch or a path outside the working directory — not even at `edit`.
 - `model_settings.timeout_seconds` overrides `CLI_AGENT_TIMEOUT` for this bot.
 - The CLI runs in the thread's working directory. Follow-up turns in a thread resume its session.
+- Claude Code takes the system prompt through `--append-system-prompt-file`. OpenCode has no such
+  flag, so for OpenCode (and Hermes) OpenBot prefixes the system prompt onto the prompt it writes to
+  the CLI's stdin: the model still sees one conversation, with the bot's instructions first.
 - OpenBot starts the installed executable and never reads its credential files or keychain. The
   CLI uses its own login. OpenBot removes its own settings and keys from the CLI's environment,
   including an `ANTHROPIC_API_KEY` configured for OpenBot's Anthropic provider: passed on, it would
@@ -613,6 +618,8 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `SHELL_USER` | *(unset)* | Run `run_shell` commands as this user with a minimal environment, so they don't see the server's keys. Needs `OPENBOT_API_KEY` and a server running as root; `compose.yaml` sets it. |
 | `TOOLS_DIR` | `./tools` | Directory of plugin tool modules, loaded at startup. |
 | `CLAUDE_CODE_PATH` | *(unset)* | The `claude` executable for bots on the `claude-code` provider. Unset: looked up on `PATH` and in its usual install locations. |
+| `HERMES_PATH` | *(unset)* | The `hermes` executable for bots on the `hermes` provider. Unset: looked up on `PATH` and in its usual install locations. |
+| `OPENCODE_PATH` | *(unset)* | The `opencode` executable for bots on the `opencode` provider. Unset: looked up on `PATH` and in its usual install locations. |
 | `CLI_AGENT_TIMEOUT` | `1800` | Seconds after which a CLI bot's run is stopped. |
 | `FRONTEND_DIST` | `frontend/dist` | Built frontend served at `/` when it exists. Empty means this default. |
 | `MCP_CONFIG` | `./mcp.json` | Optional `mcpServers` file imported into the database once at startup, then ignored. See [MCP servers](#mcp-servers). |
