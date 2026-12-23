@@ -12,6 +12,14 @@ one of two renderers behind a small :class:`UI` protocol.
   editable input with history, a styled prompt, a per-bot turn header and a status
   toolbar, while reusing the exact same session loop and events.
 
+On startup the TUI clears the screen and draws :data:`LOGO` — a swappable asset (see
+the constant's comment) — then hands straight to the prompt with no extra keypress. That
+splash lives only in :meth:`TuiUI.start`: :class:`PlainUI` never clears the screen and
+never writes an escape sequence, so nothing changes for pipes, redirection, CI or the
+``--server`` attach path. On a terminal narrower than :data:`LOGO_MIN_WIDTH`, or one whose
+width cannot be read, a one-line banner is drawn instead of the multi-line art so nothing
+wraps or garbles.
+
 Keeping both behind one protocol is the point: the fallback and the TUI are driven by
 the same events, so they cannot drift, and the session code has no ``isatty`` branches
 sprinkled through it.
@@ -36,11 +44,46 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
+from openbot_cli import __version__
 from openbot_cli.formatting import format_message
 
 #: Escape hatch: set to ``1`` to force the plain renderer even on a real terminal
 #: (useful when a terminal's escape handling misbehaves, or for a cut-and-paste demo).
 PLAIN_ENV = "OPENBOT_CLI_PLAIN"
+
+# ---------------------------------------------------------------------------
+# The startup splash — SWAPPABLE ASSET
+# ---------------------------------------------------------------------------
+#
+#: The startup logo. **This is the swappable asset**: it is drawn once, verbatim, when
+#: the rich TUI starts, so replacing the art is a one-line change in this one place.
+#: Keep every line under :data:`LOGO_MIN_WIDTH` columns so it is never wrapped by the
+#: terminal; anything wider than the terminal is mangled by the shell, not by us.
+#: Plain ASCII on purpose: a box-drawing/block-character logo is *East Asian Ambiguous*
+#: width, so a CJK-configured terminal renders it double-width and the art wraps on
+#: exactly the terminals the width gate below is meant to protect.
+LOGO = r"""  ___  ____  _____ _   _ ____   ___  _____
+ / _ \|  _ \| ____| \ | | __ ) / _ \|_   _|
+| | | | |_) |  _| |  \| |  _ \| | | | | |
+| |_| |  __/| |___| |\  | |_) | |_| | | |
+ \___/|_|   |_____|_| \_|____/ \___/  |_|
+"""
+
+#: Drawn instead of :data:`LOGO` when the terminal is narrower than
+#: :data:`LOGO_MIN_WIDTH`, or when its width cannot be determined at all. One short
+#: line cannot wrap, so a narrow (or 0-column, e.g. some multiplexer states) terminal
+#: degrades to something legible instead of a smear.
+LOGO_SHORT = "OPENBOT"
+
+#: The multi-line :data:`LOGO` is only drawn on a terminal at least this wide. The
+#: threshold is a comfortable margin above the art's own width (43 columns) rather than
+#: the bare minimum, so the logo does not sit flush against the right edge of a
+#: resized window. Below it (or with an unknown width) the one-line banner is used.
+LOGO_MIN_WIDTH = 60
+
+#: Printed under the logo (or beside the short banner), with the client version and the
+#: one command a first-time user needs.
+LOGO_TAGLINE = "OpenBot Terminal Client"
 
 #: One history file for the whole client, kept next to the user's dotfiles.
 HISTORY_FILENAME = ".openbot_cli_history"
@@ -201,6 +244,7 @@ class TuiUI:
     # -- session lifecycle -------------------------------------------------
 
     def start(self, thread_id: str, title: str = "") -> None:
+        self._splash()
         self._print(("class:banner", f"OpenBot session — thread {thread_id}"))
         if title:
             self._print(("class:banner.dim", f"  {title}"))
@@ -210,6 +254,46 @@ class TuiUI:
 
     def finish(self, message: str) -> None:
         self._print(("class:info", message))
+
+    # -- splash ------------------------------------------------------------
+
+    def _splash(self) -> None:
+        """Clear the screen and draw the startup logo (rich TUI only).
+
+        This runs exactly once, at the top of :meth:`start`, and only here: every
+        other renderer and every non-terminal path skips it entirely, so the plain
+        output stays byte-for-byte what it always was (see the module docstring).
+
+        The clear uses ``prompt_toolkit``'s own output object rather than a literal
+        ``\\x1b[2J``: the same ``Vt100_Output`` already renders the prompt, so the
+        escape is emitted through the one abstraction that knows the terminal, and a
+        dumb/unwritable output can be survived instead of corrupted.
+        """
+        # A hostile or closed output must not take the session down before it starts:
+        # a missing splash is a cosmetic loss, a crash here is a lost session.
+        try:
+            self._output.erase_screen()
+            self._output.cursor_goto(0, 0)
+            self._output.flush()
+        except Exception:  # noqa: BLE001 - the splash is cosmetic; never fatal
+            return
+
+        self._draw_logo()
+
+    def _draw_logo(self) -> None:
+        """Print :data:`LOGO` (or the short banner on a narrow terminal)."""
+        version = f"v{__version__}"
+        if terminal_columns(self._output) >= LOGO_MIN_WIDTH:
+            # Wide enough for the wordmark: draw it line by line, unstyled so a
+            # monochrome or colour-blind terminal sees the same art.
+            for line in LOGO.rstrip("\n").split("\n"):
+                self._print(("class:banner", line))
+            self._print(("class:banner.dim", f"{LOGO_TAGLINE} {version}"))
+        else:
+            # Narrow, or a width we cannot read: one line cannot wrap or garble.
+            self._print(("class:banner", f"{LOGO_SHORT}  {LOGO_TAGLINE} {version}"))
+        self._print(("class:hint", "Type /help for commands."))
+        self._print(("class:hint", ""))
 
     # -- output ------------------------------------------------------------
 
@@ -291,6 +375,38 @@ def is_a_tty(stream: Any) -> bool:
         # AttributeError: not a stream at all. ValueError: "I/O operation on closed file".
         # OSError: a stream that refuses the question. Any of these means "not a TTY".
         return False
+
+
+def terminal_columns(output: Any) -> int:
+    """The terminal width in columns, or ``0`` when it cannot be determined.
+
+    ``0`` is the "unknown" sentinel and it means *narrow* to every caller: an unknown
+    width must never be treated as "wide enough", or the logo would wrap on exactly the
+    terminal that could not answer the question. Never raises — a width probe is not
+    worth failing a session over.
+
+    The renderer's own ``get_size`` is asked first, because that is the object that will
+    actually wrap the text and it is the one a test can pin; only then the process's
+    terminal and the stream. (Asking ``os.get_terminal_size()`` first would make the
+    result depend on fd 1 rather than on the output being drawn to, which is both less
+    accurate and untestable.)
+    """
+    candidates = (getattr(output, "get_size", None), os.get_terminal_size)
+    for probe in candidates:
+        if probe is None:
+            continue
+        try:
+            size = probe()
+            columns = int(size.columns)
+        except (AttributeError, TypeError, ValueError, OSError, NotImplementedError):
+            continue
+        if columns > 0:
+            return columns
+    # Last resort: the stream behind the output object, if it has a real fd.
+    try:
+        return max(int(os.get_terminal_size(output.stdout.fileno()).columns), 0)
+    except (AttributeError, TypeError, ValueError, OSError, NotImplementedError):
+        return 0
 
 
 def _plain_requested(plain: bool, env: dict[str, str] | None) -> bool:

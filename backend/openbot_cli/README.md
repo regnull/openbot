@@ -32,6 +32,13 @@ This installs the `openbot_cli` console script. Runtime deps: `httpx`, `click>=8
 When stdin and stdout are a terminal, the session runs an interactive TUI
 (`prompt_toolkit`):
 
+- **a startup splash** — the screen is cleared and the wordmark is drawn once, then the
+  prompt appears immediately (no extra keypress). The art is the `LOGO` constant at the
+  top of `openbot_cli/ui.py`, commented as the swappable asset: replace that one string
+  to change it. On a terminal narrower than `LOGO_MIN_WIDTH` (60 columns), or one whose
+  width cannot be read, a one-line banner is drawn instead so nothing wraps. The splash
+  exists only in the TUI — the plain path below never clears the screen or emits an
+  escape sequence.
 - **editable input** at the `you>` prompt — arrow keys, Home/End, word motions,
   and **Up/Down for input history**, persisted to `~/.openbot_cli_history`;
 - **a styled transcript** — your messages in one colour, bot replies under a
