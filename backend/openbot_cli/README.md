@@ -5,9 +5,9 @@ the same bots you talk to in the Electron UI. It reuses the **existing** OpenBot
 REST + Server-Sent-Events API (`/api/v1/...`); it does not invent a new protocol.
 
 Bare `openbot_cli` starts a server itself, opens one new thread, and drops you into
-a REPL. `openbot_cli --server URL` attaches to a server that is already running
-instead. Either way you get exactly one thread per invocation, and leaving the REPL
-ends the session.
+an interactive session. `openbot_cli --server URL` attaches to a server that is
+already running instead. Either way you get exactly one thread per invocation, and
+leaving the session ends it.
 
 > **Name note:** the command is `openbot_cli`. The plain `openbot` command belongs to
 > the repository-root launcher that starts the Electron desktop UI, and this package
@@ -22,9 +22,48 @@ uv pip install -e .        # or: pip install -e .
 ```
 
 This installs the `openbot_cli` console script. Runtime deps: `httpx`, `click>=8.1`,
-`uvicorn` (all already in the backend).
+`uvicorn` (all already in the backend), plus `prompt-toolkit` for the interactive TUI
+(see [The interactive TUI](#the-interactive-tui)).
 
 ## Usage
+
+### The interactive TUI
+
+When stdin and stdout are a terminal, the session runs an interactive TUI
+(`prompt_toolkit`):
+
+- **editable input** at the `you>` prompt — arrow keys, Home/End, word motions,
+  and **Up/Down for input history**, persisted to `~/.openbot_cli_history`;
+- **a styled transcript** — your messages in one colour, bot replies under a
+  `▌ @handle` header naming the bot that picked the message up, system notes dimmed;
+- **a status toolbar** at the bottom showing the thread id and the key bindings;
+- streamed bot text appears as it arrives, and the finished reply is not printed a
+  second time.
+
+The TUI covers the whole interactive session; the server lifecycle, the REST/SSE
+protocol and the turn model below are unchanged.
+
+### Plain output — pipes, CI, and `--plain`
+
+The TUI is an addition, never a replacement. When **stdin or stdout is not a
+terminal** — piped, redirected to a file, run under CI, or driven by another program
+— the client automatically falls back to the original line-oriented output, so
+scripting and logging keep working:
+
+```bash
+openbot_cli < commands.txt > session.log     # plain line output
+```
+
+The fallback is also forced by `--plain`, or by `OPENBOT_CLI_PLAIN=1` in the
+environment (handy if a terminal's escape handling misbehaves):
+
+```bash
+openbot_cli --plain
+OPENBOT_CLI_PLAIN=1 openbot_cli
+```
+
+In plain mode the transcript is exactly what earlier versions printed
+(`[you] …`, `[timestamp] sender:` + body), with no escape sequences.
 
 ### Owned mode — start everything
 
@@ -64,7 +103,7 @@ openbot_cli --server http://127.0.0.1:8000 --api-key "$OPENBOT_API_KEY"
 `--api-key` can be omitted when the server does not require one (`OPENBOT_API_KEY`
 unset on the server side).
 
-### In the REPL
+### In the session
 
 | Input | Effect |
 | --- | --- |
@@ -188,8 +227,14 @@ Unit tests mock the HTTP client with `httpx.MockTransport` and drive the session
 real local servers / fake seams — no external server required:
 
 ```bash
-cd backend && uv run pytest tests/test_openbot_cli.py
+cd backend && uv run pytest tests/test_openbot_cli.py tests/test_openbot_cli_ui.py
 ```
+
+`tests/test_openbot_cli_ui.py` guards the presentation layer: that a non-terminal
+stdin/stdout selects the plain renderer, that `--plain` / `OPENBOT_CLI_PLAIN=1` force
+it, and that the TUI renders and reads input as expected. Those tests drive a real
+`prompt_toolkit` `PromptSession` through a pipe input, so they exercise the library
+rather than a stub.
 
 ## Credits / prior art
 

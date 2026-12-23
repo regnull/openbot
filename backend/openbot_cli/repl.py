@@ -1,4 +1,4 @@
-"""The interactive single-thread REPL.
+"""The interactive single-thread session loop.
 
 One session = one thread. The user types a message, it is posted to the thread, and
 the client then follows the thread's Server-Sent-Events stream until the bots have
@@ -13,10 +13,16 @@ inbox and no second window:
 * the turn ends when the thread is quiescent (no open runs, no waiting bots), so
   the prompt comes back on its own instead of the user having to guess.
 
-Everything the client prints goes through a single ``output`` callable and is
-written by the main thread only; the SSE reader runs on a background thread and
-merely enqueues events. That keeps streamed bot text from interleaving with the
-prompt.
+Presentation lives behind :class:`openbot_cli.ui.UI`: this module decides *what*
+happens and the renderer decides *how it looks*. By default the session runs the
+line-oriented :class:`~openbot_cli.ui.PlainUI`; the CLI swaps in the
+``prompt_toolkit``-based :class:`~openbot_cli.ui.TuiUI` when both streams are a
+terminal. Keeping the loop renderer-agnostic means the TUI and the fallback cannot
+drift, and this file has no ``isatty`` branches in it.
+
+Everything a renderer prints happens on the main thread only; the SSE reader runs on
+a background thread and merely enqueues events. That keeps streamed bot text from
+interleaving with the prompt.
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ from collections.abc import Callable
 from typing import Any
 
 from openbot_cli.client import OpenBotClient, OpenBotClientError
-from openbot_cli.formatting import format_message
+from openbot_cli.ui import UI, PlainUI
 
 # Run statuses that mean "a bot is still working on this thread" (frontend
 # src/lib/threadState.ts OPEN_RUN_STATUSES).
@@ -96,17 +102,24 @@ class _EventPump:
 class TurnState:
     """What the client knows about a thread's live work, reduced from bus events."""
 
-    def __init__(self, client: OpenBotClient, input_fn: Callable[[str], str] = input) -> None:
+    def __init__(
+        self,
+        client: OpenBotClient,
+        ui: UI,
+        *,
+        handles: dict[str, str] | None = None,
+    ) -> None:
         self.client = client
+        self.ui = ui
         self.open_runs: dict[str, dict[str, Any]] = {}
         self.waiters: list[dict[str, Any]] = []
         self.seen_messages: set[str] = set()
         self.streaming_run: str | None = None
-        self.mid_line = False
         # Set once any run/waiting bot has been seen this turn; distinguishes "no bot
         # ever picked the message up" from "a bot ran and finished".
         self.ever_active = False
-        self.input_fn = input_fn
+        # Maps an actor id to its bot handle, so a run can be announced by name.
+        self.handles = handles or {}
 
     def seed(self, detail: dict[str, Any]) -> None:
         """Adopt a thread fetch as the baseline, like the UI's `hydrate`."""
@@ -118,9 +131,11 @@ class TurnState:
     def busy(self) -> bool:
         return bool(self.open_runs or self.waiters)
 
-
-def _emit(output: Callable[[str], None], text: str) -> None:
-    output(text)
+    def handle_for(self, run: dict[str, Any]) -> str:
+        actor_id = run.get("actor_id")
+        if actor_id and actor_id in self.handles:
+            return self.handles[actor_id]
+        return "bot"
 
 
 def run_session(
@@ -128,20 +143,26 @@ def run_session(
     thread_id: str,
     *,
     title: str = "",
+    ui: UI | None = None,
     input_fn: Callable[[str], str] = input,
     output: Callable[[str], None] = print,
     quiet_grace: float = QUIET_GRACE_SECONDS,
     reconcile_seconds: float = RECONCILE_SECONDS,
     start_timeout: float = TURN_START_TIMEOUT_SECONDS,
 ) -> int:
-    """Run the interactive loop against one thread; returns a process exit code."""
-    _emit(output, f"OpenBot session — thread {thread_id}")
-    if title:
-        _emit(output, f"  {title}")
-    _emit(output, "Type a message and press Enter. /help for commands, /exit to end.\n")
-    _warn_if_no_bots(client, output)
+    """Run the interactive loop against one thread; returns a process exit code.
 
-    state = TurnState(client, input_fn)
+    Pass ``ui`` to choose the renderer; without one, a line-oriented
+    :class:`~openbot_cli.ui.PlainUI` is built from ``input_fn``/``output`` (which is
+    also what keeps the existing tests driving the plain path).
+    """
+    if ui is None:
+        ui = PlainUI(input_fn=input_fn, output=output)
+
+    ui.start(thread_id, title)
+    handles = _fetch_handles(client, ui)
+
+    state = TurnState(client, ui, handles=handles)
     # The stream is opened once for the whole session, before the first message, so a
     # run started by that message cannot begin before we are listening (published
     # events are not replayed). One long-lived reader is also cheaper than reconnecting
@@ -151,12 +172,12 @@ def run_session(
     try:
         while True:
             try:
-                line = input_fn("you> ")
+                line = ui.ask("you> ")
             except EOFError:
-                _emit(output, "\nEnding session.")
+                ui.finish("\nEnding session.")
                 return 0
             except KeyboardInterrupt:
-                _emit(output, "\nEnding session.")
+                ui.finish("\nEnding session.")
                 return 0
 
             text = line.strip()
@@ -165,130 +186,134 @@ def run_session(
             if text in {"/exit", "/quit", "exit", "quit"}:
                 return 0
             if text == "/help":
-                _emit(output, HELP_TEXT)
+                ui.info(HELP_TEXT)
                 continue
             if text == "/bots":
-                _print_bots(client, output)
+                _print_bots(client, ui)
                 continue
 
             # Anything the pump has already queued (the previous turn's tail) is
             # drained first, so this turn starts from a clean baseline.
-            _drain_queued(state, output, pump)
+            _drain_queued(state, pump)
             try:
                 result = client.send_message(thread_id, text)
             except OpenBotClientError as e:
-                _emit(output, f"Could not send message: {e}")
+                ui.info(f"Could not send message: {e}")
                 continue
-            _emit(output, f"[you] {text}")
+            ui.user(text)
             sent_id = (result.get("message") or {}).get("id")
             if sent_id:
                 state.seen_messages.add(sent_id)  # its echo on the stream is not news
             if result.get("unaddressed"):
                 # The server already knows no bot was addressed, so no run can start and
                 # there is nothing to wait for — say so and return the prompt at once.
-                _emit(output, "(no bot was addressed — mention one with @handle)")
+                ui.info("(no bot was addressed — mention one with @handle)")
                 continue
             if not result.get("addressed"):
                 # An unknown or disabled @handle: also nothing to wait for.
-                _emit(output, "(no bot received this — /bots lists the ones on this server)")
+                ui.info("(no bot received this — /bots lists the ones on this server)")
                 continue
             try:
-                _run_turn(client, thread_id, state, output, pump,
+                _run_turn(client, thread_id, state, pump,
                           quiet_grace=quiet_grace, reconcile_seconds=reconcile_seconds,
                           start_timeout=start_timeout)
             except KeyboardInterrupt:
-                _emit(output, "\nStopped watching; the bots keep working in this thread.")
+                ui.end_reply()
+                ui.info("\nStopped watching; the bots keep working in this thread.")
     finally:
         pump.stop()
 
 
-def _drain_queued(state: TurnState, output: Callable[[str], None], pump: _EventPump) -> None:
+def _drain_queued(state: TurnState, pump: _EventPump) -> None:
     while True:
         try:
             item = pump.queue.get_nowait()
         except queue.Empty:
             return
-        _handle_event(state, output, item)
+        _handle_event(state, item)
 
 
-def _warn_if_no_bots(client: OpenBotClient, output: Callable[[str], None]) -> None:
+def _fetch_handles(client: OpenBotClient, ui: UI) -> dict[str, str]:
+    """Fetch the bot list once and build an actor-id → handle map.
+
+    Also warns when the server has no bots at all: a silent session that never answers
+    is the symptom of pointing at the wrong database.
+    """
     try:
         bots = client.list_bots()
     except OpenBotClientError:
-        return  # a failing server reports itself on the first message
+        return {}  # a failing server reports itself on the first message
     if not bots:
-        _emit(output, "Warning: this server has no bots, so nobody will answer. Is it using the database you expect?\n")
+        ui.info("Warning: this server has no bots, so nobody will answer. Is it using the database you expect?\n")
+        return {}
+    return {b["id"]: b["handle"] for b in bots if b.get("id") and b.get("handle")}
 
 
-def _print_bots(client: OpenBotClient, output: Callable[[str], None]) -> None:
+def _print_bots(client: OpenBotClient, ui: UI) -> None:
     try:
         bots = client.list_bots()
     except OpenBotClientError as e:
-        _emit(output, f"Could not list bots: {e}")
+        ui.info(f"Could not list bots: {e}")
         return
     if not bots:
-        _emit(output, "No bots on this server.")
+        ui.info("No bots on this server.")
         return
     for b in bots:
         state = "active" if b.get("active") else ("disabled" if not b.get("enabled") else "idle")
-        _emit(output, f"@{b.get('handle')}  {b.get('name', '')}  [{state}]")
+        ui.info(f"@{b.get('handle')}  {b.get('name', '')}  [{state}]")
 
 
 def _run_turn(
     client: OpenBotClient,
     thread_id: str,
     state: TurnState,
-    output: Callable[[str], None],
     pump: _EventPump,
     *,
     quiet_grace: float,
     reconcile_seconds: float,
     start_timeout: float,
 ) -> None:
-    """Follow the thread until the bots are quiet, printing replies as they arrive.
+    """Follow the thread until the bots are quiet, showing replies as they arrive.
 
     The turn only ends once a bot has actually been seen working (or the start
     timeout expires). Ending on a mere quiet gap would race the bot: posting returns
     as soon as the message is stored, and the run it wakes may be published a moment
     later.
     """
+    ui = state.ui
     try:
         state.seed(client.get_thread(thread_id))
     except OpenBotClientError as e:
-        _emit(output, f"Could not read the thread: {e}")
+        ui.info(f"Could not read the thread: {e}")
         return
 
     state.ever_active = False
     last_event = time.monotonic()
     last_reconcile = time.monotonic()
     started = time.monotonic()
-    while True:
-        now = time.monotonic()
-        quiet = not state.busy and (
-            (state.ever_active and now - last_event >= quiet_grace)
-            or (not state.ever_active and now - started >= start_timeout)
-        )
-        if quiet:
-            break
-        if state.open_runs and now - last_reconcile >= reconcile_seconds:
-            last_reconcile = now
-            _reconcile(client, thread_id, state, output)
-        try:
-            item = pump.queue.get(timeout=POLL_SECONDS)
-        except queue.Empty:
-            continue
-        last_event = time.monotonic()
-        _handle_event(state, output, item)
-    if state.mid_line:
-        _emit(output, "")
-        state.mid_line = False
+    try:
+        while True:
+            now = time.monotonic()
+            quiet = not state.busy and (
+                (state.ever_active and now - last_event >= quiet_grace)
+                or (not state.ever_active and now - started >= start_timeout)
+            )
+            if quiet:
+                break
+            if state.open_runs and now - last_reconcile >= reconcile_seconds:
+                last_reconcile = now
+                _reconcile(client, thread_id, state)
+            try:
+                item = pump.queue.get(timeout=POLL_SECONDS)
+            except queue.Empty:
+                continue
+            last_event = time.monotonic()
+            _handle_event(state, item)
+    finally:
+        ui.end_reply()
 
 
-def _handle_event(
-    state: TurnState,
-    output: Callable[[str], None],
-    item: dict[str, Any],
-) -> None:
+def _handle_event(state: TurnState, item: dict[str, Any]) -> None:
     event = item.get("event", "message")
     data = item.get("data")
     if not isinstance(data, dict):
@@ -300,91 +325,87 @@ def _handle_event(
             return
         if mid:
             state.seen_messages.add(mid)
-        if state.mid_line:
-            _emit(output, "")
-            state.mid_line = False
-        _emit(output, format_message(data))
+        state.ui.message(data)
     elif event == "run.updated":
-        _handle_run_updated(state, output, data)
+        _handle_run_updated(state, data)
     elif event == "run.event":
-        _handle_run_event(state, output, data)
+        _handle_run_event(state, data)
     elif event == "waiters.updated":
         state.waiters = list(data.get("waiters") or [])
         if state.waiters:
             state.ever_active = True
 
 
-def _handle_run_updated(
-    state: TurnState,
-    output: Callable[[str], None],
-    run: dict[str, Any],
-) -> None:
+def _handle_run_updated(state: TurnState, run: dict[str, Any]) -> None:
     run_id = run.get("id")
     if not run_id:
         return
     status = run.get("status")
     state.ever_active = True
     if status in OPEN_RUN_STATUSES:
+        if run_id not in state.open_runs:
+            # First time this run is seen open: name the bot that picked the message up.
+            state.ui.bot_started(state.handle_for(run))
         state.open_runs[run_id] = run
     else:
         state.open_runs.pop(run_id, None)
         if state.streaming_run == run_id:
             state.streaming_run = None
     if status == "waiting_human" and run.get("interrupt"):
-        _answer_interrupt(state, output, run)
+        _answer_interrupt(state, run)
 
 
-def _handle_run_event(state: TurnState, output: Callable[[str], None], data: dict[str, Any]) -> None:
+def _handle_run_event(state: TurnState, data: dict[str, Any]) -> None:
     if data.get("type") != "text_delta":
         return
     delta = (data.get("payload") or {}).get("delta")
     if not delta:
         return
     state.streaming_run = data.get("run_id")
-    _emit(output, str(delta))
-    state.mid_line = True
+    state.ui.reply_delta(str(delta))
 
 
-def _answer_interrupt(state: TurnState, output: Callable[[str], None], run: dict[str, Any]) -> None:
+def _answer_interrupt(state: TurnState, run: dict[str, Any]) -> None:
     """A bot has stopped for a person: ask the question here, like the UI's card."""
-    ask = state.input_fn
+    ui = state.ui
     interrupt = run.get("interrupt") or {}
     if interrupt.get("kind") == "question":
-        _emit(output, f"\n[bot is waiting] {interrupt.get('question', '')}")
+        ui.end_reply()
+        ui.info(f"\n[bot is waiting] {interrupt.get('question', '')}")
         try:
-            answer = ask("answer> ")
+            answer = ui.ask("answer> ")
         except (EOFError, KeyboardInterrupt):
-            _emit(output, "(no answer given; the bot stays paused)")
+            ui.info("(no answer given; the bot stays paused)")
             return
         if not answer.strip():
             return
-        _resume(state, output, run["id"], {"answer": answer})
+        _resume(state, run["id"], {"answer": answer})
         return
     actions = interrupt.get("actions") or []
-    _emit(output, f"\n[bot is waiting for approval of {len(actions)} tool call(s)]")
+    ui.end_reply()
+    ui.info(f"\n[bot is waiting for approval of {len(actions)} tool call(s)]")
     for a in actions:
-        _emit(output, f"  {a.get('name')} {a.get('args')}")
+        ui.info(f"  {a.get('name')} {a.get('args')}")
     try:
-        reply = ask("approve all? [y/N] ").strip().lower()
+        reply = ui.ask("approve all? [y/N] ").strip().lower()
     except (EOFError, KeyboardInterrupt):
-        _emit(output, "(no decision given; the bot stays paused)")
+        ui.info("(no decision given; the bot stays paused)")
         return
     decisions = ["approve" if reply in {"y", "yes"} else "reject"] * len(actions)
-    _resume(state, output, run["id"], {"decisions": decisions})
+    _resume(state, run["id"], {"decisions": decisions})
 
 
-def _resume(state: TurnState, output: Callable[[str], None], run_id: str, body: dict[str, Any]) -> None:
+def _resume(state: TurnState, run_id: str, body: dict[str, Any]) -> None:
     try:
         state.client.resume_run(run_id, **body)
     except OpenBotClientError as e:
-        _emit(output, f"Could not resume the run: {e}")
+        state.ui.info(f"Could not resume the run: {e}")
 
 
 def _reconcile(
     client: OpenBotClient,
     thread_id: str,
     state: TurnState,
-    output: Callable[[str], None],
 ) -> None:
     """Drop runs that finished while the stream was down.
 
@@ -405,5 +426,5 @@ def _reconcile(
         except OpenBotClientError:
             state.open_runs.pop(run_id, None)
             continue
-        _handle_run_updated(state, output, final)
+        _handle_run_updated(state, final)
     state.waiters = list(detail.get("waiters") or [])
