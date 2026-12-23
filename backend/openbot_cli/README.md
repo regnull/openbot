@@ -55,6 +55,7 @@ openbot_cli --server http://127.0.0.1:8000 --api-key "$OPENBOT_API_KEY"
   immediately rather than half-way through a session.
 - Creates one new thread and opens the REPL.
 - **Never** starts or stops the server — exit leaves it running.
+- `--port` is rejected here: it only applies to a server the CLI starts itself.
 
 `--api-key` can be omitted when the server does not require one (`OPENBOT_API_KEY`
 unset on the server side).

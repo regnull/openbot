@@ -354,6 +354,16 @@ def test_owned_mode_forwards_the_port_and_uses_the_preset_title(seams):
     assert seams["session"]["title"] == "auto-named"
 
 
+def test_port_with_attach_mode_is_a_usage_error(seams):
+    """`--port` cannot mean anything for a server the CLI did not start, so the pair is
+    rejected instead of the flag being silently dropped."""
+    result = _invoke(["--server", "http://remote.test:8000", "--port", "8123"])
+    assert result.exit_code != 0
+    assert "--port only applies" in result.output
+    assert "started_port" not in seams  # nothing was started
+    assert _FakeClient.instances == []
+
+
 def test_owned_mode_stops_the_server_even_when_the_session_blows_up(seams, monkeypatch):
     def boom(client, thread_id, **kwargs):
         raise KeyboardInterrupt
@@ -558,8 +568,13 @@ def _detail(**over):
 class _FakeReplClient:
     """The slice of OpenBotClient the REPL uses, recording everything it is asked."""
 
-    def __init__(self, detail=None, events=(), send_result=None, send_wait=2.0):
+    def __init__(self, detail=None, events=(), send_result=None, send_wait=2.0,
+                 reconcile_detail=None, run_detail=None):
         self.detail = detail or _detail()
+        self.reconcile_detail = reconcile_detail
+        self.run_detail = dict(run_detail or {})
+        self.fetched_runs: list[str] = []
+        self.thread_fetches = 0
         self.events = list(events)
         self.send_result = send_result or {"message": {"id": "m1"}, "addressed": ["chief_of_staff"], "unaddressed": False}
         self.sent: list[str] = []
@@ -577,7 +592,16 @@ class _FakeReplClient:
         return self.send_result
 
     def get_thread(self, thread_id, limit=50):
+        self.thread_fetches += 1
+        # The first fetch seeds the turn; later fetches are the reconcile passes, which
+        # may report that a run the seed saw as open has since finished.
+        if self.reconcile_detail is not None and self.thread_fetches > 1:
+            return self.reconcile_detail
         return self.detail
+
+    def get_run(self, run_id):
+        self.fetched_runs.append(run_id)
+        return self.run_detail.get(run_id, {"id": run_id, "status": "completed", "interrupt": None})
 
     def list_bots(self):
         return [{"handle": "chief_of_staff", "name": "Chief of Staff", "enabled": True, "active": True}]
@@ -688,6 +712,35 @@ def test_repl_one_turn_streams_text_and_the_reply():
     assert "[2026-10-20" in text and "chief_of_staff" in text
     # One long-lived stream for the whole session, opened before the first message.
     assert c.streams == 1
+
+
+def test_repl_reconciles_a_run_that_ended_while_the_stream_was_down():
+    """A run open at seed time that the thread no longer lists has ended; the turn must
+    fetch its final state instead of waiting on it forever.
+
+    Regression test: the reconcile call passed one argument too many to
+    ``_handle_run_updated``, so an SSE drop with an open run raised ``TypeError``
+    straight out of ``run_session``. A stream that yields nothing is exactly what a
+    dropped connection looks like to the turn loop, so no events are scripted here.
+    """
+    seed = _detail(runs=[{"id": "r1", "status": "running", "interrupt": None}])
+    ended = _detail(runs=[])  # GET /threads/{id} lists only *open* runs
+    c = _FakeReplClient(detail=seed, reconcile_detail=ended)
+    out = _Output()
+    code = run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["@chief_of_staff ring the bells"]),
+        output=out,
+        quiet_grace=0.01,
+        reconcile_seconds=0.0,
+        start_timeout=5.0,
+    )
+    assert code == 0
+    assert c.fetched_runs == ["r1"]  # the final state was fetched directly
+    assert c.thread_fetches >= 2  # the reconcile pass really ran
+    # Nothing is open any more, so the prompt came back on its own.
+    assert "Ending session." in out.text
 
 
 def test_repl_reports_a_message_nobody_was_addressed_by():
@@ -878,5 +931,9 @@ def test_root_launcher_keeps_launching_electron():
 
     launcher = Path(__file__).resolve().parents[2] / "openbot"
     text = launcher.read_text()
-    # The launcher delegates to `make app`, which aliases `make electron`.
-    assert "app" in text and "ROOT_DIRECTORY" in text
+    # The launcher delegates to `make app`, which aliases `make electron`. Pin the
+    # delegation itself: bare words like "app" and "ROOT_DIRECTORY" appear elsewhere in
+    # the script (comments, other variables), so asserting on those proves nothing.
+    assert 'exec make -C "$repository_root" app ROOT_DIRECTORY="$workspace_root"' in text
+    # ...and it must never invoke the terminal client's entry point instead.
+    assert "openbot_cli" not in text

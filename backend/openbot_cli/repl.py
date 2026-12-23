@@ -24,7 +24,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 from openbot_cli.client import OpenBotClient, OpenBotClientError
@@ -388,10 +388,5 @@ def _reconcile(
         except OpenBotClientError:
             state.open_runs.pop(run_id, None)
             continue
-        _handle_run_updated(client, state, output, final)
+        _handle_run_updated(state, output, final)
     state.waiters = list(detail.get("waiters") or [])
-
-
-def iter_session_events(client: OpenBotClient, thread_id: str) -> Iterator[dict[str, Any]]:
-    """Thin re-export so callers/tests can drive the stream without the pump."""
-    return client.stream_events(thread_id=thread_id)

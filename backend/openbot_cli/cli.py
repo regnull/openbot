@@ -63,13 +63,18 @@ again on exit; a server given with --server is left running.
     type=int,
     default=0,
     show_default=True,
-    help="Port for the server this command starts (0 = pick a free one). Ignored with --server.",
+    help="Port for the server this command starts (0 = pick a free one). Not allowed with --server.",
 )
 def cli(server: str | None, api_key: str | None, port: int) -> None:
     """Talk to a team of OpenBot bots in one interactive terminal thread."""
     out = click.echo
     owned: OwnedServer | None = None
     code = 0
+
+    # `--port` only means something for a server this command starts. Saying so beats
+    # silently ignoring it, which would leave the user thinking they had chosen a port.
+    if server is not None and port != 0:
+        raise click.UsageError("--port only applies to the server this command starts; drop it when using --server")
 
     if server is None:
         try:
