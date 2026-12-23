@@ -1,6 +1,6 @@
 # The backend in a container, the UI on the host. Usage is in compose.yaml. The backend stays
 # root in here so it can start run_shell commands as the shell user below.
-FROM python:3.13-bookworm
+FROM python:3.14-bookworm
 
 # tini as PID 1 reaps what killed commands leave behind. Without it every timed-out or cancelled
 # run_shell that had a background process leaves a zombie, because the backend never waits on
