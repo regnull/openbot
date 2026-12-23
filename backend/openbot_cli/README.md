@@ -85,7 +85,9 @@ equivalent of the UI's interrupt card.
 *Owned mode:*
 
 0. `preflight_owned_server()` runs first and refuses to start for configurations that
-   cannot work (see Troubleshooting) — before any socket is bound.
+   cannot work (see Troubleshooting) — before any socket is bound. The `sqlite3` check is
+   scoped to a SQLite `database_url`; a Postgres deployment never opens the SQLite store,
+   so it is not held back by this machine's interpreter.
 1. A listening socket is **pre-bound** on `127.0.0.1:<port>` (with `SO_REUSEADDR`), so
    the port is known before the server starts and a collision raises a plain `OSError`
    up front.
@@ -105,6 +107,10 @@ equivalent of the UI's interrupt card.
 ## Troubleshooting
 
 ### "this Python's sqlite3 module was built without loadable-extension support"
+
+**Applies to SQLite deployments.** OpenBot defaults to SQLite; with `DATABASE_URL`
+pointing at Postgres the check is skipped entirely, because the SQLite store — the only
+thing that loads `sqlite-vec` — is never opened there.
 
 **Symptom.** Bare `openbot_cli` refuses to start (owned mode only) with:
 

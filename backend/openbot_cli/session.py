@@ -148,6 +148,18 @@ def _check_sqlite_extensions() -> None:
         conn.close()
 
 
+def _database_url() -> str:
+    """The configured database URL, as a seam for tests.
+
+    Imported lazily: ``openbot.config`` reads the developer's ``.env`` and builds a
+    cached ``Settings``, which is wasted work in attached mode and in unit tests that
+    never touch the database.
+    """
+    from openbot.config import Settings
+
+    return Settings().database_url
+
+
 def preflight_owned_server() -> None:
     """Check everything we can prove about a to-be-started server, before starting it.
 
@@ -155,12 +167,21 @@ def preflight_owned_server() -> None:
     side-effect free apart from reading settings; raises :class:`ServerPreflightError`
     with a user-facing message when startup is doomed.
 
-    ``sqlite3`` is checked unconditionally rather than only when an embedding model is
-    configured: the vector store is opened for *any* configured embedding model, and the
-    stored settings that can supply one live in the database, so the value is not
-    reliably known until the server has already started. Failing closed is the honest
-    behaviour — see the README's troubleshooting section.
+    The ``sqlite3`` check is scoped to a SQLite ``database_url``, mirroring the branch in
+    :func:`openbot.runtime.persistence.open_langgraph_backends`: a Postgres deployment
+    never opens the SQLite store, so ``sqlite-vec`` is not on its path and telling the
+    operator to rebuild their interpreter would be a false alarm about a machine that is
+    not even involved. Unlike ``embedding_model`` — a database-stored tunable, applied
+    before the store opens, and therefore unknowable here — ``database_url`` resolves
+    before the server starts, so this is a fact rather than a guess.
+
+    Within SQLite the check is deliberately *not* narrowed to "an embedding model is
+    configured": an embedding model may come from the database, so the check fails closed
+    on the one backend where the extension is actually loaded. See the README's
+    troubleshooting section.
     """
+    if not _database_url().startswith("sqlite"):
+        return
     _check_sqlite_extensions()
 
 
@@ -364,10 +385,6 @@ def start_owned_server(
         server.should_exit = True
         thread.join(timeout=SHUTDOWN_TIMEOUT_SECONDS)
         sock.close()
-        # The thread may not have finished unwinding when the join times out; give it a
-        # moment so a failure captured microseconds ago is not missed in the report.
-        if not failure and thread.is_alive():
-            time.sleep(0.1)
         raise ServerStartupError(
             describe_startup_failure(
                 health_url=f"{base_url}/api/v1/health",

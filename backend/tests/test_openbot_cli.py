@@ -494,26 +494,45 @@ def test_attached_mode_does_not_preflight_the_local_interpreter(seams, monkeypat
 
 
 def test_owned_mode_surfaces_the_real_exception_not_a_timeout(seams, monkeypatch):
-    """A server that dies during startup reports its own exception.
+    """A server whose startup dies reports its own exception, through the real code path.
 
     This is the regression for the reported bug: the lifespan raised
     ``AttributeError: 'sqlite3.Connection' object has no attribute 'enable_load_extension'``
     and the CLI printed only "did not answer ... within 30s", which sent the user looking
     for a network problem.
+
+    The *real* ``start_owned_server`` runs here — uvicorn on a pre-bound socket, a genuine
+    ``FastAPI(lifespan=…)`` that explodes during startup — so the fail-loudly behaviour is
+    only green if the lifespan recorder and ``describe_startup_failure`` are both intact.
+    Stubbing the starter with a hand-written message would pass even with both reverted.
     """
+    from contextlib import asynccontextmanager
 
-    def fail(*, port=0):
-        raise ServerStartupError(
-            "the OpenBot server failed to start:\n"
-            "  AttributeError: 'sqlite3.Connection' object has no attribute 'enable_load_extension'"
-        )
+    from fastapi import FastAPI
 
-    monkeypatch.setattr(cli_mod, "start_owned_server", fail)
+    @asynccontextmanager
+    async def exploding_lifespan(app):
+        raise AttributeError("'sqlite3.Connection' object has no attribute 'enable_load_extension'")
+        yield  # pragma: no cover - unreachable, keeps this an async generator
+
+    def broken_app():
+        return FastAPI(lifespan=exploding_lifespan)
+
+    def real_start(*, port=0):
+        return session_mod.start_owned_server(port=port, app_factory=broken_app, startup_timeout=10.0)
+
+    monkeypatch.setattr(cli_mod, "start_owned_server", real_start)
     result = _invoke([])
+
     assert result.exit_code == 1, result.output
-    assert "enable_load_extension" in result.output
-    # The generic timeout wording must not be the whole story.
+    # The cause leads, the failed health URL is still named...
+    assert "AttributeError: 'sqlite3.Connection' object has no attribute 'enable_load_extension'" in result.output
+    assert "/api/v1/health" in result.output
+    # ...and the generic timeout wording is not the whole story.
     assert "did not answer" not in result.output
+    # Nothing was left behind: the REPL never opened and no server thread survived.
+    assert "session" not in seams
+    assert "openbot-cli-server" not in {t.name for t in threading.enumerate()}
 
 
 # ---------------------------------------------------------------------------
@@ -646,9 +665,15 @@ def test_owned_server_reports_a_timeout_honestly_when_nothing_was_captured():
         start_owned_server(app_factory=never_healthy, startup_timeout=1.0)
 
 
-def test_preflight_passes_on_a_working_interpreter():
+SQLITE_URL = "sqlite+aiosqlite:///./.openbot/openbot.db"
+POSTGRES_URL = "postgresql+psycopg://openbot:pw@localhost:5432/openbot"
+
+
+def test_preflight_passes_on_a_working_interpreter(monkeypatch):
     """This interpreter can load extensions (the test suite builds the vector store), so
-    the preflight is silent. It is the failure path that the tests below drive."""
+    the preflight is silent on the SQLite backend. It is the failure path that the tests
+    below drive."""
+    monkeypatch.setattr(session_mod, "_database_url", lambda: SQLITE_URL)
     preflight_owned_server()
 
 
@@ -666,6 +691,7 @@ def test_preflight_reports_the_rebuild_recipe_when_extensions_are_unavailable(mo
         def close(self):
             pass
 
+    monkeypatch.setattr(session_mod, "_database_url", lambda: SQLITE_URL)
     monkeypatch.setattr(session_mod, "_probe_sqlite_connection", lambda: NoExtensionSupport())
 
     with pytest.raises(ServerPreflightError) as excinfo:
@@ -683,6 +709,42 @@ def test_preflight_reports_the_rebuild_recipe_when_extensions_are_unavailable(mo
     assert "enable_load_extension(True)" in message
 
 
+def test_preflight_skips_a_postgres_database(monkeypatch):
+    """A Postgres deployment must not be told to rebuild a CPython it never loads from.
+
+    ``persistence.open_langgraph_backends`` sends a non-SQLite URL to
+    ``AsyncPostgresStore``, which has no ``sqlite_vec`` reference at all, so the extension
+    is not on that path.
+    """
+
+    class ExplodingConnection:
+        def __getattr__(self, name):  # pragma: no cover - the probe must not be reached
+            raise AssertionError("the sqlite3 probe must not run for a Postgres deployment")
+
+    monkeypatch.setattr(session_mod, "_database_url", lambda: POSTGRES_URL)
+    monkeypatch.setattr(session_mod, "_probe_sqlite_connection", lambda: ExplodingConnection())
+
+    preflight_owned_server()  # silent: nothing here can affect a Postgres server
+
+
+def test_preflight_still_gates_a_sqlite_database(monkeypatch):
+    """The gate is on the backend, not the interpreter: a SQLite URL is still checked, so
+    the exemption above cannot quietly turn the whole preflight into a no-op."""
+    probed: list[str] = []
+
+    def note_and_explode():
+        probed.append("probe")
+        raise ServerPreflightError("sqlite3 has no enable_load_extension")
+
+    monkeypatch.setattr(session_mod, "_database_url", lambda: SQLITE_URL)
+    monkeypatch.setattr(session_mod, "_check_sqlite_extensions", note_and_explode)
+
+    with pytest.raises(ServerPreflightError):
+        preflight_owned_server()
+
+    assert probed == ["probe"]
+
+
 def test_preflight_reports_a_failed_extension_load(monkeypatch):
     """The method exists but the extension will not load (e.g. a mismatched architecture):
     same user-visible outcome, same fix."""
@@ -697,6 +759,7 @@ def test_preflight_reports_a_failed_extension_load(monkeypatch):
         def close(self):
             pass
 
+    monkeypatch.setattr(session_mod, "_database_url", lambda: SQLITE_URL)
     monkeypatch.setattr(session_mod, "_probe_sqlite_connection", lambda: RefusingConnection())
 
     with pytest.raises(ServerPreflightError) as excinfo:
@@ -724,6 +787,7 @@ def test_preflight_reports_a_missing_sqlite_vec_package(monkeypatch):
         def close(self):
             pass
 
+    monkeypatch.setattr(session_mod, "_database_url", lambda: SQLITE_URL)
     monkeypatch.setattr(session_mod, "_probe_sqlite_connection", lambda: WorkingConnection())
     # A None entry makes `import sqlite_vec` raise ImportError.
     monkeypatch.setitem(sys.modules, "sqlite_vec", None)
@@ -735,6 +799,45 @@ def test_preflight_reports_a_missing_sqlite_vec_package(monkeypatch):
     assert "sqlite-vec package is missing" in message
     assert "uv sync" in message
     assert "--enable-loadable-sqlite-extensions" not in message  # not an interpreter problem
+
+
+def test_owned_mode_starts_a_postgres_deployment_the_sqlite_preflight_would_refuse(monkeypatch):
+    """End to end through the CLI, with the *real* preflight and a stripped interpreter.
+
+    A Postgres URL must reach the server; a SQLite one with the same broken interpreter
+    must be refused. This is the reviewer's reproduction, both halves of it.
+    """
+
+    class NoExtensionSupport:
+        def __getattr__(self, name):
+            raise AttributeError(f"'sqlite3.Connection' object has no attribute {name!r}")
+
+        def close(self):
+            pass
+
+    started: list[int] = []
+
+    def fake_starter(*, port=0):
+        started.append(port)
+        return _FakeOwned()
+
+    monkeypatch.setattr(session_mod, "_probe_sqlite_connection", lambda: NoExtensionSupport())
+    monkeypatch.setattr(cli_mod, "start_owned_server", fake_starter)
+    monkeypatch.setattr(cli_mod, "OpenBotClient", _FakeClient)
+    monkeypatch.setattr(cli_mod, "run_session", lambda client, thread_id, **kwargs: 0)
+
+    monkeypatch.setattr(session_mod, "_database_url", lambda: POSTGRES_URL)
+    postgres_result = _invoke([])
+    assert postgres_result.exit_code == 0, postgres_result.output
+    assert "enable_load_extension" not in postgres_result.output
+    assert started == [0]  # the server really was started
+
+    started.clear()
+    monkeypatch.setattr(session_mod, "_database_url", lambda: SQLITE_URL)
+    sqlite_result = _invoke([])
+    assert sqlite_result.exit_code == 1, sqlite_result.output
+    assert "--enable-loadable-sqlite-extensions" in sqlite_result.output
+    assert started == []  # refused before anything was bound
 
 
 def test_start_owned_server_sets_listen_port_only_while_building_the_app(monkeypatch):
