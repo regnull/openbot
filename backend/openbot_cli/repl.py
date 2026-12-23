@@ -1,0 +1,392 @@
+"""The interactive single-thread REPL.
+
+One session = one thread. The user types a message, it is posted to the thread, and
+the client then follows the thread's Server-Sent-Events stream until the bots have
+gone quiet, printing replies and streamed text as they arrive. That is the same
+model the Electron UI uses (post a message, reduce the bus events on top of a
+thread fetch), narrowed to one thread and one terminal.
+
+Two deliberate differences from the browser UI, both because a terminal has no
+inbox and no second window:
+
+* the thread is never "acked" — there is no inbox badge to keep honest;
+* the turn ends when the thread is quiescent (no open runs, no waiting bots), so
+  the prompt comes back on its own instead of the user having to guess.
+
+Everything the client prints goes through a single ``output`` callable and is
+written by the main thread only; the SSE reader runs on a background thread and
+merely enqueues events. That keeps streamed bot text from interleaving with the
+prompt.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from openbot_cli.client import OpenBotClient, OpenBotClientError
+from openbot_cli.formatting import format_message
+
+# Run statuses that mean "a bot is still working on this thread" (frontend
+# src/lib/threadState.ts OPEN_RUN_STATUSES).
+OPEN_RUN_STATUSES = frozenset({"queued", "running", "waiting_human"})
+
+# A turn is over once nothing is open and no event has arrived for this long after a
+# bot has been seen working. The grace period absorbs the small gap between the last
+# event and the run's status update being published.
+QUIET_GRACE_SECONDS = 1.5
+# How long to wait for a bot to pick up a freshly posted message before giving up and
+# returning the prompt. Covers server round-trips; a bot that never replies (nobody
+# addressed, or all bots disabled) must not leave the user stuck.
+TURN_START_TIMEOUT_SECONDS = 20.0
+# How long to block on the event queue before doing a reconcile pass.
+POLL_SECONDS = 0.25
+# How often to re-fetch the thread while runs are open, to catch a run that ended
+# while the stream was down (the UI's `missedRunEnds` reconciliation).
+RECONCILE_SECONDS = 3.0
+
+HELP_TEXT = """\
+Commands:
+  /help          Show this help
+  /bots          List the bots available on this server
+  /exit          End the session (also: /quit, exit, quit, Ctrl-D)
+Anything else is sent to the thread as a message. Address a bot with @handle.
+Ctrl-C at the prompt ends the session; Ctrl-C while a bot is replying just stops
+watching (the bot keeps working in the thread)."""
+
+
+class _EventPump:
+    """Reads the SSE stream on a background thread and enqueues parsed events.
+
+    A blocking generator cannot be polled with a timeout, and the turn loop needs to
+    interleave event handling with periodic reconciliation, so the stream is drained
+    here and handed over through a queue.
+    """
+
+    def __init__(self, client: OpenBotClient, thread_id: str) -> None:
+        self._client = client
+        self._thread_id = thread_id
+        self.queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._drain, name="openbot-cli-sse", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+    def _drain(self) -> None:
+        try:
+            for item in self._client.stream_events(thread_id=self._thread_id):
+                if self._stop.is_set():
+                    return
+                self.queue.put(item)
+        except (OpenBotClientError, OSError):
+            # The stream dropped; the reconcile pass will pick up the final state.
+            return
+        except Exception:  # noqa: BLE001 - a background reader must never kill the session
+            return
+
+
+class TurnState:
+    """What the client knows about a thread's live work, reduced from bus events."""
+
+    def __init__(self, client: OpenBotClient, input_fn: Callable[[str], str] = input) -> None:
+        self.client = client
+        self.open_runs: dict[str, dict[str, Any]] = {}
+        self.waiters: list[dict[str, Any]] = []
+        self.seen_messages: set[str] = set()
+        self.streaming_run: str | None = None
+        self.mid_line = False
+        # Set once any run/waiting bot has been seen this turn; distinguishes "no bot
+        # ever picked the message up" from "a bot ran and finished".
+        self.ever_active = False
+        self.input_fn = input_fn
+
+    def seed(self, detail: dict[str, Any]) -> None:
+        """Adopt a thread fetch as the baseline, like the UI's `hydrate`."""
+        self.open_runs = {r["id"]: r for r in detail.get("runs", []) if r.get("status") in OPEN_RUN_STATUSES}
+        self.waiters = list(detail.get("waiters") or [])
+        self.seen_messages.update(m["id"] for m in detail.get("messages", []) if "id" in m)
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.open_runs or self.waiters)
+
+
+def _emit(output: Callable[[str], None], text: str) -> None:
+    output(text)
+
+
+def run_session(
+    client: OpenBotClient,
+    thread_id: str,
+    *,
+    title: str = "",
+    input_fn: Callable[[str], str] = input,
+    output: Callable[[str], None] = print,
+    quiet_grace: float = QUIET_GRACE_SECONDS,
+    reconcile_seconds: float = RECONCILE_SECONDS,
+    start_timeout: float = TURN_START_TIMEOUT_SECONDS,
+) -> int:
+    """Run the interactive loop against one thread; returns a process exit code."""
+    _emit(output, f"OpenBot session — thread {thread_id}")
+    if title:
+        _emit(output, f"  {title}")
+    _emit(output, "Type a message and press Enter. /help for commands, /exit to end.\n")
+
+    state = TurnState(client, input_fn)
+    # The stream is opened once for the whole session, before the first message, so a
+    # run started by that message cannot begin before we are listening (published
+    # events are not replayed). One long-lived reader is also cheaper than reconnecting
+    # for every turn.
+    pump = _EventPump(client, thread_id)
+    pump.start()
+    try:
+        while True:
+            try:
+                line = input_fn("you> ")
+            except EOFError:
+                _emit(output, "\nEnding session.")
+                return 0
+            except KeyboardInterrupt:
+                _emit(output, "\nEnding session.")
+                return 0
+
+            text = line.strip()
+            if not text:
+                continue
+            if text in {"/exit", "/quit", "exit", "quit"}:
+                return 0
+            if text == "/help":
+                _emit(output, HELP_TEXT)
+                continue
+            if text == "/bots":
+                _print_bots(client, output)
+                continue
+
+            # Anything the pump has already queued (the previous turn's tail) is
+            # drained first, so this turn starts from a clean baseline.
+            _drain_queued(state, output, pump)
+            try:
+                result = client.send_message(thread_id, text)
+            except OpenBotClientError as e:
+                _emit(output, f"Could not send message: {e}")
+                continue
+            _emit(output, f"[you] {text}")
+            if result.get("unaddressed"):
+                # The server already knows no bot was addressed, so no run can start and
+                # there is nothing to wait for — say so and return the prompt at once.
+                _emit(output, "(no bot was addressed — mention one with @handle)")
+                continue
+            try:
+                _run_turn(client, thread_id, state, output, pump,
+                          quiet_grace=quiet_grace, reconcile_seconds=reconcile_seconds,
+                          start_timeout=start_timeout)
+            except KeyboardInterrupt:
+                _emit(output, "\nStopped watching; the bots keep working in this thread.")
+    finally:
+        pump.stop()
+
+
+def _drain_queued(state: TurnState, output: Callable[[str], None], pump: _EventPump) -> None:
+    while True:
+        try:
+            item = pump.queue.get_nowait()
+        except queue.Empty:
+            return
+        _handle_event(state, output, item)
+
+
+def _print_bots(client: OpenBotClient, output: Callable[[str], None]) -> None:
+    try:
+        bots = client.list_bots()
+    except OpenBotClientError as e:
+        _emit(output, f"Could not list bots: {e}")
+        return
+    if not bots:
+        _emit(output, "No bots on this server.")
+        return
+    for b in bots:
+        state = "active" if b.get("active") else ("disabled" if not b.get("enabled") else "idle")
+        _emit(output, f"@{b.get('handle')}  {b.get('name', '')}  [{state}]")
+
+
+def _run_turn(
+    client: OpenBotClient,
+    thread_id: str,
+    state: TurnState,
+    output: Callable[[str], None],
+    pump: _EventPump,
+    *,
+    quiet_grace: float,
+    reconcile_seconds: float,
+    start_timeout: float,
+) -> None:
+    """Follow the thread until the bots are quiet, printing replies as they arrive.
+
+    The turn only ends once a bot has actually been seen working (or the start
+    timeout expires). Ending on a mere quiet gap would race the bot: posting returns
+    as soon as the message is stored, and the run it wakes may be published a moment
+    later.
+    """
+    try:
+        state.seed(client.get_thread(thread_id))
+    except OpenBotClientError as e:
+        _emit(output, f"Could not read the thread: {e}")
+        return
+
+    state.ever_active = False
+    last_event = time.monotonic()
+    last_reconcile = time.monotonic()
+    started = time.monotonic()
+    while True:
+        now = time.monotonic()
+        quiet = not state.busy and (
+            (state.ever_active and now - last_event >= quiet_grace)
+            or (not state.ever_active and now - started >= start_timeout)
+        )
+        if quiet:
+            break
+        if state.open_runs and now - last_reconcile >= reconcile_seconds:
+            last_reconcile = now
+            _reconcile(client, thread_id, state, output)
+        try:
+            item = pump.queue.get(timeout=POLL_SECONDS)
+        except queue.Empty:
+            continue
+        last_event = time.monotonic()
+        _handle_event(state, output, item)
+    if state.mid_line:
+        _emit(output, "")
+        state.mid_line = False
+
+
+def _handle_event(
+    state: TurnState,
+    output: Callable[[str], None],
+    item: dict[str, Any],
+) -> None:
+    event = item.get("event", "message")
+    data = item.get("data")
+    if not isinstance(data, dict):
+        data = {}
+
+    if event == "message.created":
+        mid = data.get("id")
+        if mid and mid in state.seen_messages:
+            return
+        if mid:
+            state.seen_messages.add(mid)
+        if state.mid_line:
+            _emit(output, "")
+            state.mid_line = False
+        _emit(output, format_message(data))
+    elif event == "run.updated":
+        _handle_run_updated(state, output, data)
+    elif event == "run.event":
+        _handle_run_event(state, output, data)
+    elif event == "waiters.updated":
+        state.waiters = list(data.get("waiters") or [])
+        if state.waiters:
+            state.ever_active = True
+
+
+def _handle_run_updated(
+    state: TurnState,
+    output: Callable[[str], None],
+    run: dict[str, Any],
+) -> None:
+    run_id = run.get("id")
+    if not run_id:
+        return
+    status = run.get("status")
+    state.ever_active = True
+    if status in OPEN_RUN_STATUSES:
+        state.open_runs[run_id] = run
+    else:
+        state.open_runs.pop(run_id, None)
+        if state.streaming_run == run_id:
+            state.streaming_run = None
+    if status == "waiting_human" and run.get("interrupt"):
+        _answer_interrupt(state, output, run)
+
+
+def _handle_run_event(state: TurnState, output: Callable[[str], None], data: dict[str, Any]) -> None:
+    if data.get("type") != "text_delta":
+        return
+    delta = (data.get("payload") or {}).get("delta")
+    if not delta:
+        return
+    state.streaming_run = data.get("run_id")
+    _emit(output, str(delta))
+    state.mid_line = True
+
+
+def _answer_interrupt(state: TurnState, output: Callable[[str], None], run: dict[str, Any]) -> None:
+    """A bot has stopped for a person: ask the question here, like the UI's card."""
+    ask = state.input_fn
+    interrupt = run.get("interrupt") or {}
+    if interrupt.get("kind") == "question":
+        _emit(output, f"\n[bot is waiting] {interrupt.get('question', '')}")
+        try:
+            answer = ask("answer> ")
+        except (EOFError, KeyboardInterrupt):
+            _emit(output, "(no answer given; the bot stays paused)")
+            return
+        if not answer.strip():
+            return
+        _resume(state, output, run["id"], {"answer": answer})
+        return
+    actions = interrupt.get("actions") or []
+    _emit(output, f"\n[bot is waiting for approval of {len(actions)} tool call(s)]")
+    for a in actions:
+        _emit(output, f"  {a.get('name')} {a.get('args')}")
+    try:
+        reply = ask("approve all? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        _emit(output, "(no decision given; the bot stays paused)")
+        return
+    decisions = ["approve" if reply in {"y", "yes"} else "reject"] * len(actions)
+    _resume(state, output, run["id"], {"decisions": decisions})
+
+
+def _resume(state: TurnState, output: Callable[[str], None], run_id: str, body: dict[str, Any]) -> None:
+    try:
+        state.client.resume_run(run_id, **body)
+    except OpenBotClientError as e:
+        _emit(output, f"Could not resume the run: {e}")
+
+
+def _reconcile(
+    client: OpenBotClient,
+    thread_id: str,
+    state: TurnState,
+    output: Callable[[str], None],
+) -> None:
+    """Drop runs that finished while the stream was down.
+
+    ``GET /threads/{id}`` lists every *open* run, so a run we still hold as open that
+    the fetch no longer lists has ended; its final state has to be fetched directly
+    or the turn would never see the thread go quiet.
+    """
+    try:
+        detail = client.get_thread(thread_id)
+    except OpenBotClientError:
+        return
+    listed = {r["id"] for r in detail.get("runs", [])}
+    for run_id in list(state.open_runs):
+        if run_id in listed:
+            continue
+        try:
+            final = client.get_run(run_id)
+        except OpenBotClientError:
+            state.open_runs.pop(run_id, None)
+            continue
+        _handle_run_updated(state, output, final)
+    state.waiters = list(detail.get("waiters") or [])
