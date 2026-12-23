@@ -1,15 +1,23 @@
 """Tests for the OpenBot terminal client.
 
-All HTTP is mocked via ``httpx.MockTransport`` — no live server is required. The
-``OpenBotClient`` is constructed with a prebuilt ``httpx.Client`` so the tests
-exercise the request/parse logic without sockets, and ``stream_events`` is
-monkeypatched for the ``watch`` path.
+Two flavours of test live here:
+
+* the HTTP client and the REPL are driven with a mocked transport
+  (``httpx.MockTransport``) or a fake client object, so nothing needs a real server;
+* the server lifecycle (``openbot_cli.session``) is exercised for real: a small ASGI
+  app is run by uvicorn on a pre-bound socket on a background thread, and the
+  assertions cover health, shutdown and — the point of the exercise — that the port
+  is released and no thread is left behind.
 """
 
 from __future__ import annotations
 
 import json
+import threading
+import time
 from collections.abc import Iterator
+from types import SimpleNamespace
+from typing import ClassVar
 
 import httpx
 import pytest
@@ -17,7 +25,15 @@ from click.testing import CliRunner
 from httpx import SyncByteStream
 
 from openbot_cli import cli as cli_mod
-from openbot_cli.client import GitHubIssuesClient, OpenBotClient, OpenBotClientError
+from openbot_cli.client import OpenBotClient, OpenBotClientError
+from openbot_cli.formatting import format_message, format_ts
+from openbot_cli.repl import HELP_TEXT, run_session
+from openbot_cli.session import (
+    ServerStartupError,
+    bind_local_socket,
+    check_attached_server,
+    start_owned_server,
+)
 
 
 class _SS(SyncByteStream):
@@ -83,6 +99,21 @@ def test_get_thread_uses_limit_param():
     assert captured["params"]["limit"] == "12"
 
 
+def test_create_thread_posts_title_and_handles():
+    captured = {}
+
+    def handler(req):
+        if req.url.path == "/api/v1/threads" and req.method == "POST":
+            captured["body"] = json.loads(req.content)
+            return _json_response({"id": "t1", "title": "auto"}, status=201)
+        return _json_response({}, status=404)
+
+    c = _client(handler)
+    thread = c.create_thread(title="", handles=[])
+    assert captured["body"] == {"title": "", "handles": []}
+    assert thread["id"] == "t1"
+
+
 def test_send_message_posts_body_and_returns_addressed():
     captured = {}
 
@@ -136,6 +167,22 @@ def test_list_bots_and_runs():
     assert c.list_runs("t1") == runs
 
 
+def test_resume_run_posts_answer_and_decisions():
+    captured = {}
+
+    def handler(req):
+        if req.url.path == "/api/v1/runs/r1/resume" and req.method == "POST":
+            captured["body"] = json.loads(req.content)
+            return _json_response({"id": "r1", "status": "running"})
+        return _json_response({}, status=404)
+
+    c = _client(handler)
+    c.resume_run("r1", answer="yes")
+    assert captured["body"] == {"answer": "yes"}
+    c.resume_run("r1", decisions=["approve", "reject"])
+    assert captured["body"] == {"decisions": ["approve", "reject"]}
+
+
 def test_health_probe_is_public_path():
     captured = {}
 
@@ -168,27 +215,6 @@ def test_stream_events_yields_parsed_events():
     assert events[1] == {"event": "message", "plain": True}
 
 
-def test_github_issues_calls_rest_api(monkeypatch):
-    captured = {}
-
-    class FakeResp:
-        status_code = 200
-        text = ""
-
-        def json(self):
-            return [{"number": 1, "title": "Bug", "state": "open", "labels": []}]
-
-    def fake_get(url, params=None, headers=None, timeout=None):
-        captured["url"] = url
-        captured["params"] = params
-        return FakeResp()
-
-    monkeypatch.setattr(httpx, "get", fake_get)
-    issues = GitHubIssuesClient().list_issues(repo="regnull/openbot")
-    assert captured["url"].endswith("/repos/regnull/openbot/issues")
-    assert issues[0]["number"] == 1
-
-
 def test_client_error_on_4xx():
     c = _client(lambda req: _json_response({"detail": "nope"}, status=404))
     with pytest.raises(OpenBotClientError):
@@ -196,181 +222,641 @@ def test_client_error_on_4xx():
 
 
 # ---------------------------------------------------------------------------
-# CLI integration tests (CliRunner with injected client)
+# Formatting (pure helpers)
 # ---------------------------------------------------------------------------
 
-def _runner_with_client(c: OpenBotClient) -> CliRunner:
-    runner = CliRunner()
-
-    def invoke(args=None, **kwargs):
-        # Callers pass a single command list (e.g. ["threads"]); forward it
-        # directly to click so we don't accidentally nest it inside a tuple,
-        # which would make click iterate over a list and raise
-        # "unhashable type: 'list'" while parsing.
-        kwargs.setdefault("obj", {})
-        kwargs["obj"]["client"] = c
-        kwargs["obj"]["base_url"] = c.base_url
-        kwargs["obj"]["api_key"] = c.api_key
-        return runner.invoke(cli_mod.cli, args, **kwargs)
-
-    return invoke
+def test_format_message_includes_mentions_and_truncates():
+    text = format_message(
+        {
+            "sender_name": "you",
+            "created_at": "2026-10-20T10:00:00Z",
+            "content": "x" * 600,
+            "mentions": ["eng"],
+        }
+    )
+    assert "you → @eng:" in text
+    assert "more chars]" in text
 
 
-def test_cli_threads_lists():
-    c = _client(lambda req: _json_response([{"id": "t1", "title": "Hi", "default_bot_handle": "eng", "active": False}]))
-    run = _runner_with_client(c)
-    result = run(["threads"])
+def test_format_ts_handles_missing_and_bad_values():
+    assert format_ts(None) == "—"
+    assert format_ts("not-a-timestamp") == "not-a-timestamp"
+
+
+# ---------------------------------------------------------------------------
+# Arg parsing: one command, no subcommands, no removed flags
+# ---------------------------------------------------------------------------
+
+def _invoke(args):
+    return CliRunner().invoke(cli_mod.cli, args)
+
+
+def test_help_lists_the_two_modes_and_no_subcommands():
+    result = _invoke(["--help"])
     assert result.exit_code == 0, result.output
-    assert "t1" in result.output
-    assert "@eng" in result.output
+    assert "--server" in result.output
+    assert "--api-key" in result.output
+    assert "--port" in result.output
+    for gone in ("connect", "threads", "watch", "issues", "--json"):
+        assert gone not in result.output
 
 
-def test_cli_thread_shows_messages():
-    detail = {
-        "title": "Trip",
-        "default_bot_handle": "eng",
-        "participants": [],
-        "has_more": False,
-        "messages": [
-            {"sender_name": "you", "created_at": "2026-10-20T10:00:00Z", "content": "hello", "mentions": ["eng"]}
+@pytest.mark.parametrize("removed", ["connect", "threads", "send", "bots", "runs", "run", "issues"])
+def test_removed_subcommands_are_gone(removed):
+    """Every old subcommand is gone: click now sees them as stray arguments."""
+    result = _invoke([removed])
+    assert result.exit_code == 2, result.output
+    assert "No such command" in result.output or "Got unexpected extra argument" in result.output
+
+
+@pytest.mark.parametrize("flag", ["--json", "--base-url", "--config"])
+def test_removed_flags_are_gone(flag):
+    result = _invoke([flag, "x"])
+    assert result.exit_code == 2, result.output
+
+
+# ---------------------------------------------------------------------------
+# cli command: owned vs attached lifecycle (all seams faked)
+# ---------------------------------------------------------------------------
+
+class _FakeOwned:
+    def __init__(self, base_url="http://127.0.0.1:9999"):
+        self.base_url = base_url
+        self.stop_calls = 0
+
+    def stop(self):
+        self.stop_calls += 1
+
+
+class _FakeClient:
+    """Stands in for OpenBotClient: records calls, answers the few endpoints used."""
+
+    instances: ClassVar[list[_FakeClient]] = []
+
+    def __init__(self, base_url, api_key=None):
+        self.base_url = base_url
+        self.api_key = api_key
+        self.threads = []
+        type(self).instances.append(self)
+
+    def create_thread(self, title="", handles=None, default_bot=None):
+        self.threads.append({"title": title, "handles": handles or []})
+        return {"id": "t-new", "title": "auto-named"}
+
+    def list_bots(self):
+        return []
+
+
+@pytest.fixture
+def seams(monkeypatch):
+    """Wire the cli module to fakes and expose the recorders."""
+    record: dict = {}
+
+    _FakeClient.instances = []
+
+    def fake_starter(*, port=0):
+        record["started_port"] = port
+        owned = _FakeOwned()
+        record["owned"] = owned
+        return owned
+
+    def fake_session(client, thread_id, **kwargs):
+        record["session"] = {"client": client, "thread_id": thread_id, **kwargs}
+        return 0
+
+    monkeypatch.setattr(cli_mod, "start_owned_server", fake_starter)
+    monkeypatch.setattr(cli_mod, "OpenBotClient", _FakeClient)
+    monkeypatch.setattr(cli_mod, "run_session", fake_session)
+    monkeypatch.setattr(cli_mod, "check_attached_server", lambda url, key=None: record.setdefault("checked", (url, key)))
+    return record
+
+
+def test_owned_mode_starts_a_server_and_stops_it_on_exit(seams):
+    result = _invoke([])
+    assert result.exit_code == 0, result.output
+    assert "Started a local OpenBot server at http://127.0.0.1:9999" in result.output
+    assert "Thread: t-new" in result.output
+    assert "Local server stopped." in result.output
+    # Started once, stopped once — and the session ran against the new thread.
+    assert seams["started_port"] == 0
+    assert seams["owned"].stop_calls == 1
+    assert seams["session"]["thread_id"] == "t-new"
+    assert seams["session"]["input_fn"] is input
+    # The thread is created empty, exactly like the UI's "New thread" button.
+    assert _FakeClient.instances[0].threads == [{"title": "", "handles": []}]
+    assert _FakeClient.instances[0].base_url == "http://127.0.0.1:9999"
+
+
+def test_owned_mode_forwards_the_port_and_uses_the_preset_title(seams):
+    result = _invoke(["--port", "8123"])
+    assert result.exit_code == 0, result.output
+    assert seams["started_port"] == 8123
+    assert seams["session"]["title"] == "auto-named"
+
+
+def test_owned_mode_stops_the_server_even_when_the_session_blows_up(seams, monkeypatch):
+    def boom(client, thread_id, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_mod, "run_session", boom)
+    result = _invoke([])
+    # The server must be torn down despite the failure; the exit is non-zero.
+    assert seams["owned"].stop_calls == 1
+    assert result.exit_code != 0
+
+
+def test_attached_mode_never_starts_or_stops_a_server(seams, monkeypatch):
+    def explode(*, port=0):
+        raise AssertionError("attached mode must not start a server")
+
+    monkeypatch.setattr(cli_mod, "start_owned_server", explode)
+    result = _invoke(["--server", "http://remote.test:8000/"])
+    assert result.exit_code == 0, result.output
+    assert "Local server stopped." not in result.output
+    assert "Started a local OpenBot server" not in result.output
+    # The trailing slash is normalised, and the health probe saw the same URL.
+    assert _FakeClient.instances[0].base_url == "http://remote.test:8000"
+    assert seams["checked"] == ("http://remote.test:8000", None)
+    assert seams["session"]["thread_id"] == "t-new"
+
+
+def test_attached_mode_passes_the_api_key_to_probe_and_client(seams):
+    result = _invoke(["--server", "http://remote.test:8000", "--api-key", "sek"])
+    assert result.exit_code == 0, result.output
+    assert seams["checked"] == ("http://remote.test:8000", "sek")
+    assert _FakeClient.instances[0].api_key == "sek"
+
+
+def test_attached_mode_fails_fast_on_an_unreachable_server(seams, monkeypatch):
+    def unreachable(url, key=None):
+        raise ServerStartupError(f"could not reach the OpenBot server at {url}")
+
+    monkeypatch.setattr(cli_mod, "check_attached_server", unreachable)
+    result = _invoke(["--server", "http://nope.test:1"])
+    assert result.exit_code == 1, result.output
+    assert "could not reach the OpenBot server" in result.output
+    assert "session" not in seams  # the REPL never opened
+
+
+def test_owned_mode_reports_a_startup_failure(seams, monkeypatch):
+    def fail(*, port=0):
+        raise ServerStartupError("boom")
+
+    monkeypatch.setattr(cli_mod, "start_owned_server", fail)
+    result = _invoke([])
+    assert result.exit_code == 1, result.output
+    assert "could not start an OpenBot server: boom" in result.output
+
+
+def test_owned_mode_reports_a_port_collision(seams, monkeypatch):
+    def fail(*, port=0):
+        raise OSError(48, "Address already in use")
+
+    monkeypatch.setattr(cli_mod, "start_owned_server", fail)
+    result = _invoke(["--port", "8000"])
+    assert result.exit_code == 1, result.output
+    assert "Address already in use" in result.output
+
+
+def test_thread_creation_failure_still_stops_an_owned_server(seams, monkeypatch):
+    class FailingClient(_FakeClient):
+        def create_thread(self, title="", handles=None, default_bot=None):
+            raise OpenBotClientError("POST /api/v1/threads -> 500: nope")
+
+    monkeypatch.setattr(cli_mod, "OpenBotClient", FailingClient)
+    result = _invoke([])
+    assert result.exit_code == 1, result.output
+    assert "could not open a new thread" in result.output
+    assert seams["owned"].stop_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Server lifecycle, for real: pre-bound socket + uvicorn on a thread
+# ---------------------------------------------------------------------------
+
+def _mini_app(bus=None):
+    """A tiny ASGI app with the one route the client probes, plus a fake event bus."""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/api/v1/health")
+    def health():
+        return {"status": "ok"}
+
+    if bus is not None:
+        app.state.services = SimpleNamespace(bus=bus)
+    return app
+
+
+class _FakeBus:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def test_bind_local_socket_picks_a_free_port():
+    sock = bind_local_socket()
+    try:
+        assert sock.getsockname()[0] == "127.0.0.1"
+        assert sock.getsockname()[1] > 0
+    finally:
+        sock.close()
+
+
+def test_owned_server_serves_health_and_releases_its_port_on_stop():
+    bus = _FakeBus()
+    owned = start_owned_server(app_factory=lambda: _mini_app(bus))
+    try:
+        assert owned.alive
+        assert owned.base_url == f"http://127.0.0.1:{owned.port}"
+        resp = httpx.get(f"{owned.base_url}/api/v1/health", timeout=5.0)
+        assert resp.status_code == 200
+    finally:
+        owned.stop()
+
+    assert not owned.alive
+    # The bus was closed first: an open SSE stream would otherwise keep uvicorn's
+    # shutdown from draining (see OwnedServer.stop's docstring).
+    assert bus.closed is True
+    # Nothing is listening any more: the port can be bound again immediately, which is
+    # what "no orphan server" means in practice.
+    sock = bind_local_socket(port=owned.port)
+    sock.close()
+    # stop() is idempotent.
+    owned.stop()
+
+
+def test_owned_server_raises_when_the_port_is_taken():
+    taken = bind_local_socket()
+    try:
+        with pytest.raises(OSError):
+            start_owned_server(port=taken.getsockname()[1], app_factory=_mini_app)
+    finally:
+        taken.close()
+
+
+def test_owned_server_raises_when_the_app_never_becomes_healthy():
+    def broken():
+        raise RuntimeError("app factory blew up")
+
+    with pytest.raises(RuntimeError, match="blew up"):
+        start_owned_server(app_factory=broken)
+
+
+def test_owned_server_leaves_no_thread_behind():
+    before = {t.name for t in threading.enumerate()}
+    owned = start_owned_server(app_factory=_mini_app)
+    assert "openbot-cli-server" in {t.name for t in threading.enumerate()}
+    owned.stop()
+    after = {t.name for t in threading.enumerate()}
+    assert "openbot-cli-server" not in after - before
+    assert "openbot-cli-server" not in after
+
+
+def test_start_owned_server_sets_listen_port_only_while_building_the_app(monkeypatch):
+    """The port is exported for the app factory, then the environment is put back."""
+    import os
+
+    seen: list[str | None] = []
+
+    def factory():
+        seen.append(os.environ.get("OPENBOT_LISTEN_PORT"))
+        return _mini_app()
+
+    monkeypatch.delenv("OPENBOT_LISTEN_PORT", raising=False)
+    owned = start_owned_server(app_factory=factory)
+    try:
+        assert seen == [str(owned.port)]
+        assert "OPENBOT_LISTEN_PORT" not in os.environ
+    finally:
+        owned.stop()
+
+
+def test_check_attached_server_accepts_a_live_server_and_rejects_a_dead_one():
+    owned = start_owned_server(app_factory=_mini_app)
+    try:
+        check_attached_server(owned.base_url)  # does not raise
+    finally:
+        owned.stop()
+    with pytest.raises(ServerStartupError, match="could not reach the OpenBot server"):
+        check_attached_server(owned.base_url)
+
+
+# ---------------------------------------------------------------------------
+# REPL: one thread, one prompt, events printed as they arrive
+# ---------------------------------------------------------------------------
+
+def _detail(**over):
+    detail = {"id": "t1", "title": "auto-named", "messages": [], "runs": [], "waiters": []}
+    detail.update(over)
+    return detail
+
+
+class _FakeReplClient:
+    """The slice of OpenBotClient the REPL uses, recording everything it is asked."""
+
+    def __init__(self, detail=None, events=(), send_result=None, send_wait=2.0):
+        self.detail = detail or _detail()
+        self.events = list(events)
+        self.send_result = send_result or {"message": {"id": "m1"}, "addressed": ["chief_of_staff"], "unaddressed": False}
+        self.sent: list[str] = []
+        self.resumed: list[tuple[str, dict]] = []
+        self.streams = 0
+        self.send_wait = send_wait
+        # A real server publishes nothing for a thread until a message arrives, so the
+        # fake stream holds off until the first send. That also keeps the
+        # drain-before-send step empty, so the turn (never the drain) sees the events.
+        self._sent = threading.Event()
+
+    def send_message(self, thread_id, content, to=None, sender=None):
+        self.sent.append(content)
+        self._sent.set()
+        return self.send_result
+
+    def get_thread(self, thread_id, limit=50):
+        return self.detail
+
+    def list_bots(self):
+        return [{"handle": "chief_of_staff", "name": "Chief of Staff", "enabled": True, "active": True}]
+
+    def resume_run(self, run_id, *, answer=None, decisions=None):
+        body = {}
+        if answer is not None:
+            body["answer"] = answer
+        if decisions:
+            body["decisions"] = decisions
+        self.resumed.append((run_id, body))
+        return {"id": run_id, "status": "running"}
+
+    def stream_events(self, thread_id=None):
+        self.streams += 1
+        self._sent.wait(self.send_wait)
+        yield from self.events
+
+
+def _scripted(lines):
+    """An input_fn that hands out `lines` then raises EOFError."""
+    it = iter(list(lines))
+
+    def ask(prompt=""):
+        try:
+            return next(it)
+        except StopIteration:
+            raise EOFError from None
+
+    return ask
+
+
+class _Output:
+    """A recording sink: callable like ``print``, keeping every line for assertions."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def __call__(self, text: str) -> None:
+        self.lines.append(text)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+def test_repl_reports_the_thread_and_exits_on_eof():
+    c = _FakeReplClient()
+    out = _Output()
+    code = run_session(c, "t1", title="auto-named", input_fn=_scripted([]), output=out, quiet_grace=0.01)
+    assert code == 0
+    text = out.text
+    assert "OpenBot session — thread t1" in text
+    assert "auto-named" in text
+    assert "Ending session." in text
+    assert c.sent == []
+
+
+def test_repl_slash_exit_and_slash_help():
+    c = _FakeReplClient()
+    out = _Output()
+    code = run_session(c, "t1", input_fn=_scripted(["/help", "/exit"]), output=out, quiet_grace=0.01)
+    assert code == 0
+    assert HELP_TEXT in out.text
+    assert c.sent == []
+
+
+def test_repl_bots_lists_handles():
+    c = _FakeReplClient()
+    out = _Output()
+    run_session(c, "t1", input_fn=_scripted(["/bots", "/exit"]), output=out, quiet_grace=0.01)
+    assert "@chief_of_staff" in out.text
+
+
+def test_repl_one_turn_streams_text_and_the_reply():
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "running"}},
+        {"event": "run.event", "data": {"run_id": "r1", "type": "text_delta", "payload": {"delta": "Aye, "}}},
+        {"event": "run.event", "data": {"run_id": "r1", "type": "text_delta", "payload": {"delta": "on it."}}},
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
+        {
+            "event": "message.created",
+            "data": {
+                "id": "m2",
+                "sender_name": "chief_of_staff",
+                "content": "Aye, on it.",
+                "created_at": "2026-10-20T10:00:00Z",
+                "mentions": [],
+            },
+        },
+    ]
+    c = _FakeReplClient(events=events)
+    out = _Output()
+    code = run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["@chief_of_staff ring the bells"]),
+        output=out,
+        quiet_grace=0.01,
+        start_timeout=0.5,
+    )
+    assert code == 0
+    text = out.text
+    assert c.sent == ["@chief_of_staff ring the bells"]
+    assert "[you] @chief_of_staff ring the bells" in text
+    assert "on it." in text
+    # The trickle of deltas is flushed onto its own line once the reply lands.
+    assert "[2026-10-20" in text and "chief_of_staff" in text
+    # One long-lived stream for the whole session, opened before the first message.
+    assert c.streams == 1
+
+
+def test_repl_reports_a_message_nobody_was_addressed_by():
+    c = _FakeReplClient(send_result={"message": {"id": "m1"}, "addressed": [], "unaddressed": True})
+    out = _Output()
+    run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["hello?"]),
+        output=out,
+        quiet_grace=0.01,
+        start_timeout=0.05,
+    )
+    assert "no bot was addressed" in out.text
+    # The server said nobody was addressed, so there is nothing to wait for: the turn is
+    # skipped entirely rather than stalling for `start_timeout`.
+    assert out.lines.count("you> ") == 0
+
+
+def test_repl_does_not_stall_when_nobody_was_addressed():
+    """An unaddressed message returns the prompt immediately (no start timeout wait)."""
+    c = _FakeReplClient(send_result={"message": {"id": "m1"}, "addressed": [], "unaddressed": True})
+    out = _Output()
+    started = time.monotonic()
+    code = run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["hello?", "/exit"]),
+        output=out,
+        quiet_grace=0.01,
+        start_timeout=30.0,  # would dominate the runtime if it were ever waited on
+    )
+    assert code == 0
+    assert time.monotonic() - started < 5.0
+    assert c.sent == ["hello?"]
+
+
+def test_repl_gives_up_waiting_for_a_bot_and_returns_the_prompt():
+    """A message no bot picks up must not hang the session."""
+    c = _FakeReplClient()  # no events at all
+    out = _Output()
+    code = run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["hello?", "/exit"]),
+        output=out,
+        quiet_grace=0.01,
+        start_timeout=0.05,
+    )
+    assert code == 0
+    assert c.sent == ["hello?"]
+
+
+def test_repl_answers_a_question_interrupt_and_resumes_the_run():
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "running"}},
+        {
+            "event": "run.updated",
+            "data": {
+                "id": "r1",
+                "status": "waiting_human",
+                "interrupt": {"kind": "question", "question": "Which gate?"},
+            },
+        },
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
+    ]
+    c = _FakeReplClient(events=events)
+    out = _Output()
+    code = run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["muster the riders", "the east gate"]),
+        output=out,
+        quiet_grace=0.01,
+        start_timeout=0.5,
+    )
+    assert code == 0
+    text = out.text
+    assert "Which gate?" in text
+    assert c.resumed == [("r1", {"answer": "the east gate"})]
+
+
+def test_repl_approves_a_tool_approval_interrupt():
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "running"}},
+        {
+            "event": "run.updated",
+            "data": {
+                "id": "r1",
+                "status": "waiting_human",
+                "interrupt": {
+                    "kind": "tool-approval",
+                    "actions": [{"name": "run_shell"}, {"name": "write_file"}],
+                },
+            },
+        },
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
+    ]
+    c = _FakeReplClient(events=events)
+    out = _Output()
+    run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["fix it", "y"]),
+        output=out,
+        quiet_grace=0.01,
+        start_timeout=0.5,
+    )
+    assert "run_shell" in out.text
+    assert c.resumed == [("r1", {"decisions": ["approve", "approve"]})]
+
+
+def test_repl_rejects_when_the_person_declines():
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "running"}},
+        {
+            "event": "run.updated",
+            "data": {
+                "id": "r1",
+                "status": "waiting_human",
+                "interrupt": {"kind": "tool-approval", "actions": [{"name": "run_shell"}]},
+            },
+        },
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
+    ]
+    c = _FakeReplClient(events=events)
+    out = _Output()
+    run_session(c, "t1", input_fn=_scripted(["do it", "n"]), output=out, quiet_grace=0.01, start_timeout=0.5)
+    assert c.resumed == [("r1", {"decisions": ["reject"]})]
+
+
+def test_repl_ignores_its_own_message_echoed_back():
+    """The POST echoes the message onto the bus; it is printed once, not twice."""
+    echo = {
+        "id": "m1",
+        "sender_name": "you",
+        "content": "hello there",
+        "created_at": "2026-10-20T10:00:00Z",
+        "mentions": [],
+    }
+    c = _FakeReplClient(
+        detail=_detail(messages=[echo]),
+        events=[
+            {"event": "message.created", "data": echo},
+            {"event": "run.updated", "data": {"id": "r1", "status": "running"}},
+            {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
         ],
-    }
-    c = _client(lambda req: _json_response(detail) if req.method == "GET" and "/threads/" in req.url.path else _json_response({}))
-    result = _runner_with_client(c)(["thread", "t1"])
-    assert result.exit_code == 0, result.output
-    assert "hello" in result.output
-    assert "@eng" in result.output
+    )
+    out = _Output()
+    run_session(c, "t1", input_fn=_scripted(["hello there"]), output=out, quiet_grace=0.01, start_timeout=0.5)
+    text = out.text
+    assert text.count("hello there") == 1
 
 
-def test_cli_send_posts_and_reports_addressed():
-    captured = {}
+def test_repl_survives_a_send_error_and_keeps_the_prompt():
+    class Failing(_FakeReplClient):
+        def send_message(self, thread_id, content, to=None, sender=None):
+            raise OpenBotClientError("POST -> 500: nope")
 
-    def handler(req):
-        if req.url.path.endswith("/messages"):
-            captured["body"] = json.loads(req.content)
-            return _json_response(
-                {"message": {"id": "m1", "sender_name": "you", "created_at": "2026-10-20T10:00:00Z"},
-                 "addressed": ["eng"], "unaddressed": False}, status=201)
-        return _json_response({}, status=404)
-
-    c = _client(handler)
-    result = _runner_with_client(c)(["send", "t1", "do the thing", "--bot", "@eng"])
-    assert result.exit_code == 0, result.output
-    assert captured["body"]["to"] == ["eng"]
-    assert "Addressed: @eng" in result.output
+    c = Failing()
+    out = _Output()
+    code = run_session(c, "t1", input_fn=_scripted(["hello", "/exit"]), output=out, quiet_grace=0.01)
+    assert code == 0
+    assert "Could not send message" in out.text
 
 
-def test_cli_bots_and_runs():
-    def handler(req):
-        if req.url.path == "/api/v1/bots":
-            return _json_response([{"id": "b1", "handle": "eng", "name": "Eng", "enabled": True, "active": True, "description": "d"}])
-        if req.url.path == "/api/v1/runs":
-            return _json_response([{"id": "r1", "actor_id": "a1", "thread_id": "t1", "status": "completed", "total_tokens": 5}])
-        return _json_response({}, status=404)
-
-    c = _client(handler)
-    r1 = _runner_with_client(c)(["bots"])
-    r2 = _runner_with_client(c)(["runs"])
-    assert r1.exit_code == 0 and "eng" in r1.output
-    assert r2.exit_code == 0 and "r1" in r2.output
-
-
-def test_cli_connect_saves_and_pings(tmp_path, monkeypatch):
-    cfg = tmp_path / "cfg.json"
-    captured = {}
-
-    class _FakeClient:
-        def __init__(self, base_url, api_key=None):
-            captured["base_url"] = base_url
-            captured["api_key"] = api_key
-
-        def ping(self):
-            captured["pinged"] = True
-            return {"status": "ok"}
-
-    monkeypatch.setattr(cli_mod, "OpenBotClient", _FakeClient)
-    runner = CliRunner()
-    result = runner.invoke(cli_mod.cli, ["connect", "https://example.test", "--api-key", "sek", "--config", str(cfg)])
-    assert result.exit_code == 0, result.output
-    assert "Saved connection" in result.output
-    assert "Connection OK" in result.output
-    assert captured["base_url"] == "https://example.test"
-    assert captured["api_key"] == "sek"
-    assert captured["pinged"] is True
-    saved = json.loads(cfg.read_text())
-    assert saved["base_url"] == "https://example.test"
-    assert saved["api_key"] == "sek"
-
-
-def test_cli_connect_warns_when_server_unreachable(tmp_path, monkeypatch):
-    cfg = tmp_path / "cfg.json"
-
-    class _FakeClient:
-        def __init__(self, base_url, api_key=None):
-            pass
-
-        def ping(self):
-            raise OpenBotClientError("GET /api/v1/health -> 500")
-
-    monkeypatch.setattr(cli_mod, "OpenBotClient", _FakeClient)
-    runner = CliRunner()
-    result = runner.invoke(cli_mod.cli, ["connect", "https://down.test", "--config", str(cfg)])
-    assert result.exit_code == 0, result.output
-    assert "Warning:" in result.output
-    # Config is still saved even though the probe failed.
-    assert json.loads(cfg.read_text())["base_url"] == "https://down.test"
-
-
-def test_cli_issues_fetches_github(monkeypatch):
-    class FakeResp:
-        status_code = 200
-        text = ""
-
-        def json(self):
-            return [{"number": 7, "title": "Broken thing", "state": "open", "labels": [{"name": "bug"}]}]
-
-    monkeypatch.setattr(httpx, "get", lambda *a, **k: FakeResp())
-    c = _client(lambda req: _json_response({}))
-    result = _runner_with_client(c)(["issues", "--repo", "regnull/openbot"])
-    assert result.exit_code == 0, result.output
-    assert "#7" in result.output
-    assert "Broken thing" in result.output
-
-
-def test_cli_thread_watch_streams(monkeypatch):
-    detail = {
-        "title": "Trip",
-        "default_bot_handle": "eng",
-        "participants": [],
-        "has_more": False,
-        "messages": [],
-    }
-
-    def sse_body():
-        yield b"event: message.created\ndata: " + json.dumps({"sender_name": "eng", "created_at": "2026-10-20T10:00:00Z", "content": "on it"}).encode() + b"\n\n"
-
-    def handler(req):
-        # The `thread` command first fetches the detail (JSON), then opens the
-        # SSE stream for `watch`; serve each with the right content type.
-        if req.url.path.startswith("/api/v1/events"):
-            return httpx.Response(200, stream=_SS(sse_body()), headers={"content-type": "text/event-stream"})
-        return _json_response(detail)
-
-    c = _client(handler)
-
-    # Yield one event then stop, so `watch` exits; emulate Ctrl+C via StopIteration.
-    original = c.stream_events
-
-    def fake_stream(thread_id=None):
-        for item in original(thread_id=thread_id):
-            yield item
-            break  # stop after the first event
-
-    monkeypatch.setattr(c, "stream_events", fake_stream)
-    result = _runner_with_client(c)(["thread", "t1", "watch"])
-    assert result.exit_code == 0, result.output
-    assert "on it" in result.output
-
+# ---------------------------------------------------------------------------
+# The command name contract
+# ---------------------------------------------------------------------------
 
 # The `openbot` command name is shared with the repository-root Electron launcher,
 # so the terminal client must claim `openbot_cli` and leave `openbot` alone.
