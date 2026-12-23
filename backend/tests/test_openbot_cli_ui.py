@@ -29,7 +29,14 @@ from prompt_toolkit.input.defaults import DummyInput
 from prompt_toolkit.output.vt100 import Vt100_Output
 
 from openbot_cli import ui as ui_mod
-from openbot_cli.ui import PlainUI, TuiUI, is_a_tty, make_ui, should_use_tui
+from openbot_cli.ui import (
+    PlainUI,
+    TuiUI,
+    is_a_tty,
+    make_ui,
+    should_use_tui,
+    tui_unavailable_reason,
+)
 
 _ANSI = re.compile(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -131,6 +138,124 @@ def test_make_ui_falls_back_when_the_tui_cannot_be_built(monkeypatch):
     out = _Output()
     ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(True), output=out)
     assert isinstance(ui, PlainUI)
+
+
+# ---------------------------------------------------------------------------
+# A TUI that was expected but did not appear must say why (no silent downgrade)
+# ---------------------------------------------------------------------------
+#
+# These are the regression guards for the reported bug: the client fell back to plain
+# output on an interactive terminal and there was nothing to tell the user (or us) why.
+# `tui_unavailable_reason` + the stderr notice in `make_ui` are the fix; revert either
+# and every test below that asserts a message fails. The silence tests pin the other
+# half of the contract: the *intended* fallbacks must stay quiet so pipes and CI output
+# are unaffected.
+
+
+def test_tui_unavailable_reason_names_the_non_tty_side():
+    # Both terminals (TUI runs) and both pipes (the documented scripting path) are not
+    # "unavailable" — they are the two intended outcomes, so no message.
+    assert tui_unavailable_reason(_RecordingStream(True), _RecordingStream(True)) is None
+    assert tui_unavailable_reason(_RecordingStream(False), _RecordingStream(False)) is None
+    # Exactly one side a terminal is the surprise worth reporting, and the message
+    # names which side (both directions, so neither branch can rot).
+    stdout_reason = tui_unavailable_reason(_RecordingStream(True), _RecordingStream(False))
+    stdin_reason = tui_unavailable_reason(_RecordingStream(False), _RecordingStream(True))
+    assert stdout_reason is not None and "stdout" in stdout_reason
+    assert stdin_reason is not None and "stdin" in stdin_reason
+
+
+def test_tui_unavailable_reason_is_quiet_when_plain_was_requested():
+    assert tui_unavailable_reason(_RecordingStream(True), _RecordingStream(True), plain=True) is None
+    assert (
+        tui_unavailable_reason(
+            _RecordingStream(True), _RecordingStream(True), env={"OPENBOT_CLI_PLAIN": "1"}
+        )
+        is None
+    )
+
+
+def test_make_ui_writes_a_reason_to_stderr_when_a_half_tty_disables_the_tui(capsys):
+    """The reported bug: a downgrade on a would-be interactive run must be loud.
+
+    One stream a terminal and the other not is the shape a wrapped/redirected session
+    takes; the old code silently returned PlainUI, leaving the user staring at plain
+    text with no clue. This asserts the one-line reason reaches stderr.
+    """
+    ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(False))
+    assert isinstance(ui, PlainUI)
+    err = capsys.readouterr().err
+    assert err.startswith("openbot_cli: ")
+    assert "stdout is not a terminal" in err
+
+
+def test_make_ui_reports_a_tui_construction_failure_loudly(capsys, monkeypatch):
+    """A TUI that raises must not vanish: fall back and name the exception."""
+    monkeypatch.setattr(
+        ui_mod, "TuiUI", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("kaboom"))
+    )
+    ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(True))
+    assert isinstance(ui, PlainUI)
+    err = capsys.readouterr().err
+    assert "rich UI unavailable" in err
+    assert "kaboom" in err
+
+
+def test_make_ui_stays_silent_when_both_streams_are_not_a_terminal(capsys):
+    """Pipes, redirection and CI get plain output and NO stderr noise."""
+    ui = make_ui(stdin=_RecordingStream(False), stdout=_RecordingStream(False))
+    assert isinstance(ui, PlainUI)
+    assert capsys.readouterr().err == ""
+
+
+def test_make_ui_stays_silent_for_plain_flag_and_env(capsys, monkeypatch):
+    ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(True), plain=True)
+    assert isinstance(ui, PlainUI)
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv("OPENBOT_CLI_PLAIN", "1")
+    ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(True))
+    assert isinstance(ui, PlainUI)
+    assert capsys.readouterr().err == ""
+
+
+def test_make_ui_stays_silent_when_the_tui_is_used(monkeypatch):
+    """A working TUI must not print a notice — the output is the UI itself."""
+
+    class _FakeTui:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(ui_mod, "TuiUI", _FakeTui)
+    ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(True))
+    assert isinstance(ui, _FakeTui)
+
+
+def test_make_ui_sends_the_notice_to_the_injected_stream():
+    """The notice goes to the stream it is handed, so a caller can capture it."""
+    sink = io.StringIO()
+    ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(False), notice_stream=sink)
+    assert isinstance(ui, PlainUI)
+    assert "stdout is not a terminal" in sink.getvalue()
+
+
+def test_make_ui_gives_the_tui_the_real_stdout_when_stdout_is_not_injected(monkeypatch):
+    """``stdout=None`` must resolve to ``sys.stdout``, not reach TuiUI as ``None``.
+
+    The old code passed the raw ``stdout`` argument, so an omitted stdout meant TuiUI
+    received ``None``; it has a default of its own, but relying on that couples the two
+    modules. This pins the resolution.
+    """
+    made: dict = {}
+
+    class _FakeTui:
+        def __init__(self, **kwargs):
+            made.update(kwargs)
+
+    monkeypatch.setattr(ui_mod, "TuiUI", _FakeTui)
+    monkeypatch.setattr(ui_mod.sys, "stdin", _RecordingStream(True))
+    monkeypatch.setattr(ui_mod.sys, "stdout", _RecordingStream(True))
+    make_ui()
+    assert made["stream"] is ui_mod.sys.stdout
 
 
 # ---------------------------------------------------------------------------

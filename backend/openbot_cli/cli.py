@@ -7,9 +7,10 @@ Electron UI. With ``--server URL`` it attaches to a server that is already runni
 instead of starting one. When you leave (``/exit``, Ctrl-C, Ctrl-D) the session ends
 and, in the owned case, the server is shut down again — no orphan process or port.
 
-The session uses a full-screen TUI (``prompt_toolkit``) when stdin and stdout are a
+The session uses an interactive TUI (``prompt_toolkit``) when stdin and stdout are a
 terminal, and the original plain line output otherwise (pipes, redirection, CI, or
-``--plain``) — see :mod:`openbot_cli.ui`.
+``--plain``) — see :mod:`openbot_cli.ui`. An unexpected downgrade (half a terminal, or a
+TUI that cannot build) prints one reason to stderr instead of silently going plain.
 
 The console script is ``openbot_cli``; the plain ``openbot`` command belongs to the
 repository-root Electron launcher and must not be shadowed (see backend/pyproject.toml).
@@ -47,10 +48,15 @@ Examples:
   openbot_cli --server http://host:8000 --api-key KEY
   openbot_cli --plain                      Force plain line output (no TUI).
 
-The interactive session uses a full-screen TUI (editable input, history, styled
-replies) when stdin and stdout are a terminal. Piped, redirected or run in CI it
-falls back to plain line output, so scripting is unaffected; --plain forces that
-fallback, as does OPENBOT_CLI_PLAIN=1.
+The interactive session uses a TUI (editable input, history, styled replies) when
+stdin and stdout are a terminal. Piped, redirected or run in CI it falls back to plain
+line output, so scripting is unaffected; --plain forces that fallback, as does
+OPENBOT_CLI_PLAIN=1.
+
+The plain fallback is quiet for those intended cases. If the TUI was expected but could
+not be used — only one of stdin/stdout is a terminal, or prompt_toolkit is missing or
+fails to start — one line explaining why is written to stderr, so a downgrade is never
+silent.
 
 Exit with /exit (or Ctrl-C / Ctrl-D). A server this command started is stopped
 again on exit; a server given with --server is left running.
