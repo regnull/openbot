@@ -19,6 +19,13 @@ sprinkled through it.
 ``prompt_toolkit`` is imported lazily (inside :class:`TuiUI`), so the plain renderer —
 and therefore every non-interactive caller — works even if the library is missing or
 broken. ``make_ui`` falls back to :class:`PlainUI` in that case rather than failing.
+
+That fallback is deliberately silent in exactly two cases, because neither is a fault:
+``--plain`` / ``OPENBOT_CLI_PLAIN=1`` (the user asked for plain) and *neither* stream
+being a terminal (the documented scripting path). Every other way the rich UI can fail
+to appear — a TUI that will not construct, or exactly one of stdin/stdout being a
+terminal, i.e. a half-redirected session — prints one line to stderr. A silent
+degradation is impossible to diagnose; the notice is what makes it a two-second fix.
 """
 
 from __future__ import annotations
@@ -286,6 +293,18 @@ def is_a_tty(stream: Any) -> bool:
         return False
 
 
+def _plain_requested(plain: bool, env: dict[str, str] | None) -> bool:
+    """True when the caller explicitly asked for plain output.
+
+    ``--plain`` and ``OPENBOT_CLI_PLAIN=1`` are the one silent fallback: the user
+    chose it, so there is nothing to warn about.
+    """
+    if plain:
+        return True
+    environ = os.environ if env is None else env
+    return environ.get(PLAIN_ENV) == "1"
+
+
 def should_use_tui(
     stdin: Any = None,
     stdout: Any = None,
@@ -299,14 +318,65 @@ def should_use_tui(
     cannot render styled output usefully, and a non-tty stdin cannot do line editing.
     ``--plain`` and ``OPENBOT_CLI_PLAIN=1`` force the fallback.
     """
-    if plain:
-        return False
-    environ = os.environ if env is None else env
-    if environ.get(PLAIN_ENV) == "1":
+    if _plain_requested(plain, env):
         return False
     return is_a_tty(stdin if stdin is not None else sys.stdin) and is_a_tty(
         stdout if stdout is not None else sys.stdout
     )
+
+
+def tui_unavailable_reason(
+    stdin: Any = None,
+    stdout: Any = None,
+    *,
+    plain: bool = False,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Why the rich UI was not used, or ``None`` when it was (or ''plain' was asked for).
+
+    This exists so a silent degradation cannot happen: :func:`make_ui` turns a non-empty
+    answer into a one-line notice on stderr. The decision mirrors :func:`should_use_tui`
+    exactly, but names the specific cause:
+
+    * an explicit plain request (``--plain`` / ``OPENBOT_CLI_PLAIN=1``) returns ``None``
+      — the caller asked for plain, so there is nothing to report;
+    * neither stream being a terminal returns ``None`` — that is the documented
+      scripting path (pipes, redirection, CI), which must stay byte-for-byte quiet;
+    * exactly one stream being a terminal is reported, because that is almost always a
+      surprise (e.g. stdout piped but stdin still the keyboard) and not what the user
+      intended;
+    * the construction failure itself is reported by :func:`make_ui`, which is the only
+      place that can observe the exception.
+    """
+    if _plain_requested(plain, env):
+        return None
+    stdin_stream = stdin if stdin is not None else sys.stdin
+    stdout_stream = stdout if stdout is not None else sys.stdout
+    stdin_tty = is_a_tty(stdin_stream)
+    stdout_tty = is_a_tty(stdout_stream)
+    if stdin_tty and stdout_tty:
+        return None
+    if not stdin_tty and not stdout_tty:
+        # Both non-tty: the documented fallback. Silence is the contract here, so
+        # pipes, redirection and CI keep producing the plain output with no extra noise.
+        return None
+    if not stdout_tty:
+        return "rich UI disabled: stdout is not a terminal (output is piped or redirected)"
+    return "rich UI disabled: stdin is not a terminal (input is piped or redirected)"
+
+
+def _notice(stream: Any, message: str) -> None:
+    """Write one ``openbot_cli:`` notice line to stderr, never raising.
+
+    stderr is used deliberately: stdout may be carrying the plain transcript (or a
+    pipe), so a warning there would corrupt it. A write that fails is not worth
+    killing a working session over, hence the swallow.
+    """
+    try:
+        stream.write(f"openbot_cli: {message}\n")
+        stream.flush()
+    except (AttributeError, ValueError, OSError):  # pragma: no cover - hostile stderr
+        pass
 
 
 def make_ui(
@@ -316,15 +386,31 @@ def make_ui(
     stdout: Any = None,
     input_fn: Callable[[str], str] = input,
     output: Callable[[str], None] = print,
+    notice_stream: Any = None,
 ) -> UI:
     """Return the renderer for this run: the TUI on a terminal, else the plain fallback.
 
     A ``prompt_toolkit`` that is missing or fails to initialise degrades to the plain
     renderer instead of taking the session down with it — the fallback is the contract.
+    It is, however, never *silent* about an unexpected degradation: whenever the rich UI
+    was expected but could not be used, one line goes to stderr (see
+    :func:`tui_unavailable_reason`). The two intended fallbacks — ``--plain`` and both
+    streams not a terminal — stay quiet, so scripting output is unchanged.
     """
+    stderr = notice_stream if notice_stream is not None else sys.stderr
+    reason = tui_unavailable_reason(stdin, stdout, plain=plain)
+    if reason is not None:
+        # An unexpected degradation (a half-redirected session, or a TUI that will not
+        # build below): fall back, but say why so the next run is diagnosable.
+        _notice(stderr, reason)
+        return PlainUI(input_fn=input_fn, output=output)
     if not should_use_tui(stdin, stdout, plain=plain):
+        # The intended, silent fallback: --plain / OPENBOT_CLI_PLAIN=1, or neither
+        # stream a terminal (pipes, redirection, CI).
         return PlainUI(input_fn=input_fn, output=output)
     try:
-        return TuiUI(stream=stdout)
-    except Exception:  # noqa: BLE001 - a broken TUI library must not break the session
+        return TuiUI(stream=stdout if stdout is not None else sys.stdout)
+    except Exception as e:  # noqa: BLE001 - a broken TUI library must not break the session
+        detail = str(e).strip() or "(no message)"
+        _notice(stderr, f"rich UI unavailable ({type(e).__name__}: {detail}); using plain output")
         return PlainUI(input_fn=input_fn, output=output)

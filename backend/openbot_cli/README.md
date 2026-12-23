@@ -65,6 +65,17 @@ OPENBOT_CLI_PLAIN=1 openbot_cli
 In plain mode the transcript is exactly what earlier versions printed
 (`[you] …`, `[timestamp] sender:` + body), with no escape sequences.
 
+When the fallback is the *expected* one — `--plain`, `OPENBOT_CLI_PLAIN=1`, or both
+streams not a terminal — it stays silent, so scripts and logs are unaffected. But a
+downgrade that was **not** asked for is never invisible: if only one of stdin/stdout is
+a terminal (e.g. stdout piped while stdin is still the keyboard), or `prompt_toolkit` is
+missing or fails to start, one line naming the reason goes to **stderr** before the
+session continues in plain mode:
+
+```bash
+openbot_cli 2> session.err     # e.g. openbot_cli: rich UI disabled: stdout is not a terminal ...
+```
+
 ### Owned mode — start everything
 
 ```bash
