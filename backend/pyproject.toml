@@ -30,6 +30,10 @@ dependencies = [
   "httpx2>=2.12",
   "pyyaml>=6.0",
   "click>=8.1",  # OpenBot terminal client (backend/openbot_cli)
+  # Terminal client's interactive TUI: line editing, history and styled output.
+  # Pinned to a minor version so the prompt session behaves the same way for the
+  # tests that drive it; the plain-text fallback never imports it.
+  "prompt-toolkit>=3.0.53,<3.1",
 ]
 
 [dependency-groups]

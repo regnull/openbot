@@ -1,0 +1,311 @@
+"""Tests for the terminal client's presentation layer (``openbot_cli.ui``).
+
+Two things are being guarded here, and they matter differently:
+
+* the **plain fallback** — when stdin/stdout is not a terminal, the session must print
+  exactly what it always printed, so pipes, redirection, CI and the ``--server`` attach
+  path keep working. These tests are the contract for "the TUI is an addition, not a
+  replacement".
+* the **TUI behaviour** that a screenshot cannot pin: the replying bot is announced, a
+  streamed reply is shown once (not duplicated when the final message lands), and input
+  is read through the prompt session with EOF/Ctrl-C mapped to the same exceptions the
+  plain ``input()`` raised.
+
+The TUI tests drive a real ``PromptSession`` through a pipe input and capture its
+output with a ``Vt100_Output`` over a ``StringIO``, so they exercise the actual
+``prompt_toolkit`` code path rather than a stub (verified against prompt-toolkit
+3.0.53).
+"""
+
+from __future__ import annotations
+
+import io
+import re
+
+import pytest
+from prompt_toolkit.data_structures import Size
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input.defaults import DummyInput
+from prompt_toolkit.output.vt100 import Vt100_Output
+
+from openbot_cli import ui as ui_mod
+from openbot_cli.ui import PlainUI, TuiUI, is_a_tty, make_ui, should_use_tui
+
+_ANSI = re.compile(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _stripped(text: str) -> str:
+    """Drop the escape sequences so a captured TUI buffer can be asserted on."""
+    return _ANSI.sub("", text).replace("\r", "")
+
+
+class _RecordingStream:
+    """A stdout stand-in whose ``isatty`` answer we control."""
+
+    def __init__(self, tty: bool, *, raises: bool = False) -> None:
+        self._tty = tty
+        self._raises = raises
+
+    def isatty(self) -> bool:
+        if self._raises:
+            raise ValueError("I/O operation on closed file")
+        return self._tty
+
+
+class _Output:
+    """A recording sink, callable like ``print``."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def __call__(self, text: str) -> None:
+        self.lines.append(text)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+# ---------------------------------------------------------------------------
+# Renderer selection: the non-TTY fallback is the hard requirement
+# ---------------------------------------------------------------------------
+
+
+def test_is_a_tty_never_raises():
+    assert is_a_tty(_RecordingStream(True)) is True
+    assert is_a_tty(_RecordingStream(False)) is False
+    # A closed or hostile stream must answer "not a terminal" rather than explode.
+    assert is_a_tty(_RecordingStream(False, raises=True)) is False
+    assert is_a_tty(None) is False
+    assert is_a_tty(object()) is False
+
+
+@pytest.mark.parametrize(
+    ("stdin_tty", "stdout_tty", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+)
+def test_tui_needs_both_streams_to_be_a_terminal(stdin_tty, stdout_tty, expected):
+    assert should_use_tui(_RecordingStream(stdin_tty), _RecordingStream(stdout_tty)) is expected
+
+
+def test_plain_flag_forces_the_fallback_even_on_a_terminal():
+    assert should_use_tui(_RecordingStream(True), _RecordingStream(True), plain=True) is False
+
+
+def test_plain_env_var_forces_the_fallback():
+    assert should_use_tui(_RecordingStream(True), _RecordingStream(True), env={"OPENBOT_CLI_PLAIN": "1"}) is False
+    # Any other value (or none at all) leaves the TUI in place.
+    assert should_use_tui(_RecordingStream(True), _RecordingStream(True), env={}) is True
+
+
+def test_make_ui_returns_the_plain_renderer_when_not_a_terminal():
+    """Piped output must get the line-oriented renderer, not a TUI."""
+    out = _Output()
+    ui = make_ui(stdin=_RecordingStream(False), stdout=_RecordingStream(False), output=out)
+    assert isinstance(ui, PlainUI)
+    assert not isinstance(ui, TuiUI)
+
+
+def test_make_ui_returns_the_tui_on_a_terminal(monkeypatch):
+    """On a terminal the CLI must choose the TUI, and hand it the real stdout."""
+    made: dict = {}
+
+    class _FakeTui:
+        def __init__(self, **kwargs):
+            made.update(kwargs)
+
+    monkeypatch.setattr(ui_mod, "TuiUI", _FakeTui)
+    stdout = _RecordingStream(True)
+    ui = make_ui(stdin=_RecordingStream(True), stdout=stdout)
+    assert isinstance(ui, _FakeTui)
+    assert made["stream"] is stdout
+
+
+def test_make_ui_falls_back_when_the_tui_cannot_be_built(monkeypatch):
+    """A broken/missing prompt_toolkit degrades to plain output instead of failing."""
+
+    def boom(**kwargs):
+        raise RuntimeError("no terminal here")
+
+    monkeypatch.setattr(ui_mod, "TuiUI", boom)
+    out = _Output()
+    ui = make_ui(stdin=_RecordingStream(True), stdout=_RecordingStream(True), output=out)
+    assert isinstance(ui, PlainUI)
+
+
+# ---------------------------------------------------------------------------
+# PlainUI: the fallback's exact output
+# ---------------------------------------------------------------------------
+
+
+def test_plain_ui_output_matches_the_line_oriented_contract():
+    out = _Output()
+    ui = PlainUI(input_fn=lambda label: "typed", output=out)
+    ui.start("t1", "auto-named")
+    ui.user("hello")
+    ui.bot_started("chief_of_staff")  # no header in plain mode
+    ui.reply_delta("Aye, ")
+    ui.reply_delta("on it.")
+    ui.end_reply()
+    ui.message({"sender_name": "chief_of_staff", "content": "Aye, on it.", "created_at": "2026-10-20T10:00:00Z"})
+    ui.info("note")
+    ui.finish("\nEnding session.")
+
+    assert out.lines[:7] == [
+        "OpenBot session — thread t1",
+        "  auto-named",
+        "Type a message and press Enter. /help for commands, /exit to end.\n",
+        "[you] hello",
+        "Aye, ",
+        "on it.",
+        "",  # the streamed reply is flushed onto its own line
+    ]
+    # The local timezone is environment-dependent, so assert the shape, not the hour.
+    assert out.lines[7].startswith("[2026-10-20 ")
+    assert out.lines[7].endswith("chief_of_staff:\nAye, on it.")
+    assert out.lines[8:] == ["note", "\nEnding session."]
+
+
+def test_plain_ui_ask_delegates_to_the_injected_input():
+    ui = PlainUI(input_fn=lambda label: f"[{label}]", output=_Output())
+    assert ui.ask("you> ") == "[you> ]"
+
+
+# ---------------------------------------------------------------------------
+# TuiUI: rendering
+# ---------------------------------------------------------------------------
+
+
+class _Harness:
+    """A TuiUI whose output is captured, with a pipe input for prompt tests."""
+
+    def __init__(self, tmp_path, pipe=None) -> None:
+        self.buf = io.StringIO()
+        self.output = Vt100_Output(self.buf, get_size=lambda: Size(rows=24, columns=80), term="xterm-256color")
+        self.stream = io.StringIO()
+        self.ui = TuiUI(
+            stream=self.stream,
+            prompt_input=pipe if pipe is not None else DummyInput(),
+            prompt_output=self.output,
+            history_path=tmp_path / "history",
+        )
+
+    @property
+    def text(self) -> str:
+        return _stripped(self.buf.getvalue())
+
+
+def test_tui_banner_names_the_thread_and_the_commands(tmp_path):
+    h = _Harness(tmp_path)
+    h.ui.start("t1", "auto-named")
+    assert "OpenBot session — thread t1" in h.text
+    assert "auto-named" in h.text
+    assert "/help" in h.text
+
+
+def test_tui_announces_the_replying_bot_and_streams_the_reply(tmp_path):
+    h = _Harness(tmp_path)
+    h.ui.bot_started("chief_of_staff")
+    h.ui.reply_delta("Aye, ")
+    h.ui.reply_delta("on it.")
+    # The deltas land on the live line, in order, with no newline until the reply ends.
+    assert h.stream.getvalue() == "Aye, on it."
+    h.ui.end_reply()
+    assert h.stream.getvalue() == "Aye, on it.\n"
+    # The bot that picked the message up is named in the transcript.
+    assert "@chief_of_staff" in h.text
+
+
+def test_tui_shows_a_streamed_reply_once_when_the_final_message_lands(tmp_path):
+    """The streamed text is already on screen; the message event must not repeat it."""
+    h = _Harness(tmp_path)
+    h.ui.bot_started("chief_of_staff")
+    h.ui.reply_delta("Aye, on it.")
+    h.ui.message(
+        {
+            "id": "m2",
+            "sender_name": "chief_of_staff",
+            "content": "Aye, on it.",
+            "created_at": "2026-10-20T10:00:00Z",
+        }
+    )
+    assert h.stream.getvalue().count("Aye, on it.") == 1
+    # ...and it was not printed a second time into the styled transcript either.
+    assert "Aye, on it." not in h.text
+
+
+def test_tui_prints_a_message_that_was_not_streamed(tmp_path):
+    h = _Harness(tmp_path)
+    h.ui.message(
+        {
+            "id": "m1",
+            "sender_name": "qa",
+            "content": "Suite is green",
+            "created_at": "2026-10-20T10:00:00Z",
+        }
+    )
+    assert "qa" in h.text
+    assert "Suite is green" in h.text
+
+
+def test_tui_info_is_rendered(tmp_path):
+    h = _Harness(tmp_path)
+    h.ui.info("Could not send message: nope")
+    assert "Could not send message: nope" in h.text
+
+
+def test_tui_closes_an_open_reply_before_the_next_line(tmp_path):
+    h = _Harness(tmp_path)
+    h.ui.bot_started("bot")
+    h.ui.reply_delta("half a thought")
+    h.ui.info("interrupted")
+    assert h.stream.getvalue().endswith("\n")
+    assert "interrupted" in h.text
+
+
+# ---------------------------------------------------------------------------
+# TuiUI: input handling
+# ---------------------------------------------------------------------------
+
+
+def test_tui_ask_reads_a_line_from_the_prompt(tmp_path):
+    with create_pipe_input() as pipe:
+        h = _Harness(tmp_path, pipe=pipe)
+        pipe.send_text("muster the riders\n")
+        assert h.ui.ask("you> ") == "muster the riders"
+
+
+def test_tui_ask_maps_closed_input_to_eof(tmp_path):
+    """Ctrl-D (and a closed pipe) must raise EOFError, exactly like ``input()`` did."""
+    with create_pipe_input() as pipe:
+        h = _Harness(tmp_path, pipe=pipe)
+        pipe.close()
+        with pytest.raises(EOFError):
+            h.ui.ask("you> ")
+
+
+def test_tui_ask_maps_ctrl_c_to_keyboard_interrupt(tmp_path):
+    with create_pipe_input() as pipe:
+        h = _Harness(tmp_path, pipe=pipe)
+        pipe.send_text("\x03")
+        with pytest.raises(KeyboardInterrupt):
+            h.ui.ask("you> ")
+
+
+def test_tui_records_input_history(tmp_path):
+    """History is the point of a line editor; it must be persisted between sessions."""
+    with create_pipe_input() as pipe:
+        h = _Harness(tmp_path, pipe=pipe)
+        pipe.send_text("first\nsecond\n")
+        assert h.ui.ask("you> ") == "first"
+        assert h.ui.ask("you> ") == "second"
+    history = (tmp_path / "history").read_text()
+    assert "first" in history and "second" in history
+
+
+def test_tui_ask_uses_the_answer_prompt_for_interrupts(tmp_path):
+    """The label drives the style class, so an interrupt prompt is not the normal one."""
+    with create_pipe_input() as pipe:
+        h = _Harness(tmp_path, pipe=pipe)
+        pipe.send_text("yes\n")
+        assert h.ui.ask("approve all? [y/N] ") == "yes"

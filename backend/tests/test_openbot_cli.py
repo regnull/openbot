@@ -1296,6 +1296,169 @@ def test_repl_survives_a_send_error_and_keeps_the_prompt():
 
 
 # ---------------------------------------------------------------------------
+# Renderer wiring: the CLI picks the TUI on a terminal, plain output otherwise
+# ---------------------------------------------------------------------------
+
+# The presentation layer itself is covered in tests/test_openbot_cli_ui.py. These
+# tests pin the choice the CLI makes and that the session loop really drives whatever
+# renderer it is handed.
+
+
+def test_cli_uses_the_plain_renderer_when_not_a_terminal(seams):
+    """CliRunner's stdin/stdout are not terminals, so the default must be plain output.
+
+    This is the scripting/CI contract: a piped run never gets a full-screen TUI.
+    """
+    from openbot_cli.ui import PlainUI
+
+    result = _invoke([])
+    assert result.exit_code == 0, result.output
+    assert isinstance(seams["session"]["ui"], PlainUI)
+    # The old seams are still passed through, so a caller that injects them is unharmed.
+    assert seams["session"]["input_fn"] is input
+
+
+def test_cli_forwards_the_plain_flag(seams, monkeypatch):
+    seen: dict = {}
+
+    def spy(**kwargs):
+        from openbot_cli.ui import PlainUI
+
+        seen.update(kwargs)
+        return PlainUI()
+
+    monkeypatch.setattr(cli_mod, "make_ui", spy)
+    result = _invoke(["--plain"])
+    assert result.exit_code == 0, result.output
+    assert seen["plain"] is True
+
+
+def test_cli_asks_for_a_tui_by_default(seams, monkeypatch):
+    seen: dict = {}
+
+    def spy(**kwargs):
+        from openbot_cli.ui import PlainUI
+
+        seen.update(kwargs)
+        return PlainUI()
+
+    monkeypatch.setattr(cli_mod, "make_ui", spy)
+    result = _invoke([])
+    assert result.exit_code == 0, result.output
+    # No --plain: make_ui is left to decide from the streams (it falls back itself).
+    assert seen["plain"] is False
+
+
+def test_plain_is_allowed_in_attach_mode(seams):
+    result = _invoke(["--server", "http://remote.test:8000", "--plain"])
+    assert result.exit_code == 0, result.output
+    assert "session" in seams
+
+
+def test_help_documents_the_tui_and_the_fallback():
+    result = _invoke(["--help"])
+    assert result.exit_code == 0, result.output
+    assert "--plain" in result.output
+    assert "TUI" in result.output
+    assert "OPENBOT_CLI_PLAIN" in result.output
+
+
+# ---------------------------------------------------------------------------
+# The session loop drives the renderer protocol (so the TUI and the fallback
+# cannot drift apart)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingUI:
+    """Minimal renderer that records the calls the session loop makes."""
+
+    def __init__(self, inputs=()):
+        self.calls: list[tuple] = []
+        self._inputs = iter(inputs)
+
+    def _record(self, name, *args):
+        self.calls.append((name, *args))
+
+    def start(self, thread_id, title=""):
+        self._record("start", thread_id, title)
+
+    def finish(self, message):
+        self._record("finish", message)
+
+    def info(self, text):
+        self._record("info", text)
+
+    def user(self, text):
+        self._record("user", text)
+
+    def bot_started(self, handle):
+        self._record("bot_started", handle)
+
+    def reply_delta(self, text):
+        self._record("reply_delta", text)
+
+    def end_reply(self):
+        self._record("end_reply")
+
+    def message(self, m):
+        self._record("message", m.get("id"))
+
+    def ask(self, label):
+        try:
+            return next(self._inputs)
+        except StopIteration:
+            raise EOFError from None
+
+
+def test_repl_drives_the_injected_renderer():
+    """A bare `run_session(ui=...)` uses that renderer and announces the replying bot."""
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "running", "actor_id": "a1"}},
+        {"event": "run.event", "data": {"run_id": "r1", "type": "text_delta", "payload": {"delta": "on it"}}},
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed", "actor_id": "a1"}},
+    ]
+    c = _FakeReplClient(events=events)
+    c.list_bots = lambda: [
+        {"id": "a1", "handle": "chief_of_staff", "name": "Chief", "enabled": True, "active": True}
+    ]
+    ui = _RecordingUI(["@chief_of_staff go"])
+    code = run_session(c, "t1", ui=ui, quiet_grace=0.01, start_timeout=0.5)
+
+    assert code == 0
+    assert ("start", "t1", "") in ui.calls
+    assert ("user", "@chief_of_staff go") in ui.calls
+    assert ("bot_started", "chief_of_staff") in ui.calls  # named from the actor map
+    assert ("reply_delta", "on it") in ui.calls
+    assert ("finish", "\nEnding session.") in ui.calls
+
+
+def test_repl_names_a_run_it_cannot_map_back_to_a_handle():
+    """An unknown actor id must not turn into a missing header or a crash."""
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "running", "actor_id": "ghost"}},
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed", "actor_id": "ghost"}},
+    ]
+    c = _FakeReplClient(events=events)
+    ui = _RecordingUI(["hello", "/exit"])
+    code = run_session(c, "t1", ui=ui, quiet_grace=0.01, start_timeout=0.5)
+    assert code == 0
+    assert ("bot_started", "bot") in ui.calls
+
+
+def test_repl_announces_each_run_only_once():
+    """Repeated run.updated(open) events for the same run must not reopen the header."""
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "running"}},
+        {"event": "run.updated", "data": {"id": "r1", "status": "running"}},
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
+    ]
+    c = _FakeReplClient(events=events)
+    ui = _RecordingUI(["go", "/exit"])
+    run_session(c, "t1", ui=ui, quiet_grace=0.01, start_timeout=0.5)
+    assert [c for c in ui.calls if c[0] == "bot_started"] == [("bot_started", "bot")]
+
+
+# ---------------------------------------------------------------------------
 # The command name contract
 # ---------------------------------------------------------------------------
 

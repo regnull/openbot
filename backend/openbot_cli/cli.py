@@ -2,10 +2,14 @@
 
 ``openbot_cli`` runs exactly one thing: a single-thread interactive session. Bare,
 it starts an OpenBot server in this process, opens one new thread, and drops you
-into a REPL where you talk to the bots the same way you do in the Electron UI.
-With ``--server URL`` it attaches to a server that is already running instead of
-starting one. When you leave (``/exit``, Ctrl-C, Ctrl-D) the session ends and, in
-the owned case, the server is shut down again — no orphan process or port.
+into an interactive session where you talk to the bots the same way you do in the
+Electron UI. With ``--server URL`` it attaches to a server that is already running
+instead of starting one. When you leave (``/exit``, Ctrl-C, Ctrl-D) the session ends
+and, in the owned case, the server is shut down again — no orphan process or port.
+
+The session uses a full-screen TUI (``prompt_toolkit``) when stdin and stdout are a
+terminal, and the original plain line output otherwise (pipes, redirection, CI, or
+``--plain``) — see :mod:`openbot_cli.ui`.
 
 The console script is ``openbot_cli``; the plain ``openbot`` command belongs to the
 repository-root Electron launcher and must not be shadowed (see backend/pyproject.toml).
@@ -28,6 +32,7 @@ from openbot_cli.session import (
     preflight_owned_server,
     start_owned_server,
 )
+from openbot_cli.ui import make_ui
 
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
@@ -40,6 +45,12 @@ Examples:
   openbot_cli                              Start a local server and one interactive thread.
   openbot_cli --server http://host:8000    Use an existing server instead.
   openbot_cli --server http://host:8000 --api-key KEY
+  openbot_cli --plain                      Force plain line output (no TUI).
+
+The interactive session uses a full-screen TUI (editable input, history, styled
+replies) when stdin and stdout are a terminal. Piped, redirected or run in CI it
+falls back to plain line output, so scripting is unaffected; --plain forces that
+fallback, as does OPENBOT_CLI_PLAIN=1.
 
 Exit with /exit (or Ctrl-C / Ctrl-D). A server this command started is stopped
 again on exit; a server given with --server is left running.
@@ -68,7 +79,14 @@ again on exit; a server given with --server is left running.
     show_default=True,
     help="Port for the server this command starts (0 = pick a free one). Not allowed with --server.",
 )
-def cli(server: str | None, api_key: str | None, port: int) -> None:
+@click.option(
+    "--plain",
+    "plain",
+    is_flag=True,
+    default=False,
+    help="Force plain line output instead of the interactive TUI (default when not a terminal).",
+)
+def cli(server: str | None, api_key: str | None, port: int, plain: bool) -> None:
     """Talk to a team of OpenBot bots in one interactive terminal thread."""
     out = click.echo
     owned: OwnedServer | None = None
@@ -110,10 +128,16 @@ def cli(server: str | None, api_key: str | None, port: int) -> None:
         if owned is not None:
             out(f"Owned server: {base_url} (stopped when you exit)")
         out(f"Thread: {thread_id}\n")
+        # The renderer is chosen here, once: the TUI when both streams are a terminal,
+        # the plain line output otherwise (see openbot_cli.ui.make_ui). `input_fn` and
+        # `output` are still handed to run_session so a caller that injects them — and
+        # the plain fallback — keep working unchanged.
+        ui = make_ui(plain=plain, input_fn=input, output=out)
         code = run_session(
             client,
             thread_id,
             title=thread.get("title", ""),
+            ui=ui,
             input_fn=input,
             output=out,
         )
