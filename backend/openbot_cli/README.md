@@ -84,19 +84,82 @@ equivalent of the UI's interrupt card.
 
 *Owned mode:*
 
+0. `preflight_owned_server()` runs first and refuses to start for configurations that
+   cannot work (see Troubleshooting) — before any socket is bound.
 1. A listening socket is **pre-bound** on `127.0.0.1:<port>` (with `SO_REUSEADDR`), so
    the port is known before the server starts and a collision raises a plain `OSError`
    up front.
 2. `OPENBOT_LISTEN_PORT` is set so the server's local `PUBLIC_URL` matches that port.
 3. The ASGI app is built and run by `uvicorn.Server` on a **background daemon thread**,
-   handed the pre-bound socket.
-4. Startup polls `/api/v1/health` until it answers (30 s timeout); a failure closes
-   the socket and raises instead of leaking a port.
+   handed the pre-bound socket. The app is wrapped so a failure inside its lifespan is
+   captured verbatim.
+4. Startup polls `/api/v1/health` until it answers (30 s timeout). A failure closes the
+   socket and raises with the **real exception** — the captured lifespan traceback and
+   the URL that never answered — rather than a bare timeout.
 5. On exit, `OwnedServer.stop()` closes the event bus first (an open SSE connection
    would otherwise prevent uvicorn's lifespan shutdown from draining), sets
    `should_exit`, joins the thread, then closes the socket.
 
 *Attached mode:* nothing is started; `check_attached_server()` only probes `/health`.
+
+## Troubleshooting
+
+### "this Python's sqlite3 module was built without loadable-extension support"
+
+**Symptom.** Bare `openbot_cli` refuses to start (owned mode only) with:
+
+```
+Error: this Python's sqlite3 module was built without loadable-extension support, which
+OpenBot's vector memory store (sqlite-vec) requires.
+```
+
+Before this check existed, the same broken install failed *inside* the server's startup
+and the CLI only reported a health timeout — `the OpenBot server did not answer
+http://127.0.0.1:<port>/api/v1/health within 30s` — which pointed at the network instead
+of the interpreter. If you are on an older build you may still see that message; the real
+cause is printed above it in the server's log:
+
+```
+langgraph/store/sqlite/aio.py:191 → await self.conn.enable_load_extension(True)
+AttributeError: 'sqlite3.Connection' object has no attribute 'enable_load_extension'
+```
+
+**Cause.** OpenBot's semantic memory uses LangGraph's SQLite store, which loads the
+bundled `sqlite-vec` extension whenever an embedding model is configured. Loading
+extensions requires the `sqlite3` module to be built with
+`--enable-loadable-sqlite-extensions`. CPython does **not** enable this by default, and
+pyenv and the python.org macOS installers in particular ship without it, so
+`sqlite3.Connection.enable_load_extension` does not exist at all.
+
+**Fix.** Rebuild the interpreter with the flag, then reinstall dependencies:
+
+```bash
+brew install sqlite openssl
+PYTHON_CONFIGURE_OPTS="--enable-loadable-sqlite-extensions --with-openssl=$(brew --prefix openssl)" \
+LDFLAGS="-L$(brew --prefix sqlite)/lib" \
+CPPFLAGS="-I$(brew --prefix sqlite)/include" \
+pyenv install <your-python-version>
+
+cd backend && uv pip install -e .   # or: pip install -e .
+```
+
+Use `$(brew --prefix …)` rather than a literal `/opt/homebrew` or `/usr/local`: a
+hard-coded path is the usual reason the rebuild silently does not help.
+
+**Verify.** This must print nothing:
+
+```bash
+python -c "import sqlite3; sqlite3.connect(':memory:').enable_load_extension(True)"
+```
+
+**Is there a way around it?** On SQLite, the vector store is only opened when an
+embedding model is configured — `embedding_model` empty, or set to a provider with no key
+configured, means `embeddings()` returns `None` and the store is opened without an index.
+The CLI deliberately does **not** fall back to that automatically: it would silently
+degrade memory search to recency-only, and `embedding_model` can be set from the database
+(the setup wizard writes it there), so the value is not reliably known before startup.
+Fix the interpreter instead. (Postgres deployments are unaffected: `sqlite-vec` is only
+loaded by the SQLite store.)
 
 ## Turn model
 

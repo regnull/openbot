@@ -18,14 +18,27 @@ port itself, and the client could not build a base URL until the server had alre
 finished starting. Binding first also means a port collision surfaces as a plain
 ``OSError`` before any server thread exists, and — because the listening socket is
 handed to uvicorn — closing it on shutdown releases the port deterministically.
+
+Failing *well* is part of the job here, because this is the one place a user meets a
+broken install. Two layers, in order:
+
+* :func:`preflight_owned_server` refuses to start at all for configurations we can
+  prove will not work (currently: a Python whose SQLite cannot load extensions, which
+  the vector store needs) and prints the fix instead of a traceback.
+* if startup still dies, :class:`ServerStartupError` carries the real exception and the
+  lifespan traceback, so the CLI reports *that* rather than a bare health timeout. A
+  crash swallowed into "did not answer within 30s" sends people hunting for a network
+  problem while the actual fault is in the interpreter.
 """
 
 from __future__ import annotations
 
 import os
 import socket
+import sqlite3
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -47,6 +60,183 @@ AppFactory = Callable[[], Any]
 
 class ServerStartupError(RuntimeError):
     """The owned server never became healthy (or died while starting)."""
+
+
+class ServerPreflightError(RuntimeError):
+    """The owned server cannot possibly start with this interpreter/config.
+
+    Raised *before* anything is bound or built, with a message written for the user:
+    what is wrong, why it matters, and the exact commands that fix it. The CLI turns
+    this into a clean ``ClickException`` rather than a traceback.
+    """
+
+
+# The exact incantation that rebuilds a pyenv Python with loadable SQLite extensions.
+# `brew --prefix` is used rather than a literal /opt/homebrew or /usr/local so this
+# works on both Apple Silicon and Intel macOS (a hard-coded path is the usual reason
+# the rebuild silently does not help).
+SQLITE_EXTENSION_REBUILD = """\
+  brew install sqlite openssl
+  PYTHON_CONFIGURE_OPTS="--enable-loadable-sqlite-extensions --with-openssl=$(brew --prefix openssl)" \\
+  LDFLAGS="-L$(brew --prefix sqlite)/lib" \\
+  CPPFLAGS="-I$(brew --prefix sqlite)/include" \\
+  pyenv install <your-python-version>
+  cd backend && uv pip install -e .   # or: pip install -e ."""
+
+SQLITE_EXTENSION_VERIFY = """\
+  python -c "import sqlite3; sqlite3.connect(':memory:').enable_load_extension(True)"
+"""
+
+
+def _probe_sqlite_connection() -> Any:
+    """The connection the preflight probes. A module-level seam so tests can supply an
+    object that stands in for a Python built without loadable-extension support
+    (``delattr`` on the C type is not possible, and patching ``sqlite3`` globally would
+    affect unrelated tests)."""
+    return sqlite3.connect(":memory:")
+
+
+def _check_sqlite_extensions() -> None:
+    """Refuse to start when this Python's ``sqlite3`` cannot load extensions.
+
+    LangGraph's SQLite store loads the bundled ``sqlite-vec`` extension whenever an
+    embedding model is configured (``openbot.runtime.persistence.open_langgraph_backends``
+    → ``AsyncSqliteStore.setup()`` → ``conn.enable_load_extension(True)``). A CPython
+    built without ``--enable-loadable-sqlite-extensions`` — common for pyenv and the
+    python.org macOS installers — has no such attribute at all, so the server dies
+    inside its lifespan and the user only ever sees a health timeout. Checking here
+    turns a 30-second mystery into an immediate, actionable message.
+
+    The probe is deliberately narrow: the method's existence, then a real load of
+    ``sqlite-vec``. Anything else about the database (path, permissions, migrations) is
+    the server's business, and pre-empting it here would mean duplicating startup.
+    """
+    conn = _probe_sqlite_connection()
+    try:
+        if not hasattr(conn, "enable_load_extension"):
+            raise ServerPreflightError(
+                "this Python's sqlite3 module was built without loadable-extension support, "
+                "which OpenBot's vector memory store (sqlite-vec) requires.\n"
+                "Rebuild the interpreter with the feature enabled, then reinstall dependencies:\n\n"
+                f"{SQLITE_EXTENSION_REBUILD}\n\n"
+                "Verify it took (no output means good):\n\n"
+                f"{SQLITE_EXTENSION_VERIFY}"
+            )
+        conn.enable_load_extension(True)
+        try:
+            try:
+                import sqlite_vec
+            except ImportError as e:
+                raise ServerPreflightError(
+                    f"the sqlite-vec package is missing ({e}), so OpenBot's vector memory store "
+                    "cannot start. Reinstall the backend's dependencies:\n\n"
+                    "  cd backend && uv sync   # or: uv pip install -e . / pip install -e ."
+                ) from e
+            conn.load_extension(sqlite_vec.loadable_path())
+        except (AttributeError, sqlite3.Error, OSError) as e:
+            raise ServerPreflightError(
+                "this Python's sqlite3 module cannot load the sqlite-vec extension "
+                f"({type(e).__name__}: {e}), which OpenBot's vector memory store requires.\n"
+                "Rebuild the interpreter with loadable-extension support, then reinstall dependencies:\n\n"
+                f"{SQLITE_EXTENSION_REBUILD}\n\n"
+                "Verify it took (no output means good):\n\n"
+                f"{SQLITE_EXTENSION_VERIFY}"
+            ) from e
+        finally:
+            conn.enable_load_extension(False)
+    finally:
+        conn.close()
+
+
+def preflight_owned_server() -> None:
+    """Check everything we can prove about a to-be-started server, before starting it.
+
+    Called by the CLI just before :func:`start_owned_server` in owned mode. Cheap and
+    side-effect free apart from reading settings; raises :class:`ServerPreflightError`
+    with a user-facing message when startup is doomed.
+
+    ``sqlite3`` is checked unconditionally rather than only when an embedding model is
+    configured: the vector store is opened for *any* configured embedding model, and the
+    stored settings that can supply one live in the database, so the value is not
+    reliably known until the server has already started. Failing closed is the honest
+    behaviour — see the README's troubleshooting section.
+    """
+    _check_sqlite_extensions()
+
+
+def _describe_failure(primary: BaseException | None, lifespan_error: str | None) -> str:
+    """Build the user-facing explanation of a failed startup from what we captured.
+
+    The lifespan traceback is preferred: it is Starlette's own formatted traceback of the
+    exception raised inside the app's startup, which is where the real fault is. The
+    thread's own exception is usually just uvicorn's ``SystemExit(3)`` wrapper, so it is
+    the fallback rather than the headline.
+    """
+    if lifespan_error:
+        return lifespan_error.strip()
+    if primary is not None:
+        return "".join(traceback.format_exception(primary)).strip()
+    return ""
+
+
+def describe_startup_failure(
+    *,
+    health_url: str,
+    timeout: float,
+    failure: BaseException | None,
+    lifespan_traceback: str | None,
+) -> str:
+    """A user-facing report of a failed owned-server start.
+
+    Always names the health URL that never answered; when a concrete exception was
+    captured, that exception (and its traceback) is the headline. The generic
+    "did not answer within Ns" wording is used *only* when nothing concrete was
+    captured, so a real crash is never hidden behind a timeout message.
+    """
+    detail = _describe_failure(failure, lifespan_traceback)
+    if not detail:
+        return (
+            f"the OpenBot server did not answer {health_url} within {timeout:.0f}s "
+            "and reported no error"
+        )
+    # The last line of a traceback is the exception itself; lead with it so the cause is
+    # visible before the frames, then show the whole traceback for context.
+    cause = detail.splitlines()[-1]
+    indented = "\n".join(f"    {line}" for line in detail.splitlines())
+    return (
+        f"the OpenBot server failed to start:\n"
+        f"  {cause}\n"
+        f"  health check that never answered: {health_url}\n"
+        f"  full traceback:\n{indented}"
+    )
+
+
+class _LifespanFailureRecorder:
+    """ASGI wrapper that captures the app's lifespan-startup failure message.
+
+    Starlette's ``Router.lifespan`` catches the exception raised by the app's startup and
+    sends ``lifespan.startup.failed`` with ``traceback.format_exc()`` before re-raising —
+    and uvicorn logs that message and then ``sys.exit(3)``s the server thread. Sitting in
+    front of the app is the only way to get the *original* traceback rather than
+    uvicorn's wrapper, and it is deliberately transparent: every message is forwarded
+    untouched, so the server's behaviour is unchanged.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.lifespan_traceback: str | None = None
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "lifespan":
+            await self.app(scope, receive, send)
+            return
+
+        async def capture(message: dict) -> None:
+            if message.get("type") in ("lifespan.startup.failed", "lifespan.shutdown.failed"):
+                self.lifespan_traceback = message.get("message") or self.lifespan_traceback
+            await send(message)
+
+        await self.app(scope, receive, capture)
 
 
 def _default_app_factory() -> Any:
@@ -125,7 +315,12 @@ def start_owned_server(
     """Start an OpenBot server in a background thread and wait until it is healthy.
 
     Raises :class:`ServerStartupError` if the thread dies or the health probe never
-    succeeds; the socket is closed before raising so a failed start leaks nothing.
+    succeeds; the socket is closed before raising so a failed start leaks nothing. The
+    error carries the real exception and the app's lifespan traceback whenever one was
+    captured, so callers can report the cause rather than a bare timeout.
+
+    Callers should run :func:`preflight_owned_server` first: it rejects configurations
+    that are known not to work *before* a socket is bound.
     """
     factory = app_factory or _default_app_factory
     sock = bind_local_socket(host, port)
@@ -146,14 +341,22 @@ def start_owned_server(
         else:
             os.environ["OPENBOT_LISTEN_PORT"] = previous
 
-    config = uvicorn.Config(app, host=host, port=bound_port, log_level=log_level)
+    # The recorder wraps the app so the *original* lifespan traceback is available if
+    # startup dies (uvicorn would otherwise reduce it to a logged error plus sys.exit(3)).
+    recorder = _LifespanFailureRecorder(app)
+    config = uvicorn.Config(recorder, host=host, port=bound_port, log_level=log_level)
     server = uvicorn.Server(config)
-    thread = threading.Thread(
-        target=server.run,
-        kwargs={"sockets": [sock]},
-        name="openbot-cli-server",
-        daemon=True,
-    )
+    failure: list[BaseException] = []
+
+    def run() -> None:
+        # uvicorn's own failure mode for a dead lifespan is sys.exit(3); catching
+        # BaseException here means SystemExit is recorded rather than lost with the thread.
+        try:
+            server.run(sockets=[sock])
+        except BaseException as e:  # noqa: BLE001 - recorded and reported to the user
+            failure.append(e)
+
+    thread = threading.Thread(target=run, name="openbot-cli-server", daemon=True)
     thread.start()
 
     base_url = f"http://{host}:{bound_port}"
@@ -161,9 +364,17 @@ def start_owned_server(
         server.should_exit = True
         thread.join(timeout=SHUTDOWN_TIMEOUT_SECONDS)
         sock.close()
+        # The thread may not have finished unwinding when the join times out; give it a
+        # moment so a failure captured microseconds ago is not missed in the report.
+        if not failure and thread.is_alive():
+            time.sleep(0.1)
         raise ServerStartupError(
-            f"the OpenBot server did not answer {base_url}/api/v1/health "
-            f"within {startup_timeout:.0f}s"
+            describe_startup_failure(
+                health_url=f"{base_url}/api/v1/health",
+                timeout=startup_timeout,
+                failure=failure[0] if failure else None,
+                lifespan_traceback=recorder.lifespan_traceback,
+            )
         )
     return OwnedServer(
         base_url=base_url,
