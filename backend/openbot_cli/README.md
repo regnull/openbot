@@ -32,6 +32,15 @@ This installs the `openbot_cli` console script. Runtime deps: `httpx`, `click>=8
 When stdin and stdout are a terminal, the session runs an interactive TUI
 (`prompt_toolkit`):
 
+- **a startup splash** — the screen is cleared and one of **eight ASCII arts** is drawn
+  once, chosen **at random per launch**, then the prompt appears immediately (no extra
+  keypress). The arts live in `openbot_cli/splash.py` (`SPLASH_ART`), stored verbatim as
+  supplied; replace or add to that tuple to change the pool. The arts vary in width, so
+  the gate is **per-art**: an art is drawn only when the terminal is at least as wide as
+  its widest line. When the chosen art does not fit — or the width cannot be read — a
+  one-line `OPENBOT` banner is drawn instead, so nothing wraps or garbles. Turn the
+  splash off with `--no-splash` or `OPENBOT_CLI_SPLASH=0`. It exists only in the TUI: the
+  plain path below never clears the screen or emits an escape sequence.
 - **editable input** at the `you>` prompt — arrow keys, Home/End, word motions,
   and **Up/Down for input history**, persisted to `~/.openbot_cli_history`;
 - **a styled transcript** — your messages in one colour, bot replies under a
@@ -63,7 +72,21 @@ OPENBOT_CLI_PLAIN=1 openbot_cli
 ```
 
 In plain mode the transcript is exactly what earlier versions printed
-(`[you] …`, `[timestamp] sender:` + body), with no escape sequences.
+(`[you] …`, `[timestamp] sender:` + body), with no escape sequences. The splash is
+**TUI-only**: the plain path implements `splash()` as a no-op, so piped output is
+byte-for-byte what it was before the splash existed.
+
+The splash is on by default in the TUI. `--no-splash`, or `OPENBOT_CLI_SPLASH=0` in the
+environment, keeps the TUI but skips the art (only the literal `0` disables it; any other
+value, or unset, leaves it on):
+
+```bash
+openbot_cli --no-splash
+OPENBOT_CLI_SPLASH=0 openbot_cli
+```
+
+Attaching to a server (`--server`) splashes the same way: the splash is a property of the
+local renderer, not of the server the session talks to.
 
 When the fallback is the *expected* one — `--plain`, `OPENBOT_CLI_PLAIN=1`, or both
 streams not a terminal — it stays silent, so scripts and logs are unaffected. But a
@@ -246,6 +269,14 @@ stdin/stdout selects the plain renderer, that `--plain` / `OPENBOT_CLI_PLAIN=1` 
 it, and that the TUI renders and reads input as expected. Those tests drive a real
 `prompt_toolkit` `PromptSession` through a pipe input, so they exercise the library
 rather than a stub.
+
+The splash has its own tests there too: the pool holds eight non-empty arts, each stored
+verbatim (the arts are perfect rectangles, so a trimmed trailing space or a re-wrap fails
+a test rather than reaching a user), every art is reachable through `pick` (driven by an
+injected RNG pinned to each index), `pick` is deterministic under a seeded `Random`, the
+splash is drawn in rich mode and absent in plain mode, `--no-splash` / `OPENBOT_CLI_SPLASH=0`
+suppress it, and an art wider than the terminal degrades to the one-line banner instead of
+wrapping.
 
 ## Credits / prior art
 

@@ -159,6 +159,10 @@ def run_session(
     if ui is None:
         ui = PlainUI(input_fn=input_fn, output=output)
 
+    # The splash runs once, before the banner: the TUI clears the screen and draws a
+    # random art, the plain renderer does nothing. The loop does not care which — it just
+    # calls the protocol method, so there is no `isatty` or flag branch here.
+    ui.splash()
     ui.start(thread_id, title)
     handles = _fetch_handles(client, ui)
 

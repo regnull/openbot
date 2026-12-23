@@ -47,11 +47,13 @@ Examples:
   openbot_cli --server http://host:8000    Use an existing server instead.
   openbot_cli --server http://host:8000 --api-key KEY
   openbot_cli --plain                      Force plain line output (no TUI).
+  openbot_cli --no-splash                  Keep the TUI but skip the startup splash.
 
 The interactive session uses a TUI (editable input, history, styled replies) when
-stdin and stdout are a terminal. Piped, redirected or run in CI it falls back to plain
-line output, so scripting is unaffected; --plain forces that fallback, as does
-OPENBOT_CLI_PLAIN=1.
+stdin and stdout are a terminal. It opens with an ASCII-art splash — one of several
+arts, chosen at random each launch; --no-splash (or OPENBOT_CLI_SPLASH=0) turns that
+off. Piped, redirected or run in CI the session falls back to plain line output, so
+scripting is unaffected; --plain forces that fallback, as does OPENBOT_CLI_PLAIN=1.
 
 The plain fallback is quiet for those intended cases. If the TUI was expected but could
 not be used — only one of stdin/stdout is a terminal, or prompt_toolkit is missing or
@@ -92,7 +94,14 @@ again on exit; a server given with --server is left running.
     default=False,
     help="Force plain line output instead of the interactive TUI (default when not a terminal).",
 )
-def cli(server: str | None, api_key: str | None, port: int, plain: bool) -> None:
+@click.option(
+    "--no-splash",
+    "no_splash",
+    is_flag=True,
+    default=False,
+    help="Skip the startup ASCII-art splash (rich TUI only; the splash is on by default).",
+)
+def cli(server: str | None, api_key: str | None, port: int, plain: bool, no_splash: bool) -> None:
     """Talk to a team of OpenBot bots in one interactive terminal thread."""
     out = click.echo
     owned: OwnedServer | None = None
@@ -138,7 +147,7 @@ def cli(server: str | None, api_key: str | None, port: int, plain: bool) -> None
         # the plain line output otherwise (see openbot_cli.ui.make_ui). `input_fn` and
         # `output` are still handed to run_session so a caller that injects them — and
         # the plain fallback — keep working unchanged.
-        ui = make_ui(plain=plain, input_fn=input, output=out)
+        ui = make_ui(plain=plain, no_splash=no_splash, input_fn=input, output=out)
         code = run_session(
             client,
             thread_id,

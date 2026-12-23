@@ -1333,6 +1333,21 @@ def test_cli_forwards_the_plain_flag(seams, monkeypatch):
     assert seen["plain"] is True
 
 
+def test_cli_forwards_the_no_splash_flag(seams, monkeypatch):
+    seen: dict = {}
+
+    def spy(**kwargs):
+        from openbot_cli.ui import PlainUI
+
+        seen.update(kwargs)
+        return PlainUI()
+
+    monkeypatch.setattr(cli_mod, "make_ui", spy)
+    result = _invoke(["--no-splash"])
+    assert result.exit_code == 0, result.output
+    assert seen["no_splash"] is True
+
+
 def test_cli_asks_for_a_tui_by_default(seams, monkeypatch):
     seen: dict = {}
 
@@ -1361,6 +1376,9 @@ def test_help_documents_the_tui_and_the_fallback():
     assert "--plain" in result.output
     assert "TUI" in result.output
     assert "OPENBOT_CLI_PLAIN" in result.output
+    # The splash controls are documented too.
+    assert "--no-splash" in result.output
+    assert "OPENBOT_CLI_SPLASH" in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -1381,6 +1399,9 @@ class _RecordingUI:
 
     def start(self, thread_id, title=""):
         self._record("start", thread_id, title)
+
+    def splash(self):
+        self._record("splash")
 
     def finish(self, message):
         self._record("finish", message)
@@ -1430,6 +1451,23 @@ def test_repl_drives_the_injected_renderer():
     assert ("bot_started", "chief_of_staff") in ui.calls  # named from the actor map
     assert ("reply_delta", "on it") in ui.calls
     assert ("finish", "\nEnding session.") in ui.calls
+
+
+def test_repl_calls_splash_once_before_the_banner():
+    """The loop calls ``splash`` exactly once, and before ``start``.
+
+    Ordering is the contract: the TUI clears the screen in ``splash``, so a banner drawn
+    before it would be erased. The loop itself has no `isatty`/flag branch — it just calls
+    the protocol method (the TUI draws, the plain renderer does nothing).
+    """
+    c = _FakeReplClient(events=[])
+    ui = _RecordingUI(["/exit"])
+    run_session(c, "t1", ui=ui, quiet_grace=0.01)
+
+    splashes = [i for i, call in enumerate(ui.calls) if call[0] == "splash"]
+    starts = [i for i, call in enumerate(ui.calls) if call[0] == "start"]
+    assert splashes == [0], "splash must be called exactly once, first"
+    assert starts and starts[0] > splashes[0], "the banner is drawn after the splash"
 
 
 def test_repl_names_a_run_it_cannot_map_back_to_a_handle():

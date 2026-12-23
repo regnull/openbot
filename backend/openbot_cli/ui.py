@@ -12,6 +12,15 @@ one of two renderers behind a small :class:`UI` protocol.
   editable input with history, a styled prompt, a per-bot turn header and a status
   toolbar, while reusing the exact same session loop and events.
 
+On startup the session calls :meth:`UI.splash`: the TUI clears the screen and draws one
+of the arts in :mod:`openbot_cli.splash`, picked at random, then hands straight to the
+prompt with no extra keypress. :class:`PlainUI` implements ``splash`` as a no-op — it
+never clears the screen and never writes an escape sequence — so nothing changes for
+pipes, redirection, CI or the ``--server`` attach path. Splash suppression is resolved in
+:func:`make_ui` (``--no-splash`` / ``OPENBOT_CLI_SPLASH=0``) and reaches the TUI as a
+constructor argument, so the session loop stays free of both ``isatty`` and environment
+branches.
+
 Keeping both behind one protocol is the point: the fallback and the TUI are driven by
 the same events, so they cannot drift, and the session code has no ``isatty`` branches
 sprinkled through it.
@@ -31,16 +40,45 @@ degradation is impossible to diagnose; the notice is what makes it a two-second 
 from __future__ import annotations
 
 import os
+import random
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
+from openbot_cli import __version__, splash
 from openbot_cli.formatting import format_message
 
 #: Escape hatch: set to ``1`` to force the plain renderer even on a real terminal
 #: (useful when a terminal's escape handling misbehaves, or for a cut-and-paste demo).
 PLAIN_ENV = "OPENBOT_CLI_PLAIN"
+
+#: Set to ``0`` to suppress the startup splash while keeping the rich TUI. The splash is
+#: on by default and only ever appears in the TUI; ``--no-splash`` is the flag form.
+SPLASH_ENV = "OPENBOT_CLI_SPLASH"
+
+# ---------------------------------------------------------------------------
+# The startup splash
+# ---------------------------------------------------------------------------
+#
+#: The startup arts live in :mod:`openbot_cli.splash` (``SPLASH_ART`` / ``pick``): eight
+#: arts supplied verbatim, stored exactly as drawn, and one is chosen at random per
+#: launch. The arts are data, not code, so they are kept out of this renderer — see that
+#: module's docstring before editing them.
+#:
+#: This module only decides *when* and *how* to draw: at the top of :meth:`UI.splash`,
+#: gated by :data:`SPLASH_ENV` / the ``--no-splash`` flag (resolved in :func:`make_ui`).
+#: Because the arts are plain ASCII, a CJK-configured terminal cannot render them
+#: double-width and wrap them, which is why the asset is ASCII rather than block/box art.
+
+#: Drawn instead of an art when no art fits the terminal, or when its width cannot be
+#: determined at all. One short line cannot wrap, so a narrow (or 0-column, e.g. some
+#: multiplexer states) terminal degrades to something legible instead of a smear.
+LOGO_SHORT = "OPENBOT"
+
+#: Printed under the logo (or beside the short banner), with the client version and the
+#: one command a first-time user needs.
+LOGO_TAGLINE = "OpenBot Terminal Client"
 
 #: One history file for the whole client, kept next to the user's dotfiles.
 HISTORY_FILENAME = ".openbot_cli_history"
@@ -66,6 +104,9 @@ class UI(Protocol):
 
     def start(self, thread_id: str, title: str = "") -> None:
         """Print the session banner (thread id, one-line hint)."""
+
+    def splash(self) -> None:
+        """Draw the startup splash. A no-op for the plain renderer."""
 
     def finish(self, message: str) -> None:
         """Print the parting line when the session ends (EOF / Ctrl-C)."""
@@ -118,6 +159,13 @@ class PlainUI:
             self._output(f"  {title}")
         self._output("Type a message and press Enter. /help for commands, /exit to end.\n")
 
+    def splash(self) -> None:
+        # Deliberately empty: the plain path must stay byte-for-byte what it always was,
+        # so it never clears the screen and never writes an escape sequence. The splash is
+        # a TUI-only nicety (see the module docstring); a "rich" banner here would change
+        # the output that pipes, redirection, CI and `--server` attach depend on.
+        pass
+
     def finish(self, message: str) -> None:
         self._output(message)
 
@@ -165,6 +213,8 @@ class TuiUI:
         prompt_input: Any = None,
         prompt_output: Any = None,
         history_path: Path | None = None,
+        splash: bool = True,
+        rng: random.Random | None = None,
     ) -> None:
         # Imported here, not at module scope: the plain renderer must not depend on the
         # library (see the module docstring). Tests pass their own input/output.
@@ -181,6 +231,11 @@ class TuiUI:
         # just the assembled reply is not printed twice.
         self._streamed = ""
         self._status = ""
+        # Resolved by make_ui from --no-splash / OPENBOT_CLI_SPLASH=0, so the session loop
+        # never has to look at flags or the environment itself.
+        self._splash_enabled = splash
+        # Injectable so a test can pin the art; None means the OS-seeded module RNG.
+        self._rng = rng
 
         if history_path is None:
             history_path = Path.home() / HISTORY_FILENAME
@@ -210,6 +265,57 @@ class TuiUI:
 
     def finish(self, message: str) -> None:
         self._print(("class:info", message))
+
+    # -- splash ------------------------------------------------------------
+
+    def splash(self) -> None:
+        """Clear the screen and draw one randomly chosen art (rich TUI only).
+
+        Called once by the session loop before the banner; a no-op when the splash was
+        suppressed (``--no-splash`` / ``OPENBOT_CLI_SPLASH=0``). Every non-terminal path
+        uses :class:`PlainUI`, whose ``splash`` is empty, so the plain output stays
+        byte-for-byte what it always was (see the module docstring).
+
+        The clear uses ``prompt_toolkit``'s own output object rather than a literal
+        ``\\x1b[2J``: the same ``Vt100_Output`` already renders the prompt, so the
+        escape is emitted through the one abstraction that knows the terminal, and a
+        dumb/unwritable output can be survived instead of corrupted.
+        """
+        if not self._splash_enabled:
+            return
+        # A hostile or closed output must not take the session down before it starts:
+        # a missing splash is a cosmetic loss, a crash here is a lost session.
+        try:
+            self._output.erase_screen()
+            self._output.cursor_goto(0, 0)
+            self._output.flush()
+        except Exception:  # noqa: BLE001 - the splash is cosmetic; never fatal
+            return
+
+        self._draw_logo()
+
+    def _draw_logo(self) -> None:
+        """Draw one randomly chosen art, or the short banner if none fits."""
+        version = f"v{__version__}"
+        columns = terminal_columns(self._output)
+        art = splash.pick(self._rng)
+        # The arts vary in width (42 to ~171 columns), so the gate is per-art: an art is
+        # drawn only when the terminal is at least as wide as the art's widest line. A
+        # too-wide art would wrap and garble — worse than no art — so it degrades to the
+        # one-line banner rather than being clipped or wrapped. An unknown width (0) never
+        # qualifies, for the same reason.
+        art_width = max((len(line) for line in art.split("\n")), default=0)
+        if columns >= art_width:
+            # Wide enough for this art: draw it line by line, unstyled so a monochrome or
+            # colour-blind terminal sees the same art.
+            for line in art.split("\n"):
+                self._print(("class:banner", line))
+            self._print(("class:banner.dim", f"{LOGO_TAGLINE} {version}"))
+        else:
+            # Narrow, or an art wider than the terminal: one line cannot wrap or garble.
+            self._print(("class:banner", f"{LOGO_SHORT}  {LOGO_TAGLINE} {version}"))
+        self._print(("class:hint", "Type /help for commands."))
+        self._print(("class:hint", ""))
 
     # -- output ------------------------------------------------------------
 
@@ -293,6 +399,38 @@ def is_a_tty(stream: Any) -> bool:
         return False
 
 
+def terminal_columns(output: Any) -> int:
+    """The terminal width in columns, or ``0`` when it cannot be determined.
+
+    ``0`` is the "unknown" sentinel and it means *narrow* to every caller: an unknown
+    width must never be treated as "wide enough", or the logo would wrap on exactly the
+    terminal that could not answer the question. Never raises — a width probe is not
+    worth failing a session over.
+
+    The renderer's own ``get_size`` is asked first, because that is the object that will
+    actually wrap the text and it is the one a test can pin; only then the process's
+    terminal and the stream. (Asking ``os.get_terminal_size()`` first would make the
+    result depend on fd 1 rather than on the output being drawn to, which is both less
+    accurate and untestable.)
+    """
+    candidates = (getattr(output, "get_size", None), os.get_terminal_size)
+    for probe in candidates:
+        if probe is None:
+            continue
+        try:
+            size = probe()
+            columns = int(size.columns)
+        except (AttributeError, TypeError, ValueError, OSError, NotImplementedError):
+            continue
+        if columns > 0:
+            return columns
+    # Last resort: the stream behind the output object, if it has a real fd.
+    try:
+        return max(int(os.get_terminal_size(output.stdout.fileno()).columns), 0)
+    except (AttributeError, TypeError, ValueError, OSError, NotImplementedError):
+        return 0
+
+
 def _plain_requested(plain: bool, env: dict[str, str] | None) -> bool:
     """True when the caller explicitly asked for plain output.
 
@@ -303,6 +441,19 @@ def _plain_requested(plain: bool, env: dict[str, str] | None) -> bool:
         return True
     environ = os.environ if env is None else env
     return environ.get(PLAIN_ENV) == "1"
+
+
+def splash_requested(no_splash: bool, env: dict[str, str] | None) -> bool:
+    """True when the startup splash should be drawn.
+
+    The splash is on by default and only the rich TUI draws it. ``--no-splash`` turns it
+    off, as does ``OPENBOT_CLI_SPLASH=0`` in the environment. Any other value of the
+    variable (or none) leaves it on, so only the explicit ``0`` disables it.
+    """
+    if no_splash:
+        return False
+    environ = os.environ if env is None else env
+    return environ.get(SPLASH_ENV) != "0"
 
 
 def should_use_tui(
@@ -382,6 +533,7 @@ def _notice(stream: Any, message: str) -> None:
 def make_ui(
     *,
     plain: bool = False,
+    no_splash: bool = False,
     stdin: Any = None,
     stdout: Any = None,
     input_fn: Callable[[str], str] = input,
@@ -396,6 +548,10 @@ def make_ui(
     was expected but could not be used, one line goes to stderr (see
     :func:`tui_unavailable_reason`). The two intended fallbacks — ``--plain`` and both
     streams not a terminal — stay quiet, so scripting output is unchanged.
+
+    ``no_splash`` / ``OPENBOT_CLI_SPLASH=0`` are resolved here, once, and passed to the
+    TUI: the renderer decides nothing about flags or the environment, and the session
+    loop does not either.
     """
     stderr = notice_stream if notice_stream is not None else sys.stderr
     reason = tui_unavailable_reason(stdin, stdout, plain=plain)
@@ -409,7 +565,10 @@ def make_ui(
         # stream a terminal (pipes, redirection, CI).
         return PlainUI(input_fn=input_fn, output=output)
     try:
-        return TuiUI(stream=stdout if stdout is not None else sys.stdout)
+        return TuiUI(
+            stream=stdout if stdout is not None else sys.stdout,
+            splash=splash_requested(no_splash, None),
+        )
     except Exception as e:  # noqa: BLE001 - a broken TUI library must not break the session
         detail = str(e).strip() or "(no message)"
         _notice(stderr, f"rich UI unavailable ({type(e).__name__}: {detail}); using plain output")
