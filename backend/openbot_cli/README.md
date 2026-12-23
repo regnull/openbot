@@ -34,6 +34,10 @@ openbot_cli
 
 - Starts an OpenBot server **inside this process** (the same ASGI app the Electron
   app serves: `openbot.main:create_app`), bound to an ephemeral port on `127.0.0.1`.
+- Runs from the directory of the nearest `.env` (searched upwards from where you are), so
+  the relative paths in it mean the same database and workspace the desktop app uses.
+- Refuses to start when another OpenBot server has that SQLite database open: a second one
+  would interrupt its running bots. Use `--server` to attach to it.
 - Waits for `/api/v1/health` to answer, creates one new thread, opens the REPL.
 - On exit the server is shut down and its port released. No orphan process is left
   behind.

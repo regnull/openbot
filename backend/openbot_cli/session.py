@@ -41,6 +41,7 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -160,6 +161,63 @@ def _database_url() -> str:
     return Settings().database_url
 
 
+def enter_config_directory() -> None:
+    """Move to the directory of the ``.env`` the server will read, if there is one.
+
+    The app looks for ``.env`` upwards from the working directory, but the relative paths in it
+    (database, workspace, secret key) resolve against the working directory itself. Started from
+    ``backend/``, that combination read the repository's ``.env`` yet created an empty database in
+    ``backend/.openbot``: no bots, no provider keys. The other launchers run from the repository root.
+    """
+    from dotenv import find_dotenv
+
+    dotenv = find_dotenv(usecwd=True)
+    if dotenv:
+        os.chdir(Path(dotenv).parent)
+
+
+def check_database_not_in_use(url: str) -> None:
+    """Refuse to start on a SQLite database another OpenBot server has open.
+
+    A starting server takes every open run in its database for a leftover of a crash and fails it
+    (``ActorSystem.start``), so a second server would kill the first one's live work.
+
+    In WAL mode every open connection, even an idle one, holds a shared lock on the database file, so
+    an exclusive lock can only be had when nobody else is there. It is released again at once and
+    nothing is written. The LangGraph database is probed too: the server keeps that one open throughout.
+    """
+    from sqlalchemy.engine import make_url
+
+    database = make_url(url).database if url.startswith("sqlite") else None
+    if not database or database == ":memory:":
+        return
+    path = Path(database)
+    for file in (path, path.with_suffix(".langgraph.db")):
+        if file.is_file() and _is_locked(file):
+            raise ServerPreflightError(
+                f"another OpenBot server is already using {path.resolve()}.\n"
+                "A second server on the same database would interrupt its running bots. Attach to it instead:\n\n"
+                "  openbot_cli --server http://127.0.0.1:<port>\n\n"
+                "(the desktop app's backend usually listens on 8001, `make backend` on 8000), or stop it first."
+            )
+
+
+def _is_locked(file: Path) -> bool:
+    conn = sqlite3.connect(file, timeout=0, isolation_level=None)
+    try:
+        conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.execute("ROLLBACK")
+    except sqlite3.OperationalError as e:
+        # Any other fault (unreadable file, ...) is the server's to report.
+        return "locked" in str(e)
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        conn.close()
+    return False
+
+
 def preflight_owned_server() -> None:
     """Check everything we can prove about a to-be-started server, before starting it.
 
@@ -180,9 +238,11 @@ def preflight_owned_server() -> None:
     on the one backend where the extension is actually loaded. See the README's
     troubleshooting section.
     """
-    if not _database_url().startswith("sqlite"):
+    url = _database_url()
+    if not url.startswith("sqlite"):
         return
     _check_sqlite_extensions()
+    check_database_not_in_use(url)
 
 
 def _describe_failure(primary: BaseException | None, lifespan_error: str | None) -> str:

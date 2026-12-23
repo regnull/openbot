@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
@@ -35,6 +36,8 @@ from openbot_cli.session import (
     ServerStartupError,
     bind_local_socket,
     check_attached_server,
+    check_database_not_in_use,
+    enter_config_directory,
     preflight_owned_server,
     start_owned_server,
 )
@@ -332,6 +335,8 @@ def seams(monkeypatch):
     def fake_preflight():
         record.setdefault("order", []).append("preflight")
 
+    # The real one changes this process's working directory.
+    monkeypatch.setattr(cli_mod, "enter_config_directory", lambda: record.setdefault("order", []).append("chdir"))
     monkeypatch.setattr(cli_mod, "start_owned_server", fake_starter)
     monkeypatch.setattr(cli_mod, "OpenBotClient", _FakeClient)
     monkeypatch.setattr(cli_mod, "run_session", fake_session)
@@ -460,7 +465,58 @@ def test_owned_mode_preflights_before_starting_anything(seams):
     without leaving a port or a thread behind."""
     result = _invoke([])
     assert result.exit_code == 0, result.output
-    assert seams["order"] == ["preflight", "start"]
+    # The directory comes first: the preflight resolves the relative database path against it.
+    assert seams["order"] == ["chdir", "preflight", "start"]
+
+
+def test_attached_mode_leaves_the_working_directory_alone(seams):
+    assert _invoke(["--server", "http://127.0.0.1:8000"]).exit_code == 0
+    assert "order" not in seams
+
+
+def test_enter_config_directory_moves_to_the_env_file_it_reads(monkeypatch, tmp_path):
+    """Run from backend/, ../.env is read but its ./.openbot/openbot.db pointed at backend/.openbot:
+    a new, empty database with no bots, instead of the one the desktop app uses."""
+    (tmp_path / ".env").write_text("DATABASE_URL=sqlite+aiosqlite:///./.openbot/openbot.db\n")
+    sub = tmp_path / "backend"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    enter_config_directory()
+    assert Path.cwd() == tmp_path.resolve()
+
+
+def test_enter_config_directory_stays_put_without_an_env_file(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("dotenv.find_dotenv", lambda usecwd=False: "")
+    enter_config_directory()
+    assert Path.cwd() == tmp_path.resolve()
+
+
+@pytest.mark.parametrize("name", ["openbot.db", "openbot.langgraph.db"])
+def test_a_database_another_server_has_open_is_refused(tmp_path, name):
+    """Starting a second server fails the first one's live runs (ActorSystem.start), so an idle
+    connection is enough to refuse."""
+    url = f"sqlite+aiosqlite:///{tmp_path / 'openbot.db'}"
+    held = sqlite3.connect(tmp_path / name)
+    try:
+        held.execute("PRAGMA journal_mode=WAL")
+        held.execute("CREATE TABLE t (x)")
+        held.commit()
+        with pytest.raises(ServerPreflightError, match="--server"):
+            check_database_not_in_use(url)
+    finally:
+        held.close()
+    check_database_not_in_use(url)  # released: free to start
+
+
+@pytest.mark.parametrize("url", ["postgresql+asyncpg://h/db", "sqlite+aiosqlite:///:memory:"])
+def test_database_in_use_check_skips_what_it_cannot_lock(url):
+    check_database_not_in_use(url)
+
+
+def test_database_in_use_check_does_not_create_a_missing_database(tmp_path):
+    check_database_not_in_use(f"sqlite+aiosqlite:///{tmp_path / 'openbot.db'}")
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_owned_mode_reports_a_preflight_failure_without_starting(seams, monkeypatch):
@@ -1090,6 +1146,24 @@ def test_repl_does_not_stall_when_nobody_was_addressed():
     assert code == 0
     assert time.monotonic() - started < 5.0
     assert c.sent == ["hello?"]
+
+
+def test_repl_says_so_when_the_mentioned_bot_does_not_exist():
+    """An unknown @handle counts as "addressed" to the server, yet wakes nobody."""
+    c = _FakeReplClient(send_result={"message": {"id": "m1"}, "addressed": [], "unaddressed": False})
+    out = _Output()
+    started = time.monotonic()
+    run_session(c, "t1", input_fn=_scripted(["@nobody hi", "/exit"]), output=out, quiet_grace=0.01, start_timeout=30.0)
+    assert time.monotonic() - started < 5.0
+    assert "no bot received this" in out.text
+
+
+def test_repl_warns_at_startup_when_the_server_has_no_bots():
+    c = _FakeReplClient()
+    c.list_bots = list
+    out = _Output()
+    run_session(c, "t1", input_fn=_scripted(["/exit"]), output=out, quiet_grace=0.01)
+    assert "no bots" in out.text
 
 
 def test_repl_gives_up_waiting_for_a_bot_and_returns_the_prompt():

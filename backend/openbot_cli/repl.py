@@ -139,6 +139,7 @@ def run_session(
     if title:
         _emit(output, f"  {title}")
     _emit(output, "Type a message and press Enter. /help for commands, /exit to end.\n")
+    _warn_if_no_bots(client, output)
 
     state = TurnState(client, input_fn)
     # The stream is opened once for the whole session, before the first message, so a
@@ -179,10 +180,17 @@ def run_session(
                 _emit(output, f"Could not send message: {e}")
                 continue
             _emit(output, f"[you] {text}")
+            sent_id = (result.get("message") or {}).get("id")
+            if sent_id:
+                state.seen_messages.add(sent_id)  # its echo on the stream is not news
             if result.get("unaddressed"):
                 # The server already knows no bot was addressed, so no run can start and
                 # there is nothing to wait for — say so and return the prompt at once.
                 _emit(output, "(no bot was addressed — mention one with @handle)")
+                continue
+            if not result.get("addressed"):
+                # An unknown or disabled @handle: also nothing to wait for.
+                _emit(output, "(no bot received this — /bots lists the ones on this server)")
                 continue
             try:
                 _run_turn(client, thread_id, state, output, pump,
@@ -201,6 +209,15 @@ def _drain_queued(state: TurnState, output: Callable[[str], None], pump: _EventP
         except queue.Empty:
             return
         _handle_event(state, output, item)
+
+
+def _warn_if_no_bots(client: OpenBotClient, output: Callable[[str], None]) -> None:
+    try:
+        bots = client.list_bots()
+    except OpenBotClientError:
+        return  # a failing server reports itself on the first message
+    if not bots:
+        _emit(output, "Warning: this server has no bots, so nobody will answer. Is it using the database you expect?\n")
 
 
 def _print_bots(client: OpenBotClient, output: Callable[[str], None]) -> None:

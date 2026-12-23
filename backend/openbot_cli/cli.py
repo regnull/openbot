@@ -24,6 +24,7 @@ from openbot_cli.session import (
     ServerPreflightError,
     ServerStartupError,
     check_attached_server,
+    enter_config_directory,
     preflight_owned_server,
     start_owned_server,
 )
@@ -79,6 +80,7 @@ def cli(server: str | None, api_key: str | None, port: int) -> None:
         raise click.UsageError("--port only applies to the server this command starts; drop it when using --server")
 
     if server is None:
+        enter_config_directory()
         # Check what we can prove before binding anything: a broken interpreter or a
         # missing sqlite-vec is knowable now, and a clear message beats a 30s timeout.
         try:
