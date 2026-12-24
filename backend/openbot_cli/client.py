@@ -78,6 +78,10 @@ class OpenBotClient:
     def get_thread(self, thread_id: str, limit: int = 50) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/threads/{thread_id}", params={"limit": limit})
 
+    def get_thread_usage(self, thread_id: str) -> dict[str, Any]:
+        """Totals for the thread's odometer (all runs, not one model call)."""
+        return self._request("GET", f"/api/v1/threads/{thread_id}/usage")
+
     def create_thread(
         self,
         title: str = "",

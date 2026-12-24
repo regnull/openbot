@@ -8,9 +8,12 @@ one of two renderers behind a small :class:`UI` protocol.
   redirection, CI, an editor's "run" pane) or when ``--plain`` is given. Its output is
   byte-for-byte the old output, so scripting and the ``--server`` attach path are
   unaffected.
-* :class:`TuiUI` — the interactive renderer, built on ``prompt_toolkit``. It adds
-  editable input with history, a styled prompt, a per-bot turn header and a status
-  toolbar, while reusing the exact same session loop and events.
+* :class:`TuiUI` — the interactive renderer, built on ``prompt_toolkit``, reusing the
+  exact same session loop and events. In the default (``rich=True``) mode it is a thin
+  facade over :class:`openbot_cli.rich.RichTuiUI`, a managed full-screen application
+  with a persistent thread header, Markdown transcript, editable composer and an
+  always-visible activity footer. ``rich=False`` keeps the older inline prompt/toolbar
+  renderer for compatibility and focused tests.
 
 On startup the session calls :meth:`UI.splash`: the TUI clears the screen and draws one
 of the arts in :mod:`openbot_cli.splash`, picked at random, then hands straight to the
@@ -82,6 +85,22 @@ LOGO_TAGLINE = "OpenBot Terminal Client"
 
 #: One history file for the whole client, kept next to the user's dotfiles.
 HISTORY_FILENAME = ".openbot_cli_history"
+
+#: The core protocol methods delegated to ``RichTuiUI`` when ``rich=True``.
+_RICH_DELEGATED = frozenset(
+    {
+        "start",
+        "finish",
+        "splash",
+        "info",
+        "user",
+        "bot_started",
+        "reply_delta",
+        "end_reply",
+        "message",
+        "ask",
+    }
+)
 
 #: prompt_toolkit style classes. Colours are named ANSI values so they follow the
 #: terminal's theme instead of hard-coding hex values.
@@ -215,9 +234,27 @@ class TuiUI:
         history_path: Path | None = None,
         splash: bool = True,
         rng: random.Random | None = None,
+        rich: bool = False,
     ) -> None:
+        # The managed full-screen renderer is a separate module (and a separate
+        # application); imported only when asked for, so the plain and inline paths
+        # never pay for it. ``rich=False`` keeps this class's original inline
+        # behaviour, which is the unit-test/backwards-compatibility path.
+        if rich:
+            from openbot_cli.rich import RichTuiUI
+
+            self._rich = RichTuiUI(
+                stream=stream,
+                prompt_input=prompt_input,
+                prompt_output=prompt_output,
+                history_path=history_path,
+                splash=splash,
+                rng=rng,
+            )
+            return
+        self._rich = None
         # Imported here, not at module scope: the plain renderer must not depend on the
-        # library (see the module docstring). Tests pass their own input/output.
+        # library (see the module docstring).
         from prompt_toolkit.history import FileHistory, InMemoryHistory
         from prompt_toolkit.output import create_output
         from prompt_toolkit.shortcuts import PromptSession
@@ -255,7 +292,34 @@ class TuiUI:
 
     # -- session lifecycle -------------------------------------------------
 
+    def __getattribute__(self, name: str) -> Any:
+        """Send the core UI protocol to the managed renderer when rich=True.
+
+        Intercepting these names keeps one protocol surface: the session does not
+        know (or care) which renderer is active, and the inline implementation is
+        untouched for the compatibility path.
+        """
+        if name in _RICH_DELEGATED:
+            rich = object.__getattribute__(self, "__dict__").get("_rich")
+            if rich is not None:
+                return getattr(rich, name)
+        return object.__getattribute__(self, name)
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate optional rich state hooks to the managed renderer.
+
+        ``None`` is returned for hooks the inline renderer does not support, so
+        the session can capability-gate calls with ``getattr(ui, name, None)``.
+        """
+        rich = self.__dict__.get("_rich")
+        if rich is not None:
+            return getattr(rich, name)
+        raise AttributeError(name)
+
     def start(self, thread_id: str, title: str = "") -> None:
+        if self._rich is not None:
+            self._rich.start(thread_id, title)
+            return
         self._print(("class:banner", f"OpenBot session — thread {thread_id}"))
         if title:
             self._print(("class:banner.dim", f"  {title}"))
@@ -568,6 +632,7 @@ def make_ui(
         return TuiUI(
             stream=stdout if stdout is not None else sys.stdout,
             splash=splash_requested(no_splash, None),
+            rich=True,
         )
     except Exception as e:  # noqa: BLE001 - a broken TUI library must not break the session
         detail = str(e).strip() or "(no message)"
