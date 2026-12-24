@@ -9,6 +9,22 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "agentprobe-toolkit"
+version = "1.11.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/bd/7e/68490d488ff72edf5c3b103302fa0ed31fdfb9f157a8d7ac02862168d289/agentprobe_toolkit-1.11.0.tar.gz", hash = "sha256:a811f3c09952c7e00a2e06ff40f3623234381823fdb4223ddf819285af70ed4f", size = 666003, upload-time = "2026-12-25T03:16:22.253Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3f/30/3127b201276f6d75d2b165a50c9b51abafd60b10854ed1e161bd5698fc92/agentprobe_toolkit-1.11.0-py3-none-any.whl", hash = "sha256:b0a09dc4310c2989408257b7115838f07547ac42f17cc8f12b0430fe28bcbec0", size = 262332, upload-time = "2026-12-25T03:16:20.858Z" },
+]
+
+[package.optional-dependencies]
+langchain = [
+    { name = "langchain" },
+    { name = "langchain-core" },
+    { name = "langgraph" },
+]
+
+[[package]]
 name = "aiosqlite"
 version = "0.22.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1203,6 +1219,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "agentprobe-toolkit", extra = ["langchain"] },
     { name = "asgi-lifespan" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1242,6 +1259,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "agentprobe-toolkit", extras = ["langchain"], specifier = ">=1.11" },
     { name = "asgi-lifespan", specifier = ">=2.1" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
