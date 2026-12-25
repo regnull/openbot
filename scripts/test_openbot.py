@@ -58,14 +58,25 @@ class OpenBotLauncherTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("log=/tmp/mine.log\n", result.stdout)
 
-    def test_existing_local_database_directory_wins(self):
+    def test_existing_local_database_wins(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             local_db = Path(tmp) / ".openbot"
             local_db.mkdir()
+            (local_db / "openbot.db").touch()
             result = self.run_launcher(cwd=tmp, home=home)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"database=sqlite+aiosqlite:///{local_db.resolve() / 'openbot.db'}", result.stdout)
             self.assertFalse((Path(home) / ".openbot").exists())
+
+    def test_local_state_directory_without_a_database_keeps_the_home_database(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
+            first = self.run_launcher(cwd=tmp, home=home)
+            # What the first bot run leaves in the workspace (runtime/snapshot.py).
+            (Path(tmp) / ".openbot" / "snapshots").mkdir(parents=True)
+            second = self.run_launcher(cwd=tmp, home=home)
+            expected = f"database=sqlite+aiosqlite:///{Path(home).resolve() / '.openbot' / 'openbot.db'}"
+            self.assertIn(expected, first.stdout)
+            self.assertIn(expected, second.stdout)
 
     def test_missing_local_database_directory_falls_back_and_creates_home(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
@@ -78,6 +89,7 @@ class OpenBotLauncherTests(unittest.TestCase):
     def test_explicit_database_override_wins_over_local_directory(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as home:
             (Path(tmp) / ".openbot").mkdir()
+            (Path(tmp) / ".openbot" / "openbot.db").touch()
             override = Path(tmp) / "database with spaces"
             result = self.run_launcher("--db-root", str(override), cwd=tmp, home=home)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -89,6 +101,7 @@ class OpenBotLauncherTests(unittest.TestCase):
             root = Path(tmp) / "workspace with spaces"
             local_db = root / ".openbot"
             local_db.mkdir(parents=True)
+            (local_db / "openbot.db").touch()
             result = self.run_launcher("--root", str(root), cwd=tmp, home=home)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"database=sqlite+aiosqlite:///{local_db.resolve() / 'openbot.db'}", result.stdout)
