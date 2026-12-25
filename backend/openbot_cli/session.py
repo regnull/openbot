@@ -19,6 +19,13 @@ finished starting. Binding first also means a port collision surfaces as a plain
 ``OSError`` before any server thread exists, and — because the listening socket is
 handed to uvicorn — closing it on shutdown releases the port deterministically.
 
+The server's *logging* is the third thing owned mode has to take care of. Left alone, the
+console handler ``openbot.logsetup`` installs (and uvicorn's own stderr/stdout handlers)
+write every startup line, warning and HTTP error straight through the middle of the
+interactive session. Owned mode redirects all of it to a file instead
+(:func:`redirect_server_logging`, :func:`resolve_log_file`); attached mode touches no
+logging at all — a server we did not start writes its log wherever its own operator put it.
+
 Failing *well* is part of the job here, because this is the one place a user meets a
 broken install. Two layers, in order:
 
@@ -33,14 +40,17 @@ broken install. Two layers, in order:
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
 import sqlite3
+import sys
 import threading
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +63,20 @@ STARTUP_TIMEOUT_SECONDS = 30.0
 SHUTDOWN_TIMEOUT_SECONDS = 20.0
 # How long a single health probe may take while we wait for startup.
 PROBE_TIMEOUT_SECONDS = 1.0
+
+#: The log file used when the server's own ``Settings`` cannot be read at all (an unreadable
+#: ``.env``, say). It reuses the convention that already exists rather than inventing one:
+#: the same ``<state dir>/logs/openbot.log`` shape, rooted at ``~`` because no root is known.
+DEFAULT_SERVER_LOG_FILE = (".openbot", "logs", "openbot.log")
+
+#: Env override for the owned server's log file, the counterpart of the ``--log-file`` flag
+#: (mirrors the ``--plain`` / ``OPENBOT_CLI_PLAIN`` pairing in ``openbot_cli.ui``).
+LOG_FILE_ENV = "OPENBOT_CLI_LOG_FILE"
+
+#: Loggers whose records must never reach the terminal in owned mode. ``openbot`` covers the
+#: server's own lines; the ``uvicorn`` ones cover the server framework's (its default config
+#: points ``uvicorn`` at stderr and ``uvicorn.access`` at stdout).
+_SERVER_LOGGERS = ("openbot", "uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
 
 # The app factory is injectable so tests can build an app from a throwaway Settings
 # (create_app() otherwise reads the developer's .env and a cached global Settings).
@@ -174,6 +198,41 @@ def enter_config_directory() -> None:
     dotenv = find_dotenv(usecwd=True)
     if dotenv:
         os.chdir(Path(dotenv).parent)
+
+
+def resolve_log_file(explicit: str | None = None, env: dict[str, str] | None = None) -> Path:
+    """The file an owned server's log goes to, in precedence order:
+
+    1. the ``--log-file PATH`` flag,
+    2. ``OPENBOT_CLI_LOG_FILE`` in the environment,
+    3. ``LOG_FILE`` as the *server* itself resolves it — which is the convention that already
+       exists for exactly this purpose: ``<state dir>/logs/openbot.log`` beside a SQLite
+       database (``<root>/.openbot/logs/openbot.log``), else ``logs/openbot.log``, and
+       ``LOG_FILE=`` in ``.env`` wins over both (``Settings._default_log_file``),
+    4. ``~/.openbot/logs/openbot.log`` — only when the settings cannot be read at all (an
+       unreadable ``.env``, say). Same ``<state dir>/logs/openbot.log`` shape as above, rooted
+       at ``~`` because no root directory is known; a separate convention here would be a
+       second log nobody finds.
+
+    Delegating to ``Settings`` rather than re-deriving the path here is deliberate. The
+    server writes its records to that file already, so pointing the CLI at the same place
+    keeps one log per install instead of a second one nobody knows about; it also keeps the
+    two in step for free when ``LOG_FILE`` or the root directory changes. ``Settings`` is
+    read lazily, and a failure to read it is a fallback rather than an error — the caller is
+    about to start a server and needs a log path either way.
+    """
+    if explicit:
+        return Path(explicit).expanduser()
+    environ = os.environ if env is None else env
+    from_env = environ.get(LOG_FILE_ENV)
+    if from_env:
+        return Path(from_env).expanduser()
+    try:
+        from openbot.config import Settings
+
+        return Path(Settings().log_file).expanduser()
+    except Exception:  # noqa: BLE001 - any settings failure falls back to a plain default
+        return Path.home().joinpath(*DEFAULT_SERVER_LOG_FILE)
 
 
 def check_database_not_in_use(url: str) -> None:
@@ -358,6 +417,11 @@ class OwnedServer:
     _server: uvicorn.Server
     _thread: threading.Thread
     _app: Any
+    #: The file the server's log records are being written to (``None`` when the log file
+    #: could not be opened and a warning was issued instead), and the redirect that has to be
+    #: undone on shutdown.
+    log_file: Path | None = None
+    _log_redirect: ServerLogRedirect | None = None
 
     def stop(self, *, timeout: float = SHUTDOWN_TIMEOUT_SECONDS) -> None:
         """Stop the server and release its port. Safe to call more than once.
@@ -365,7 +429,7 @@ class OwnedServer:
         Order matters. The event bus is closed first: an open SSE connection never
         drains on its own, and uvicorn waits for connections to drain before it runs
         the lifespan shutdown, so without this the join below would hang until the
-        timeout (the same reason ``openbot.main`` installs its uvicorn exit hook).
+        timeout (the same reason ``openbot.main`` installs a uvicorn exit hook).
         """
         services = getattr(getattr(self._app, "state", None), "services", None)
         bus = getattr(services, "bus", None)
@@ -379,10 +443,160 @@ class OwnedServer:
             self._socket.close()
         except OSError:  # pragma: no cover - already closed by uvicorn
             pass
+        if self._log_redirect is not None:
+            self._log_redirect.restore()
+            self._log_redirect = None
 
     @property
     def alive(self) -> bool:
         return self._thread.is_alive()
+
+
+@dataclass
+class ServerLogRedirect:
+    """A logging redirection that can be undone.
+
+    :func:`redirect_server_logging` rewires process-global loggers — it detaches their
+    handlers and turns ``propagate`` off — and that is precisely what keeps a session clean.
+    It is also why the change has to be reversible: left in place, a run that owned a server
+    would permanently reconfigure logging for whatever came next in the same process. In
+    practice that is a second CLI session, an embedder, or a test suite whose ``caplog``
+    captures records by letting them propagate up to the root logger (which no longer
+    happens once ``openbot.propagate`` is ``False``).
+
+    Nothing detached here is closed, so every handler the server installed can be put back
+    exactly as it was; only a file sink this redirect created itself is closed, and only
+    after it has been detached.
+    """
+
+    #: Per logger name: the handlers and the ``propagate`` flag in place before the redirect.
+    _previous: dict[str, tuple[list[logging.Handler], bool]] = field(default_factory=dict)
+    #: The file sink this redirect created (and therefore owns) — ``None`` when the server's
+    #: own file handler was reused instead, since that one belongs to the app.
+    _owned_handler: logging.Handler | None = None
+
+    def restore(self) -> None:
+        """Put the loggers back exactly as they were. Safe to call more than once."""
+        for name, (handlers, propagate) in self._previous.items():
+            logger = logging.getLogger(name)
+            for handler in list(logger.handlers):
+                if handler not in handlers:
+                    logger.removeHandler(handler)
+            for handler in handlers:
+                if handler not in logger.handlers:
+                    logger.addHandler(handler)
+            logger.propagate = propagate
+        self._previous.clear()
+        if self._owned_handler is not None:
+            try:
+                self._owned_handler.close()
+            except OSError:  # pragma: no cover - closing a log file is best-effort
+                pass
+            self._owned_handler = None
+
+
+def _server_file_handler(path: Path) -> logging.Handler | None:
+    """The file sink ``openbot.logsetup`` already installed for the server — but only when it
+    writes to exactly ``path``.
+
+    Reusing it is what keeps this from inventing a second log: the server's own
+    ``configure_logging`` writes every record — including the DEBUG detail the file is there
+    for — to ``settings.log_file``, and it already mirrors uvicorn's loggers onto the same
+    handler. The console sink beside it is the one that has to go.
+
+    The path check matters: ``--log-file`` (and ``OPENBOT_CLI_LOG_FILE``) must *win* over the
+    server's configured file, so a handler aimed elsewhere is not reused — otherwise the
+    override would be silently ignored and the records would land in the server's own file
+    while the user watched the path they asked for stay empty.
+    """
+    from openbot.logsetup import _OpenBotFileHandler
+
+    wanted = _same_file(path)
+    for handler in logging.getLogger("openbot").handlers:
+        if isinstance(handler, _OpenBotFileHandler) and _same_file(handler.baseFilename) == wanted:
+            return handler
+    return None
+
+
+def _same_file(path: Path | str) -> str:
+    """A comparable identity for a log path: absolute, but *not* resolved.
+
+    ``Path.resolve()`` would follow a symlink to whatever the file currently points at,
+    while the handler stores the path it was given verbatim. Comparing ``abspath`` on both
+    sides keeps a relative ``--log-file`` equal to the absolute name the handler records,
+    without making a symlinked log file look like a different one.
+    """
+    return os.path.abspath(os.fspath(path))
+
+
+def _make_file_handler(path: Path) -> logging.Handler:
+    """Build a rotating file sink matching the server's own, for the case where the app never
+    got as far as installing one (a factory that raises before ``configure_logging``, or an
+    app with no ``openbot.logsetup`` on its path).
+
+    The rotation limits and format are taken from ``openbot.logsetup`` rather than repeated,
+    so a CLI-owned log and a server-owned one look the same.
+    """
+    from openbot.logsetup import BACKUP_COUNT, FILE_FORMAT, MAX_BYTES
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=MAX_BYTES, backupCount=BACKUP_COUNT, encoding="utf-8")
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter(FILE_FORMAT))
+    return handler
+
+
+def open_log_file(path: Path) -> logging.Handler:
+    """Open ``path`` for appending, creating its parent directory, or raise ``OSError``.
+
+    The point of the probe is that a missing directory or a permission problem surfaces
+    *here*, while we are still in a position to print one clear line and carry on with the
+    terminal intact — rather than as a traceback out of a logging call on the server's
+    thread, or as the "logging is broken" silence people actually hit.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _make_file_handler(path)
+
+
+def redirect_server_logging(path: Path) -> ServerLogRedirect:
+    """Send every server log record to ``path``, and nothing to the terminal.
+
+    Called once, after the app has been built (so its ``configure_logging`` has already run
+    and installed the file sink we may want to keep) and before the server starts serving.
+
+    * The server's own file handler is reused when it already writes to ``path``; otherwise
+      one aimed at ``path`` is created, so there is always somewhere for the records to go —
+      and they always go where the caller asked, never to a different file the server picked.
+    * Every other handler is detaching from the ``openbot`` and ``uvicorn`` loggers. That is
+      what silences the terminal: the console ``StreamHandler`` ``openbot.logsetup`` installs,
+      plus uvicorn's ``default`` (stderr) and ``access`` (stdout) handlers. They are only
+      *detached*, never closed: :meth:`ServerLogRedirect.restore` puts them back when the
+      session ends, and closing a live ``StreamHandler`` would break the server that owns it.
+    * ``propagate`` is turned off, so a record cannot escape to a root logger a host
+      application may have configured for the terminal.
+
+    The returned :class:`ServerLogRedirect` undoes all of it; :class:`OwnedServer` calls it on
+    stop. Silencing the loggers without a way back would leave this process — a second CLI
+    session, an embedding application, a test suite — with logging it never asked for.
+    """
+    redirect = ServerLogRedirect()
+    keep = _server_file_handler(path)
+    if keep is None:
+        keep = redirect._owned_handler = _make_file_handler(path)
+
+    for name in _SERVER_LOGGERS:
+        logger = logging.getLogger(name)
+        redirect._previous[name] = (list(logger.handlers), logger.propagate)
+        for handler in list(logger.handlers):
+            if handler is keep:
+                continue
+            logger.removeHandler(handler)
+        if keep not in logger.handlers:
+            logger.addHandler(keep)
+        # Never hand a record to a root logger that may print it to the terminal.
+        logger.propagate = False
+
+    return redirect
 
 
 def start_owned_server(
@@ -392,8 +606,16 @@ def start_owned_server(
     app_factory: AppFactory | None = None,
     startup_timeout: float = STARTUP_TIMEOUT_SECONDS,
     log_level: str = "warning",
+    log_file: Path | str | None = None,
+    warning_stream: Any = None,
 ) -> OwnedServer:
     """Start an OpenBot server in a background thread and wait until it is healthy.
+
+    Every server log record is sent to a file rather than the terminal (see
+    :func:`resolve_log_file` and :func:`redirect_server_logging`), so the interactive
+    session stays clean. When that file cannot be opened the server still starts: the
+    failure is reported as one line on ``warning_stream`` (stderr by default) and the
+    terminal simply keeps whatever the server would have written.
 
     Raises :class:`ServerStartupError` if the thread dies or the health probe never
     succeeds; the socket is closed before raising so a failed start leaks nothing. The
@@ -422,10 +644,31 @@ def start_owned_server(
         else:
             os.environ["OPENBOT_LISTEN_PORT"] = previous
 
+    # The app has now had its chance to install its own logging (openbot.logsetup's console
+    # and file sinks). Replace the console one with the file: this is the line that keeps
+    # startup warnings and every later server line out of the user's session.
+    destination = Path(log_file) if log_file is not None else resolve_log_file()
+    redirect: ServerLogRedirect | None = None
+    try:
+        # Probe the file first so an unopenable path fails here, where it is a warning, rather
+        # than on the server's thread after the session has taken over the terminal. This probe
+        # handler is closed immediately; redirect_server_logging opens the real one.
+        probe = open_log_file(destination)
+    except OSError as e:
+        destination = None
+        _warn_log_file(warning_stream, e)
+    else:
+        probe.close()
+        redirect = redirect_server_logging(destination)
+
     # The recorder wraps the app so the *original* lifespan traceback is available if
     # startup dies (uvicorn would otherwise reduce it to a logged error plus sys.exit(3)).
     recorder = _LifespanFailureRecorder(app)
-    config = uvicorn.Config(recorder, host=host, port=bound_port, log_level=log_level)
+    # log_config=None: uvicorn's own config installs a stderr handler for `uvicorn` and a
+    # stdout one for `uvicorn.access`, which would undo the redirect above and put server
+    # lines (and every HTTP access line) back on the terminal. Its `log_level` still applies
+    # to the uvicorn loggers, which now have only the file sink.
+    config = uvicorn.Config(recorder, host=host, port=bound_port, log_level=log_level, log_config=None)
     server = uvicorn.Server(config)
     failure: list[BaseException] = []
 
@@ -445,6 +688,8 @@ def start_owned_server(
         server.should_exit = True
         thread.join(timeout=SHUTDOWN_TIMEOUT_SECONDS)
         sock.close()
+        if redirect is not None:
+            redirect.restore()
         raise ServerStartupError(
             describe_startup_failure(
                 health_url=f"{base_url}/api/v1/health",
@@ -461,6 +706,24 @@ def start_owned_server(
         _server=server,
         _thread=thread,
         _app=app,
+        log_file=destination,
+        _log_redirect=redirect,
+    )
+
+
+def _warn_log_file(stream: Any, error: OSError) -> None:
+    """One line saying the server's log file could not be opened, and where it was meant to go.
+
+    Written to stderr, never raising: this must not be able to take a working session down,
+    and stdout may be carrying the plain transcript. The message names the path so the user
+    can fix the directory or permissions, and says what happens meanwhile, so the (noisier)
+    terminal is not a surprise.
+    """
+    from openbot_cli.ui import _notice
+
+    _notice(
+        stream if stream is not None else sys.stderr,
+        f"could not write the server log ({error}); it will stay on the terminal",
     )
 
 

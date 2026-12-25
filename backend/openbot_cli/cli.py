@@ -64,6 +64,11 @@ not be used — only one of stdin/stdout is a terminal, or prompt_toolkit is mis
 fails to start — one line explaining why is written to stderr, so a downgrade is never
 silent.
 
+The server this command starts writes its log to a file instead of the terminal, so the
+session is never interleaved with server output. The file is the server's own LOG_FILE
+(<state dir>/logs/openbot.log beside the SQLite database by default); --log-file PATH or
+OPENBOT_CLI_LOG_FILE overrides it, and the path that was used is printed at startup.
+
 Exit with /exit or Ctrl-D, or Ctrl-C while the composer is at a prompt (an idle
 Ctrl-C between turns also ends the session). A server this command started is stopped
 again on exit; a server given with --server is left running.
@@ -106,7 +111,25 @@ again on exit; a server given with --server is left running.
     default=False,
     help="Skip the startup ASCII-art splash (rich TUI only; the splash is on by default).",
 )
-def cli(server: str | None, api_key: str | None, port: int, plain: bool, no_splash: bool) -> None:
+@click.option(
+    "--log-file",
+    "log_file",
+    metavar="PATH",
+    default=None,
+    help=(
+        "Where the server this command starts writes its log "
+        "(default: the server's own LOG_FILE, <state dir>/logs/openbot.log). "
+        "OPENBOT_CLI_LOG_FILE sets the same thing. Not allowed with --server."
+    ),
+)
+def cli(
+    server: str | None,
+    api_key: str | None,
+    port: int,
+    plain: bool,
+    no_splash: bool,
+    log_file: str | None,
+) -> None:
     """Talk to a team of OpenBot bots in one interactive terminal thread."""
     out = click.echo
     owned: OwnedServer | None = None
@@ -116,6 +139,12 @@ def cli(server: str | None, api_key: str | None, port: int, plain: bool, no_spla
     # silently ignoring it, which would leave the user thinking they had chosen a port.
     if server is not None and port != 0:
         raise click.UsageError("--port only applies to the server this command starts; drop it when using --server")
+    # Same reasoning for --log-file: attached mode starts nothing, so there is no server log
+    # of ours to redirect -- the server we attached to writes wherever its operator put it.
+    if server is not None and log_file is not None:
+        raise click.UsageError(
+            "--log-file only applies to the server this command starts; drop it when using --server"
+        )
 
     if server is None:
         enter_config_directory()
@@ -126,11 +155,17 @@ def cli(server: str | None, api_key: str | None, port: int, plain: bool, no_spla
         except ServerPreflightError as e:
             raise click.ClickException(str(e)) from e
         try:
-            owned = start_owned_server(port=port)
+            owned = start_owned_server(port=port, log_file=log_file)
         except (ServerStartupError, OSError) as e:
             raise click.ClickException(f"could not start an OpenBot server: {e}") from e
         base_url = owned.base_url
         out(f"Started a local OpenBot server at {base_url}")
+        # Say where the server's log went. Owned mode sends every server record to a file
+        # (that is what keeps this terminal clean), so the path has to be discoverable
+        # without reading session.py -- and a failure to open it is already reported on
+        # stderr by start_owned_server, which leaves log_file None.
+        if owned.log_file is not None:
+            out(f"Server log: {owned.log_file}")
     else:
         base_url = server.rstrip("/")
         try:
