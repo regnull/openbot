@@ -24,6 +24,10 @@ from openbot.bot_icons import DEFAULT_BOT_ICON
 # for callers (e.g. purge) that must also catch a run before a worker has picked it up.
 ACTIVE_RUN_STATUSES = ("running", "waiting_human")
 OPEN_RUN_STATUSES = ("queued", "running", "waiting_human")
+# A scheduled message that will still fire: `pending` waits for its due time, `processing` is being
+# delivered right now (and is requeued on restart, see scheduler.recover_processing). Everything else
+# -- delivered, cancelled, failed -- is terminal and will never wake anyone again.
+ACTIVE_SCHEDULED_STATUSES = ("pending", "processing")
 
 
 def new_id() -> str:

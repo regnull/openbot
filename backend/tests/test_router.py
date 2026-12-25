@@ -263,3 +263,84 @@ def test_existing_bot_to_bot_handoff_unchanged():
         default_bot_id="id-cos",
     )
     assert [b.handle for b in t] == ["eng"]
+
+
+# ---------------------------------------------------------------------------
+# allow_implicit_fallback: the scheduled-continuation suppression
+# ---------------------------------------------------------------------------
+
+def test_implicit_fallback_on_by_default():
+    """The thread-liveness rule: a non-lead bot's reply that wakes nobody falls back to the lead
+    (the default bot), so the conversation continues instead of ending on a silent reply."""
+    t = resolve_targets(
+        sender=ACTORS["eng"], mentioned_handles=[], to_handles=[],
+        actors_by_handle=ACTORS_WITH_COS, thread_bot_ids=["id-eng", "id-cos"], default_bot_id="id-cos",
+    )
+    assert [b.handle for b in t] == ["chief_of_staff"]
+
+
+def test_implicit_fallback_can_be_suppressed_for_a_bot_reply():
+    """With active scheduled work the fallback is deferred: the scheduled continuation owns waking
+    someone, so delivery must not also wake the lead."""
+    t = resolve_targets(
+        sender=ACTORS["eng"], mentioned_handles=[], to_handles=[],
+        actors_by_handle=ACTORS_WITH_COS, thread_bot_ids=["id-eng", "id-cos"], default_bot_id="id-cos",
+        allow_implicit_fallback=False,
+    )
+    assert t == []
+
+
+def test_suppression_leaves_an_explicit_mention_alone():
+    """Suppression only ever touches the implicit routes; a real hand-off still goes through, or a bot
+    working in a thread with a pending reminder could never hand work on."""
+    t = resolve_targets(
+        sender=ACTORS["eng"], mentioned_handles=["qa"], to_handles=[],
+        actors_by_handle=ACTORS_WITH_COS, thread_bot_ids=["id-eng", "id-qa", "id-cos"], default_bot_id="id-cos",
+        allow_implicit_fallback=False,
+    )
+    assert [b.handle for b in t] == ["qa"]
+
+
+def test_suppression_leaves_explicit_to_handles_alone():
+    t = resolve_targets(
+        sender=ACTORS["eng"], mentioned_handles=[], to_handles=["rev"],
+        actors_by_handle=ACTORS_WITH_COS, thread_bot_ids=["id-eng", "id-rev", "id-cos"], default_bot_id="id-cos",
+        allow_implicit_fallback=False,
+    )
+    assert [b.handle for b in t] == ["rev"]
+
+
+def test_suppression_never_applies_to_a_non_bot_sender():
+    """A human (or @cron delivering a reminder) keeps the fallback no matter what: a scheduled
+    continuation never speaks for the person asking, and losing the human's message would be worse
+    than a duplicate wake."""
+    t = resolve_targets(
+        sender=YOU, mentioned_handles=[], to_handles=[],
+        actors_by_handle=ACTORS_WITH_COS, thread_bot_ids=["id-eng", "id-cos"], default_bot_id="id-cos",
+        allow_implicit_fallback=False,
+    )
+    assert [b.handle for b in t] == ["chief_of_staff"]
+
+
+def test_suppression_covers_the_sole_bot_legacy_fallback():
+    """A thread with one bot has no default bot, but its sole bot is still woken implicitly; that
+    route is implicit too, so the suppression covers it. (eng replies here, so the sole bot qa is
+    the one the fallback would have woken.)"""
+    assert [b.handle for b in resolve_targets(
+        sender=ACTORS["eng"], mentioned_handles=[], to_handles=[], actors_by_handle=ACTORS,
+        thread_bot_ids=["id-qa"],
+    )] == ["qa"]
+    assert resolve_targets(
+        sender=ACTORS["eng"], mentioned_handles=[], to_handles=[], actors_by_handle=ACTORS,
+        thread_bot_ids=["id-qa"], allow_implicit_fallback=False,
+    ) == []
+
+
+def test_lead_completing_without_a_handoff_wakes_nobody():
+    """The lead's own unaddressed reply is valid completion, not a silence to be filled: the fallback
+    excludes the sender, so the thread simply ends."""
+    t = resolve_targets(
+        sender=COS, mentioned_handles=[], to_handles=[],
+        actors_by_handle=ACTORS_WITH_COS, thread_bot_ids=["id-eng", "id-cos"], default_bot_id="id-cos",
+    )
+    assert t == []
