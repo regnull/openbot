@@ -459,6 +459,35 @@ def test_close_immediately_after_start_wins_the_startup_race():
         assert not s.screen._app_thread.is_alive()
 
 
+def test_close_reports_no_unhandled_loop_error_on_the_normal_path():
+    """Closing a running app must not schedule an ``exit()`` that raises.
+
+    ``app.exit()`` raises "Return value already set" once the run future has
+    resolved, and with a live loop the call is only *scheduled* — so the
+    exception lands inside the loop callback, past any caller-side ``try``, and
+    asyncio's default handler prints a traceback on the ordinary exit path
+    (``/exit`` or Ctrl-D at the prompt).  A recording exception handler makes
+    that deterministic: it must stay empty across the whole close.
+    """
+    with create_pipe_input() as pipe:
+        s = _Screen(pipe=pipe)
+        s.screen.ensure_started()
+        app = s.screen._app
+        assert app.is_running is True
+
+        loop = app.loop
+        reported: list[dict[str, Any]] = []
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+
+        s.screen.close()
+        # The app thread owns the loop; it has drained its callbacks by the time
+        # close() returns (the thread is joined inside), so a scheduled exit
+        # that raised would already be recorded.
+        assert reported == [], f"close() leaked an unhandled loop error: {reported}"
+        assert s.screen._app_thread is not None
+        assert not s.screen._app_thread.is_alive()
+
+
 def test_close_before_pre_run_does_not_leave_a_live_application(monkeypatch):
     """A close() that arrives before startup finishes must still stop the app.
 

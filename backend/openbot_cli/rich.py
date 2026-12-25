@@ -852,12 +852,29 @@ class RichScreen:
         completes around ``pre_run``, or already done); that is expected here
         and must never escape a shutdown path — including from ``finally``.
         """
+
+        def _exit() -> None:
+            # The swallow has to live *inside* the callback too: with a live
+            # loop ``app.exit`` is only *scheduled*, so it runs later, past the
+            # ``try`` below, and an already-resolved run future would otherwise
+            # raise straight into asyncio's default handler — printing a
+            # traceback on the ordinary exit path (``/exit`` or Ctrl-D).
+            try:
+                app.exit()
+            except Exception:  # noqa: BLE001,S110 - shutdown must be best-effort
+                pass
+
         try:
+            # Nothing to signal once the run future has resolved: a repeat
+            # ``exit()`` is the exact case that raises "Return value already
+            # set". Skipping it here keeps close() from scheduling dead work.
+            if getattr(app, "is_done", False):
+                return
             loop = getattr(app, "loop", None)
             if loop is not None:
-                loop.call_soon_threadsafe(app.exit)
+                loop.call_soon_threadsafe(_exit)
             else:
-                app.exit()
+                _exit()
         except Exception:  # noqa: BLE001,S110 - shutdown must be best-effort
             pass
 
