@@ -98,6 +98,19 @@ it("offers effort levels only for models that declare them, including the auto p
   expect(effortSelect()!.value).toBe("");
 });
 
+it("warns about web search's cost and caching effects, only where the toggle is offered", async () => {
+  vi.mocked(Api.getProviders).mockResolvedValue(providers);
+  vi.spyOn(Api, "getBot").mockResolvedValue({ ...bot("b1", "Searcher"), provider: "anthropic", model: "claude-opus-5-5", model_settings: { web_search: true } });
+  await show("/edit/b1");
+  await until(() => nameInput() === "Searcher");
+  expect(document.body.textContent).toContain("the provider can charge for each search, and results add prompt tokens that are not cached");
+
+  vi.spyOn(Api, "getBot").mockResolvedValue({ ...bot("b2", "Grok"), provider: "xai", model: "grok-4.5", model_settings: {} });
+  await show("/edit/b2");
+  await until(() => nameInput() === "Grok");
+  expect(document.body.textContent).not.toContain("the provider can charge for each search");
+});
+
 it("drops an effort the model does not accept on save and removes the key when Default is chosen", async () => {
   vi.mocked(Api.getProviders).mockResolvedValue(providers);
   vi.spyOn(Api, "getBot").mockResolvedValue({ ...bot("b1", "Stale"), provider: "anthropic", model: "claude-haiku-4-5", model_settings: { reasoning_effort: "high", web_search: true } });

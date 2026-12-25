@@ -233,7 +233,14 @@ export default function BotEditorPage() {
         )}
         <div className="space-y-2 sm:col-span-2">
           <Toggle checked={form.memory_enabled} onChange={(v) => set("memory_enabled", v)}>Background memory extraction</Toggle>
-          {supportsWebSearch(form.provider, auto?.default_model) && <Toggle checked={form.model_settings.web_search === true} onChange={(v) => set("model_settings", { ...form.model_settings, web_search: v })}>Web search <span className="font-sans text-xs text-muted">(provider-hosted; may incur usage charges)</span></Toggle>}
+          {supportsWebSearch(form.provider, auto?.default_model) && (
+            <div>
+              <Toggle checked={form.model_settings.web_search === true} onChange={(v) => set("model_settings", { ...form.model_settings, web_search: v })}>Web search <span className="font-sans text-xs text-muted">(provider-hosted)</span></Toggle>
+              <Hint className={`text-xs${form.model_settings.web_search === true ? " text-warn" : ""}`}>
+                Raises cost: the provider can charge for each search, and results add prompt tokens that are not cached. Search fees are not included in the run cost shown in OpenBot. Turn it on only for bots that need the web.
+              </Hint>
+            </div>
+          )}
           <Toggle checked={form.enabled} onChange={(v) => set("enabled", v)}>Enabled</Toggle>
         </div>
       </Card>
