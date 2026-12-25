@@ -9,11 +9,12 @@ one of two renderers behind a small :class:`UI` protocol.
   byte-for-byte the old output, so scripting and the ``--server`` attach path are
   unaffected.
 * :class:`TuiUI` — the interactive renderer, built on ``prompt_toolkit``, reusing the
-  exact same session loop and events. In the default (``rich=True``) mode it is a thin
-  facade over :class:`openbot_cli.rich.RichTuiUI`, a managed full-screen application
-  with a persistent thread header, Markdown transcript, editable composer and an
-  always-visible activity footer. ``rich=False`` keeps the older inline prompt/toolbar
-  renderer for compatibility and focused tests.
+  exact same session loop and events. Its constructor default is ``rich=False`` —
+  the older inline prompt/toolbar renderer, kept for compatibility and focused
+  tests. ``make_ui`` passes ``rich=True`` for a real terminal, which makes it a
+  thin facade over :class:`openbot_cli.rich.RichTuiUI`, a managed full-screen
+  application with a persistent thread header, Markdown transcript, editable
+  composer and an always-visible activity footer.
 
 On startup the session calls :meth:`UI.splash`: the TUI clears the screen and draws one
 of the arts in :mod:`openbot_cli.splash`, picked at random, then hands straight to the

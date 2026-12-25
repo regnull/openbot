@@ -12,6 +12,8 @@ from __future__ import annotations
 import threading
 import time
 
+import pytest
+
 from openbot_cli.repl import (
     TurnState,
     _EventPump,
@@ -106,14 +108,17 @@ def test_rich_session_routes_title_runs_deltas_tools_and_usage():
     assert ("activity", "waiting") in ui.calls
     assert ("activity", "ready") in ui.calls
     assert ui.turn_active_calls == [True, False]
-    # Initial hydration plus the per-turn baseline both reach the renderer.
+    # Boot hydration plus the per-turn baseline both reach the renderer. The
+    # first stream "connected" transition is not a third read: it only confirms
+    # the stream the boot seed already read from, so it must be skipped (a
+    # genuine reconnect still re-hydrates — see the reconnect test below).
     assert [call for call in ui.calls if call[0] == "thread_state"] == [
         ("thread_state", "t1", "Rich thread"),
         ("thread_state", "t1", "Rich thread"),
-        ("thread_state", "t1", "Rich thread"),
     ]
-    assert client.thread_fetches == 3
-    assert client.usage_fetches >= 2
+    assert client.thread_fetches == 2
+    # One boot fetch, then one per run.updated the stream delivered.
+    assert client.usage_fetches == 4
 
 
 def test_plain_session_never_calls_rich_state_fetches():
@@ -218,6 +223,58 @@ def test_ctrl_c_stops_watching_without_poisoning_the_next_prompt(monkeypatch):
     assert ui.turn_active_calls == [True, False]
     assert client.sent == ["@gauss go"]
     assert "finish" not in ui.names()  # the next prompt accepted /exit normally
+    assert "close" in ui.names()
+
+
+def test_startup_transport_error_still_closes_the_managed_screen(monkeypatch):
+    """A non-client error during startup must not strand the alternate screen.
+
+    ``ui.start()`` enters the full-screen application, so any failure after it
+    has to reach the session's ``finally``. The client's own mapping does not
+    cover every transport failure, so this drives the real loop with a client
+    that raises a raw ``httpx`` error from the first fetch.
+    """
+    import httpx
+
+    class _TransportBoom(RichFakeClient):
+        def list_bots(self):
+            raise httpx.ConnectError("connection refused")
+
+    client = _TransportBoom()
+    ui = RichRecordingUI(["/exit"])
+
+    with pytest.raises(httpx.ConnectError):
+        run_session(client, "t1", ui=ui, quiet_grace=0.01)
+
+    # The screen came down even though the session blew up mid-startup.
+    assert ui.closed is True
+    assert ui.names()[:2] == ["splash", "start"]
+
+
+def test_ctrl_c_from_the_send_window_stops_watching_without_a_traceback(monkeypatch):
+    """Ctrl-C landing in the send/drain window must end the turn cleanly.
+
+    The managed renderer routes Ctrl-C to the main thread for the whole
+    turn-active interval, not just the watch, so an interrupt raised by the
+    send path has to be handled the same way — otherwise it escapes
+    ``run_session`` as a traceback and can poison the next prompt.
+    """
+    client = RichFakeClient(events=[])
+
+    def _boom(thread_id, content, to=None, sender=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(client, "send_message", _boom)
+
+    ui = RichRecordingUI(["@gauss go", "/exit"])
+    code = run_session(client, "t1", ui=ui, quiet_grace=0.01, start_timeout=0.5)
+
+    assert code == 0
+    assert ui.turn_active_calls == [True, False]
+    # Nothing was posted, so the honest state is ready — not "stopped watching".
+    assert ("activity", "ready") in ui.calls
+    assert ("info", "\nStopped watching; the bots keep working in this thread.") not in ui.calls
+    assert ui.closed is True
     assert "close" in ui.names()
 
 

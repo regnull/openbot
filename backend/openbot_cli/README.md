@@ -166,7 +166,7 @@ unset on the server side).
 | `Ctrl-Home` / `Ctrl-End` | Jump to the oldest visible transcript row / back to the live tail. |
 | `Ctrl-C` at the prompt | End the session. |
 | `Ctrl-C` while a bot is replying | Stop watching that turn; the bot keeps working in the thread. The next prompt is unaffected. |
-| `Ctrl-D` while a turn is running | With text in the composer: deletes one character. With an empty composer: does nothing (the key is not queued, so it cannot end the next prompt). |
+| `Ctrl-D` | Readline delete: with text in the composer it removes the character under the cursor, or the one before it when the cursor is at the end of the line (the normal state right after typing). With an empty composer it ends the session at a prompt; while a turn is running it does nothing (the key is not queued, so it cannot end the next prompt). |
 
 Mentions and hand-offs are parsed **server-side**, exactly as in the UI, so
 `@engineer ...` or a bot handing off to `@reviewer` behaves the same here.

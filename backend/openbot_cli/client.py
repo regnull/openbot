@@ -55,7 +55,14 @@ class OpenBotClient:
     # -- low level ---------------------------------------------------------
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        resp = self._client.request(method, path, **kwargs)
+        try:
+            resp = self._client.request(method, path, **kwargs)
+        except httpx.HTTPError as e:
+            # Transport failures (connection refused, timeouts, resets) never
+            # produce a response, so normalise them into the client's one error
+            # type; callers' ``except OpenBotClientError`` handling then really
+            # does cover a dead server. The cause stays attached for diagnosis.
+            raise OpenBotClientError(f"{method} {path} failed: {e}") from e
         if resp.status_code >= 400:
             raise OpenBotClientError(
                 f"{method} {path} -> {resp.status_code}: {resp.text[:300]}"

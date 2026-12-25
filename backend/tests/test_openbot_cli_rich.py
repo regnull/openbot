@@ -344,63 +344,73 @@ def test_ctrl_c_routing_does_not_leak_into_the_next_prompt(monkeypatch):
     assert main == ["interrupted"]
 
 
-def test_ctrl_d_edits_a_non_empty_composer_and_is_not_queued_during_a_turn(monkeypatch):
+def _real_buffer(text: str, cursor: int | None = None) -> Any:
+    """A real ``prompt_toolkit`` Buffer, positioned like a composer.
+
+    A hand-written fake is exactly what let the forward-delete bug through: it
+    modelled ``delete()`` as backspace, so a no-op at end of line looked like a
+    successful edit. Only the real Buffer pins the semantics.
+    """
+    from prompt_toolkit.buffer import Buffer
+
+    buffer = Buffer()
+    buffer.insert_text(text)  # leaves the cursor at the end, as typing does
+    if cursor is not None:
+        buffer.cursor_position = cursor
+    return buffer
+
+
+def _eof_event(buffer: Any) -> Any:
+    return type("E", (), {"current_buffer": buffer})()
+
+
+def test_ctrl_d_deletes_a_character_at_end_of_line():
+    """Ctrl-D right after typing must really remove a character.
+
+    The composer's normal state is "cursor at end of line", where the buffer's
+    forward ``delete()`` removes nothing — the bug this pins. Driving a real
+    Buffer means the regression cannot hide behind a lenient fake again.
+    """
+    s = _Screen()
+    s.screen._at_prompt = True
+    buffer = _real_buffer("abc")
+    assert buffer.cursor_position == 3  # as after typing "abc"
+    s.screen._eof_from_terminal(_eof_event(buffer))
+    assert buffer.text == "ab"
+    assert buffer.cursor_position == 2
+    assert s.screen._input_queue.empty()
+
+
+def test_ctrl_d_mid_line_deletes_the_character_under_the_cursor():
+    """Readline semantics: mid-line Ctrl-D removes forward, not backwards."""
+    s = _Screen()
+    s.screen._at_prompt = True
+    buffer = _real_buffer("abc", cursor=1)
+    s.screen._eof_from_terminal(_eof_event(buffer))
+    assert buffer.text == "ac"
+
+
+def test_ctrl_d_edits_during_a_turn_and_only_ends_an_empty_prompt():
     """Ctrl-D during a turn must not end the next prompt.
 
     It keeps its readline meaning while editing (delete one character), and an
     empty-composer Ctrl-D is only a terminal event when a prompt can consume it.
     """
-    from types import SimpleNamespace
-
     s = _Screen()
-    deleted: list[str] = []
-    buffer = SimpleNamespace(text="abc", delete=lambda: deleted.append("deleted"))
-    event = SimpleNamespace(current_buffer=buffer)
+    buffer = _real_buffer("abc")
 
     s.screen.turn_active(True)
-    s.screen._eof_from_terminal(event)
-    assert deleted == ["deleted"]
+    s.screen._eof_from_terminal(_eof_event(buffer))
+    assert buffer.text == "ab"
     assert s.screen._input_queue.empty()
 
-    buffer.text = ""
-    s.screen._eof_from_terminal(event)
+    empty = _real_buffer("")
+    s.screen._eof_from_terminal(_eof_event(empty))
     assert s.screen._input_queue.empty()  # no stale EOF
 
     s.screen.turn_active(False)
     s.screen._at_prompt = True
-    s.screen._eof_from_terminal(event)
-    with pytest.raises(EOFError):
-        s.screen.ask("you> ")
-
-
-class _Buffer:
-    """The small part of a prompt_toolkit Buffer the EOF binding touches."""
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-        self.deleted = False
-
-    def delete(self) -> None:
-        self.deleted = True
-        self.text = self.text[:-1]
-
-
-def test_ctrl_d_binding_keeps_readline_editing_and_prompt_semantics():
-    s = _Screen()
-    buffer = _Buffer("abc")
-    s.screen._at_prompt = True
-    s.screen._eof_from_terminal(type("E", (), {"current_buffer": buffer})())
-    assert buffer.deleted is True
-    assert buffer.text == "ab"
-
-    s.screen.turn_active(True)
-    s.screen._at_prompt = False
-    empty = _Buffer("")
-    s.screen._eof_from_terminal(type("E", (), {"current_buffer": empty})())
-    assert s.screen._input_queue.empty()
-
-    s.screen.turn_active(False)
-    s.screen._eof_from_terminal(type("E", (), {"current_buffer": empty})())
+    s.screen._eof_from_terminal(_eof_event(empty))
     with pytest.raises(EOFError):
         s.screen.ask("you> ")
 
@@ -447,6 +457,50 @@ def test_close_immediately_after_start_wins_the_startup_race():
         assert s.screen._app.is_running is False
         assert s.screen._app_thread is not None
         assert not s.screen._app_thread.is_alive()
+
+
+def test_close_before_pre_run_does_not_leave_a_live_application(monkeypatch):
+    """A close() that arrives before startup finishes must still stop the app.
+
+    ``close()`` used to return as soon as it had signalled, but ``app.exit()``
+    cannot work before prompt_toolkit has created its run future, and the
+    application then started anyway and sat in its run loop forever. Here the
+    application is held at the very door of ``run()`` while ``close()`` is
+    called, so the flag has to be honoured from inside startup.
+    """
+    import threading
+
+    from prompt_toolkit.application import Application
+
+    real_run = Application.run
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def _gated_run(self, *args, **kwargs):
+        entered.set()
+        assert gate.wait(5.0)  # released by the timer below, never by run()
+        return real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(Application, "run", _gated_run)
+
+    with create_pipe_input() as pipe:
+        s = _Screen(pipe=pipe)
+        thread = threading.Thread(target=s.screen._run_app, name="openbot-cli-ui", daemon=True)
+        s.screen._app_thread = thread
+        thread.start()
+        assert entered.wait(5.0)
+
+        # close() while the application has not reached pre_run yet.
+        threading.Timer(0.2, gate.set).start()
+        s.screen.close()
+
+        assert not thread.is_alive(), "the application thread survived close()"
+        assert s.screen._app.is_running is False
+
+        # Double close is safe and cannot resurrect anything.
+        s.screen.close()
+        assert not thread.is_alive()
+        assert s.screen._app.is_running is False
 
 
 def test_finished_rich_app_does_not_capture_later_prompt_toolkit_output(tmp_path):

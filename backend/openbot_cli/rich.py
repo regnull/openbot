@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -316,6 +317,11 @@ class RichScreen:
         self._app: Any = None
         self._app_thread: threading.Thread | None = None
         self._app_started = threading.Event()
+        # Set by close() when it arrives before the application has finished
+        # starting. ``pre_run`` is the first moment ``app.exit()`` can succeed
+        # (prompt_toolkit sets the run future before calling it), so the
+        # startup path checks this flag there and exits at once.
+        self._close_requested = threading.Event()
         self._app_error: BaseException | None = None
         self._input_area: Any = None
         self._finished = False
@@ -444,12 +450,22 @@ class RichScreen:
     def _eof_from_terminal(self, event: Any) -> None:
         """Ctrl-D edits a non-empty composer and otherwise acts at a prompt.
 
+        The edit is readline's: delete the character *at* the cursor, or — the
+        state a composer is normally in, right after typing — the one before it
+        when the cursor sits at the end of the line. Using the buffer's forward
+        ``delete()`` alone was wrong exactly there: it removes nothing at end of
+        line, so Ctrl-D silently did nothing in the common case.
+
         During a watched turn there is no prompt to end, so an empty-composer
         Ctrl-D is ignored rather than queued to kill the next prompt. Text the
         user already typed is never discarded; only the terminal event is.
         """
-        if event.current_buffer.text:
-            event.current_buffer.delete()
+        buffer = event.current_buffer
+        if buffer.text:
+            if buffer.cursor_position >= len(buffer.text):
+                buffer.delete_before_cursor(count=1)
+            else:
+                buffer.delete(count=1)
             return
         if self._turn_active and not self._at_prompt:
             return
@@ -478,16 +494,21 @@ class RichScreen:
         # The context manager restores whatever was active on this thread.
         from prompt_toolkit.application.current import create_app_session
 
+        def _pre_run() -> None:
+            # The run future exists by now (prompt_toolkit sets it before
+            # calling this), so an exit requested during startup can finally
+            # be honoured; without this check the application would start
+            # anyway and sit in its run loop forever. Signal first so a
+            # waiting close() unblocks even if exit() surprises us.
+            self._app_started.set()
+            if self._close_requested.is_set():
+                self._app.exit()
+
         try:
             with create_app_session(input=self._app.input, output=self._app.output):
-                # ``pre_run`` fires after the application is fully set up and
-                # just before it waits for input. Signalling earlier races a
-                # caller that immediately closes us: app.exit() would run
-                # before the future exists and the application would then sit
-                # in its run loop forever.
                 self._app.run(
                     set_exception_handler=False,
-                    pre_run=self._app_started.set,
+                    pre_run=_pre_run,
                 )
         except BaseException as exc:  # noqa: BLE001 - surfaced to ask(), not swallowed
             self._app_error = exc
@@ -795,21 +816,50 @@ class RichScreen:
         outlive the process. Idempotent with :meth:`finish`.
         """
         with self._lock:
-            if self._finished:
-                return
             self._finished = True
         app = self._app
         thread = self._app_thread
-        if app is not None and thread is not None:
-            try:
-                if app.loop is not None:
-                    app.loop.call_soon_threadsafe(app.exit)
-                else:  # pragma: no cover - app may be between construction and run
-                    app.exit()
-            except Exception:  # noqa: BLE001,S110 - shutdown must be best-effort
-                pass
+        if app is None or thread is None or not thread.is_alive():
+            return
+        # Record the request first: if the application is still starting, the
+        # exit cannot be delivered yet (no run future), so the startup path
+        # honours the flag from its pre_run hook. Note there is deliberately
+        # no "_finished, return" shortcut above: a close that arrived too
+        # early leaves the thread alive, and a later close must be able to
+        # finish the job (the thread-alive check is the idempotence guard).
+        self._close_requested.set()
+        self._signal_app_exit(app)
+        # Give startup a bounded chance to reach pre_run, then signal again in
+        # case the first signal raced the future into existence.
+        deadline = time.monotonic() + 2.0
+        while thread.is_alive() and not self._app_started.is_set() and time.monotonic() < deadline:
+            self._app_started.wait(timeout=0.05)
+        self._signal_app_exit(app)
+        if thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        if thread.is_alive():
+            # One more signal and wait: a wedged or just-starting application
+            # gets a second chance rather than being reported closed while it
+            # is still painting into the alternate screen.
+            self._signal_app_exit(app)
             if thread is not threading.current_thread():
                 thread.join(timeout=2.0)
+
+    def _signal_app_exit(self, app: Any) -> None:
+        """Best-effort exit signal to the application thread.
+
+        ``app.exit()`` raises when there is no live run future (before startup
+        completes around ``pre_run``, or already done); that is expected here
+        and must never escape a shutdown path — including from ``finally``.
+        """
+        try:
+            loop = getattr(app, "loop", None)
+            if loop is not None:
+                loop.call_soon_threadsafe(app.exit)
+            else:
+                app.exit()
+        except Exception:  # noqa: BLE001,S110 - shutdown must be best-effort
+            pass
 
     def finish(self, message: str) -> None:
         self.close()
