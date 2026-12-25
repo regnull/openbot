@@ -36,6 +36,14 @@ const withCode = (text: string) => text.split("`").map((part, i) => (i % 2 ? <co
 const empty: BotInput = { handle: "", name: "", description: "", icon: DEFAULT_BOT_ICON, instructions: "", provider: "auto", model: "", model_settings: {},
   tool_names: [], approval_tools: [], skill_names: [], memory_enabled: true, enabled: true };
 
+// The bot's own settings, without the activity and usage the server updates while the bot works.
+function settingsOf(bot: Bot): BotInput {
+  const { id: _i, created_at: _c, updated_at: _u, active: _a, model_calls: _m, prompt_tokens: _p, completion_tokens: _o,
+    cache_read_tokens: _r, cache_write_tokens: _w, reasoning_tokens: _t, cost_usd: _d, ...settings } = bot;
+  return settings;
+}
+const sameSettings = (a: Bot, b: Bot) => a.id === b.id && JSON.stringify(settingsOf(a)) === JSON.stringify(settingsOf(b));
+
 export default function BotEditorPage() {
   const { id } = useParams();
   const nav = useNavigate();
@@ -46,13 +54,12 @@ export default function BotEditorPage() {
   const skills = useQuery({ queryKey: ["skills"], queryFn: Api.listSkills });
   const providers = useQuery({ queryKey: ["providers"], queryFn: Api.getProviders });
   const [form, setForm] = useState<BotInput>(empty);
-  // Load the form from each new bot response while rendering, so switching bots never shows a
-  // frame of the previous bot's settings.
+  // Load the form while rendering, so switching bots never shows a frame of the previous bot's
+  // settings. A refetch that only moved the bot's activity or usage must not discard unsaved edits.
   const [loadedFrom, setLoadedFrom] = useState<Bot>();
-  if (bot.data && bot.data !== loadedFrom) {
-    const { id: _i, created_at: _c, updated_at: _u, ...rest } = bot.data;
+  if (bot.data && !(loadedFrom && sameSettings(bot.data, loadedFrom))) {
     setLoadedFrom(bot.data);
-    setForm(rest);
+    setForm(settingsOf(bot.data));
   }
 
   const save = useSaveMutation({
