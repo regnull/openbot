@@ -250,7 +250,8 @@ def test_web_search_does_not_bind_tools_on_the_model():
     anthropic = chat_model(BotProfile(provider="anthropic", model="claude-sonnet-5", model_settings={"web_search": True}), s(anthropic_api_key="k"))
     assert isinstance(anthropic, ChatAnthropic)
     router = chat_model(BotProfile(provider="openrouter", model="openai/gpt-5.5", model_settings={"web_search": True}), s(openrouter_api_key="k", direct_anthropic=False))
-    assert router.extra_body["plugins"] == [{"id": "web"}]
+    # Not the request-level `web` plugin either: it searches on every call and defeats prompt caching.
+    assert "plugins" not in (router.extra_body or {})
 
 
 def test_builtin_tools_per_provider():
@@ -258,10 +259,33 @@ def test_builtin_tools_per_provider():
     assert builtin_tools(BotProfile(provider="openai", model="gpt-5.5", model_settings=on), s(openai_api_key="k")) == [{"type": "web_search_preview"}]
     assert builtin_tools(BotProfile(provider="anthropic", model="claude-sonnet-5", model_settings=on), s(anthropic_api_key="k")) == [
         {"type": "web_search_20250305", "name": "web_search"}]
-    # OpenRouter searches through its request-level plugin, xAI and Ollama have no hosted search.
-    assert builtin_tools(BotProfile(provider="openrouter", model="openai/gpt-5.5", model_settings=on), s(openrouter_api_key="k", direct_anthropic=False)) == []
+    assert builtin_tools(BotProfile(provider="openrouter", model="openai/gpt-5.5", model_settings=on), s(openrouter_api_key="k", direct_anthropic=False)) == [
+        {"type": "openrouter:web_search"}]
+    # xAI and Ollama have no hosted search.
     assert builtin_tools(BotProfile(provider="xai", model="grok-4.6", model_settings=on), s(xai_api_key="k")) == []
     assert builtin_tools(BotProfile(provider="ollama", model="llama3.1", model_settings=on), s(ollama_base_url="http://localhost:11434")) == []
+
+
+def test_openrouter_server_tool_reaches_the_chat_completions_payload():
+    """langchain-openai rejects tool types it does not know and moves any request with a non-function
+    tool to the Responses API; OpenRouter's server tools must go out as they are, on chat completions."""
+    from langchain_core.tools import tool
+
+    @tool
+    def read_file(path: str) -> str:
+        """Read a file."""
+        return path
+
+    model = chat_model(BotProfile(provider="openrouter", model="deepseek/deepseek-v4.1-flash"), s(openrouter_api_key="k"))
+    search = {"type": "openrouter:web_search"}
+    bound = model.bind_tools([read_file, search], tool_choice="auto")
+    payload = model._get_request_payload("hi", **bound.kwargs)
+    assert [t["type"] for t in payload["tools"]] == ["function", "openrouter:web_search"]
+    assert payload["tools"][1] == search and "messages" in payload and "input" not in payload
+    assert model._use_responses_api(payload) is False
+    # Order is part of the cached prefix: a server tool stays where the caller put it.
+    reordered = model.bind_tools([search, read_file]).kwargs["tools"]
+    assert [t["type"] for t in reordered] == ["openrouter:web_search", "function"]
 
 
 def test_builtin_tools_off_by_default_and_follow_effective_provider():
@@ -285,7 +309,7 @@ def test_web_search_opt_in_survives_auto_provider_model_resolution():
     bot = BotProfile(provider="auto", model="", model_settings={"web_search": True})
     model = chat_model(bot, s(openrouter_api_key="k", bot_model="openai/gpt-5.5"))
     assert model.model_name == "openai/gpt-5.5"
-    assert model.extra_body["plugins"] == [{"id": "web"}]
+    assert builtin_tools(bot, s(openrouter_api_key="k", bot_model="openai/gpt-5.5")) == [{"type": "openrouter:web_search"}]
 
 
 @pytest.mark.parametrize("provider, model, settings", [

@@ -174,8 +174,6 @@ def provider_chat_model(
             # extraction's tool_choice=required which Z.AI rejects, must get a cold-cache answer elsewhere
             # rather than "No endpoints found".
             kwargs["extra_body"] = {"provider": {"order": list(settings.openrouter_provider_order), "allow_fallbacks": True}}
-        if ms.get("web_search"):
-            kwargs.setdefault("extra_body", {})["plugins"] = [{"id": "web"}]
         # Records which upstream answered each call, for sticky routing (runtime/upstream.py).
         from openbot.runtime.upstream import OpenRouterChatOpenAI
 
@@ -235,6 +233,10 @@ def small_chat_model(bot: BotProfile, settings: Settings) -> BaseChatModel:
 _WEB_SEARCH_TOOL = {
     "openai": {"type": "web_search_preview"},
     "anthropic": {"type": "web_search_20250305", "name": "web_search"},
+    # The model decides when to search. OpenRouter's older `web` plugin searches on every request and
+    # injects the results into the prompt, so no upstream could cache it (measured 2026-12-24: 0% of
+    # prompt tokens cached with the plugin, ~95% with this tool), and each call paid a search fee.
+    "openrouter": {"type": "openrouter:web_search"},
 }
 
 
@@ -244,7 +246,8 @@ def builtin_tools(bot: BotProfile, settings: Settings) -> list[dict]:
     These go to create_agent alongside the bot's own tools rather than being bound on the model: the
     agent binds its tools onto the model itself, which replaces anything pre-bound, and the model
     factory also serves memory extraction and thread renaming, which must not search the web.
-    OpenRouter's search is a request-level plugin set in provider_chat_model; xAI and Ollama have none.
+    OpenRouter runs its own server tool for any model (OpenRouterChatOpenAI passes it through); xAI and
+    Ollama have none.
     """
     if not (bot.model_settings or {}).get("web_search"):
         return []
