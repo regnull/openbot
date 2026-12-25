@@ -123,7 +123,19 @@ The whole system is one loop: post, route, enqueue, pick, run, reply, post.
   fixes" used to wake both at once, and QA had nothing to test. Human messages keep the full fan-out.
 - A **human** message with no mention goes to the thread's default bot, falling back to
   `@chief_of_staff`. A message with no mention in a thread that has exactly one bot goes to that bot.
-- A **bot** message with no mention wakes nobody. This is how a bot ends a conversation.
+- A **bot** message that resolves to no target (no mention, or a mention of a handle that names no
+  actionable bot) goes to the thread's default bot — its **lead** — so a non-lead bot's reply cannot
+  leave the thread ownerless. This is the thread-lifecycle rule: *a thread is finished only when its
+  lead finishes it.* The exception is a thread that still owns **active scheduled work**: a
+  `ScheduledMessage` row in `pending` or `processing` (see `ACTIVE_SCHEDULED_STATUSES`,
+  `delivery.has_active_scheduled_work`). That continuation posts into the thread by itself, so it
+  owns keeping the thread alive and the fallback stands down instead of racing it with a second run.
+  Only a bot's reply is deferred; a human or `@cron` message keeps its fallback unconditionally
+  (a scheduled continuation never speaks for the person asking). Explicit targets (`to_handles`,
+  resolvable `@mentions`) are never deferred. When the fallback is deferred this way, delivery
+  re-resolves with it on and, only if it *would* have woken someone, records
+  `message.fallback_deferred` in the activity log (`deferred_to = "scheduled_work"`); that
+  distinguishes a genuine deferral from a reply nobody was ever going to wake.
 - A **bot** message hands off only when the bot has nothing else waiting in the thread. If the
   sender still has `queued` `message` items in that thread (mail that arrived while it was
   working), its mentions are **held**: the reply is posted, the target added as a participant, and

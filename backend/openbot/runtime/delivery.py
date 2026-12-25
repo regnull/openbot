@@ -10,10 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openbot.api.schemas import InboxItemOut, MessageOut, to_json
 from openbot.db.models import (
+    ACTIVE_SCHEDULED_STATUSES,
     Actor,
     InboxItem,
     Message,
     Run,
+    ScheduledMessage,
     Thread,
     ThreadParticipant,
     now_local,
@@ -81,6 +83,21 @@ async def _actors_by_handle(session: AsyncSession) -> dict[str, Actor]:
 
 async def _participants(session: AsyncSession, thread_id: str) -> list[ThreadParticipant]:
     return list((await session.execute(select(ThreadParticipant).where(ThreadParticipant.thread_id == thread_id))).scalars().all())
+
+
+async def has_active_scheduled_work(session: AsyncSession, thread_id: str) -> bool:
+    """Does this thread still own a scheduled message that will fire?
+
+    The platform's liveness rule: a thread is finished only when its lead ends it, so a non-lead bot's
+    reply that wakes nobody is normally the thread going quiet and delivery re-invokes the lead (the
+    default-bot fallback in router.resolve_targets). A live scheduled message is the exception: it will
+    post into this thread by itself, so the fallback must not also wake the lead -- the scheduled
+    continuation owns keeping the conversation alive, and racing it would run two bots on one state.
+    """
+    return (await session.execute(
+        select(ScheduledMessage.id).where(ScheduledMessage.thread_id == thread_id,
+                                          ScheduledMessage.status.in_(ACTIVE_SCHEDULED_STATUSES)).limit(1)
+    )).first() is not None
 
 
 async def notify(services, items: Iterable[InboxItem]) -> None:
@@ -188,10 +205,30 @@ async def post_message(services, session: AsyncSession, *, thread_id: str, sende
             default_bot_id = None
     if default_bot_id is None and DEFAULT_BOT_HANDLE in by_handle:
         default_bot_id = by_handle[DEFAULT_BOT_HANDLE].id
+    # A thread is finished only when its lead says so. A non-lead bot's reply that wakes nobody would
+    # otherwise end the conversation, so the implicit default-bot fallback re-invokes the lead (see
+    # router.resolve_targets). The one exception: the thread still owns a scheduled continuation, which
+    # will wake someone itself -- waking the lead on top of it runs two bots on one state. Only a bot's
+    # reply is deferred; a human or @cron message keeps its fallback (router keeps that invariant).
+    defer_implicit_fallback = bool(
+        deliver and sender is not None and sender.kind == "bot"
+        and await has_active_scheduled_work(session, thread_id)
+    )
     targets = resolve_targets(sender=sender, mentioned_handles=mentioned, to_handles=to_handles,
                               actors_by_handle=by_handle, thread_bot_ids=thread_bot_ids,
-                              default_bot_id=default_bot_id) if deliver else []
-    unaddressed = deliver and sender is not None and not targets and not (mentioned or to_handles)
+                              default_bot_id=default_bot_id,
+                              allow_implicit_fallback=not defer_implicit_fallback) if deliver else []
+    fallback_deferred = False
+    if defer_implicit_fallback and not targets:
+        # Distinguish "the lead fallback was deferred" (worth an activity row) from "nobody was ever
+        # going to be woken": re-resolve with the fallback on and see whether it would have fired.
+        fallback_deferred = bool(resolve_targets(
+            sender=sender, mentioned_handles=mentioned, to_handles=to_handles,
+            actors_by_handle=by_handle, thread_bot_ids=thread_bot_ids, default_bot_id=default_bot_id))
+    # `unaddressed` drives the UI's "no bot was addressed" notice. A deferred fallback is not that:
+    # someone *was* going to be woken (the scheduled continuation), so it is not reported as unaddressed.
+    unaddressed = (deliver and sender is not None and not targets and not fallback_deferred
+                   and not (mentioned or to_handles))
     # A bot hands off only when it has nothing else waiting in this thread: messages that arrived while
     # it was working are its next run's triggers, and if its reply woke another bot now, that bot would
     # act on a state the sender is about to revise (two review requests for one PR, each reviewed). The
@@ -276,6 +313,13 @@ async def post_message(services, session: AsyncSession, *, thread_id: str, sende
                               summary=f"@{sender.handle}'s hand-off to {', '.join('@' + h for h in held)} held: "
                                       f"{len(pending_ids)} newer message(s) queued for it in this thread",
                               held=held, pending_item_ids=pending_ids)
+    if fallback_deferred:
+        lead = by_id.get(default_bot_id)
+        await activity.record(services, "message.fallback_deferred", session=session, thread_id=thread_id,
+                              message_id=msg.id, actor_id=sender.id, run_id=run_id,
+                              summary=f"@{sender.handle} woke nobody and the thread still owns scheduled work: "
+                                      f"the fallback to @{lead.handle if lead else 'the lead'} is deferred to it",
+                              lead=lead.handle if lead else None, deferred_to="scheduled_work")
     if hop_limited:
         await activity.record(services, "message.hop_limit", session=session, level="warning", thread_id=thread_id,
                               message_id=msg.id, actor_id=sender.id if sender else None,
