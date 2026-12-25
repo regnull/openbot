@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { validateWizard, wizardPayload, type WizardState } from "./setup";
+import { initialWizardState, validateWizard, wizardPayload, type WizardState } from "./setup";
 
 const base: WizardState = {
   chat: "openrouter", apiKey: "", ollamaUrl: "http://localhost:11434", ollamaModel: "llama3.1", botModel: "z-ai/glm-5.3-flash",
@@ -22,6 +22,24 @@ describe("validateWizard", () => {
     expect(validateWizard({ ...base, chat: "anthropic", apiKey: "sk-ant", embeddings: "openrouter" }))
       .toEqual({ openrouterKeyForEmbeddings: "OpenRouter embeddings need an OpenRouter API key" });
     expect(validateWizard({ ...base, chat: "anthropic", apiKey: "sk-ant", embeddings: "openrouter", openrouterKeyForEmbeddings: "sk-or2" })).toEqual({});
+  });
+});
+
+describe("providers that are already configured", () => {
+  it("need no key again and are not overwritten", () => {
+    for (const provider of ["openrouter", "openai", "anthropic", "xai", "ollama"]) {
+      const state = initialWizardState([provider]);
+      expect(state.chat).toBe(provider);
+      expect(validateWizard(state, [provider])).toEqual({});
+      expect(wizardPayload(state)).toEqual({ embedding_model: "" });
+    }
+  });
+
+  it("are reused for embeddings, while a provider that is not configured still needs its key", () => {
+    const both = initialWizardState(["openai", "anthropic"]);
+    expect(validateWizard({ ...both, chat: "anthropic", embeddings: "openai" }, ["openai", "anthropic"])).toEqual({});
+    const anthropic = { ...initialWizardState(["anthropic"]), embeddings: "openrouter" as const };
+    expect(validateWizard(anthropic, ["anthropic"])).toEqual({ openrouterKeyForEmbeddings: "OpenRouter embeddings need an OpenRouter API key" });
   });
 });
 
