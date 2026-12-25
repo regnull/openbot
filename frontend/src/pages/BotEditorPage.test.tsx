@@ -77,6 +77,30 @@ it("reloads the form when switching to another bot on the same page", async () =
   expect(Api.getBot).toHaveBeenCalledTimes(2);
 });
 
+it("keeps unsaved edits when a refetch only changes the bot's activity and usage", async () => {
+  const saved = { ...bot("b1", "Bot b1"), instructions: "old prompt" };
+  const getBot = vi.spyOn(Api, "getBot").mockResolvedValue(saved);
+  const instructions = () => el.querySelector("textarea")!;
+  const refetch = () => act(async () => { await qc.invalidateQueries({ queryKey: ["bot"] }); await new Promise((r) => setTimeout(r, 0)); });
+  await show("/edit/b1");
+  await until(() => el.querySelector("textarea")?.value === "old prompt");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(instructions(), "unsaved rewrite");
+    instructions().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  // What GET /bots/{id} returns once the bot has started a run.
+  getBot.mockResolvedValue({ ...saved, active: true, model_calls: 4, prompt_tokens: 250, cost_usd: 0.02 });
+  await refetch();
+  expect(getBot).toHaveBeenCalledTimes(2);
+  expect(instructions().value).toBe("unsaved rewrite");
+
+  // A real settings change on the server still loads.
+  getBot.mockResolvedValue({ ...saved, instructions: "changed elsewhere" });
+  await refetch();
+  expect(instructions().value).toBe("changed elsewhere");
+});
+
 it("offers effort levels only for models that declare them, including the auto provider's resolved model", async () => {
   vi.mocked(Api.getProviders).mockResolvedValue(providers);
   vi.spyOn(Api, "getBot").mockImplementation((id: string) => Promise.resolve(
