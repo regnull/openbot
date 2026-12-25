@@ -849,8 +849,13 @@ class RichScreen:
         """Best-effort exit signal to the application thread.
 
         ``app.exit()`` raises when there is no live run future (before startup
-        completes around ``pre_run``, or already done); that is expected here
-        and must never escape a shutdown path — including from ``finally``.
+        completes around ``pre_run``, or once the run has already resolved).
+        With a live loop the call is only *scheduled*, so the swallow has to sit
+        inside the callback as well as around the scheduling call: an exception
+        raised by a scheduled callback reaches asyncio's default handler, not
+        this method's caller, and would print a traceback on the ordinary exit
+        path. Both paths therefore swallow, and a resolved run future (the exact
+        "Return value already set" case) is skipped before scheduling.
         """
 
         def _exit() -> None:
