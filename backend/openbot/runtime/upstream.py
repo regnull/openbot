@@ -42,6 +42,7 @@ from langchain_openai import ChatOpenAI
 log = logging.getLogger(__name__)
 
 UPSTREAM_KEY = "openrouter_provider"
+SERVER_TOOL_PREFIX = "openrouter:"
 ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{model}/endpoints"
 ENDPOINTS_TTL = 6 * 3600  # upstreams come and go; a stale map only costs a fallback slug
 ENDPOINTS_RETRY = 600  # after a failed fetch, guess slugs for this long before asking again
@@ -81,9 +82,30 @@ def upstream_of(message: BaseMessage) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _is_server_tool(tool: Any) -> bool:
+    """A tool OpenRouter runs itself, e.g. {"type": "openrouter:web_search"}."""
+    return isinstance(tool, dict) and str(tool.get("type") or "").startswith(SERVER_TOOL_PREFIX)
+
+
 class OpenRouterChatOpenAI(ChatOpenAI):
     """ChatOpenAI that keeps OpenRouter's top-level `provider` field (the upstream that answered),
-    which langchain-openai drops, in the reply's response_metadata."""
+    which langchain-openai drops, in the reply's response_metadata, and that accepts OpenRouter's
+    server tools next to ordinary ones."""
+
+    def bind_tools(self, tools, **kwargs):
+        # langchain-openai raises on a tool type it does not know, so it only converts the others.
+        tools = list(tools)
+        bound = super().bind_tools([t for t in tools if not _is_server_tool(t)], **kwargs)
+        if not any(_is_server_tool(t) for t in tools):
+            return bound
+        converted = iter(bound.kwargs["tools"])
+        return bound.bind(tools=[t if _is_server_tool(t) else next(converted) for t in tools])
+
+    def _use_responses_api(self, payload: dict) -> bool:
+        # Any non-function tool makes langchain-openai switch to the Responses API; OpenRouter takes
+        # its server tools on chat completions, which the rest of this class relies on.
+        tools = [t for t in payload.get("tools") or [] if not _is_server_tool(t)]
+        return super()._use_responses_api({**payload, "tools": tools})
 
     def _convert_chunk_to_generation_chunk(self, chunk, default_chunk_class, base_generation_info):
         generation = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
@@ -264,7 +286,7 @@ class StickyUpstreamMiddleware(AgentMiddleware):
         if not provider:
             return request
         # bind(extra_body=...) replaces the model's own extra_body wholesale, so carry over what it
-        # already sends (e.g. the web-search plugin).
+        # already sends.
         extra = {
             **(getattr(request.model, "extra_body", None) or {}),
             **(request.model_settings.get("extra_body") or {}),
