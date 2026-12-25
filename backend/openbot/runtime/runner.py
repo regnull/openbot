@@ -193,6 +193,7 @@ class RunProgress:
     streaming: str = ""  # text of the turn still streaming
     tool_calls: int = 0
     reports: list[str] = field(default_factory=list)  # long text sent alongside tool calls; see compose_reply
+    stop_reason: str = ""  # finish_reason / stop_reason of the turn that ended the run
 
 
 def _message_text(content) -> str:
@@ -1097,6 +1098,12 @@ class Runner:
                                 name=tc["name"],
                                 args=activity.preview(tc["args"]),
                             )
+                        if not m.tool_calls:
+                            # The turn that ends the run is the reply, even when it is empty: an earlier
+                            # "Let me check X" written next to a tool call is not an answer.
+                            final_text = _text(m)
+                            meta = m.response_metadata or {}
+                            progress.stop_reason = str(meta.get("finish_reason") or meta.get("stop_reason") or "")
                         if _text(m):
                             final_text = _text(m)
                             report = bool(m.tool_calls) and len(final_text.strip()) >= REPORT_MIN_CHARS
@@ -1275,6 +1282,13 @@ class Runner:
                     await self._drop_checkpoint(run.id)
                 return
             reply = compose_reply(progress.reports, final_text)
+            if not reply.strip():
+                # An empty last turn (often a reasoning model that spent max_tokens thinking) used to
+                # end the run "completed" with nothing in the thread: the user saw no reply at all.
+                cut = progress.stop_reason in ("length", "max_tokens")
+                reply = "(The model returned an empty reply" + (
+                    ": it hit its output token limit." if cut else ".") + " Try again or rephrase.)"
+                log.warning("run %s: empty final reply (stop_reason=%s)", run.id, progress.stop_reason or "-")
             if reply.strip():
                 async with self.s.session_factory() as session:
                     res = await post_message(
