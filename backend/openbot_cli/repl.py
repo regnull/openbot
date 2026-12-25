@@ -30,15 +30,22 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from openbot_cli.client import OpenBotClient, OpenBotClientError
+from openbot_cli.state import Activity, usage_refresh_reason
 from openbot_cli.ui import UI, PlainUI
 
 # Run statuses that mean "a bot is still working on this thread" (frontend
 # src/lib/threadState.ts OPEN_RUN_STATUSES).
 OPEN_RUN_STATUSES = frozenset({"queued", "running", "waiting_human"})
+
+#: Internal pseudo-event used by the SSE pump to tell the main loop that the
+#: stream dropped or came back. It shares the queue so connection transitions are
+#: handled in order with real server events.
+CONNECTION_EVENT = "__openbot_connection__"
 
 # A turn is over once nothing is open and no event has arrived for this long after a
 # bot has been seen working. The grace period absorbs the small gap between the last
@@ -72,9 +79,18 @@ class _EventPump:
     here and handed over through a queue.
     """
 
-    def __init__(self, client: OpenBotClient, thread_id: str) -> None:
+    def __init__(
+        self,
+        client: OpenBotClient,
+        thread_id: str,
+        *,
+        on_connection: Callable[[bool], None] | None = None,
+        reconnect_seconds: float = 1.0,
+    ) -> None:
         self._client = client
         self._thread_id = thread_id
+        self._on_connection = on_connection
+        self._reconnect_seconds = reconnect_seconds
         self.queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._drain, name="openbot-cli-sse", daemon=True)
@@ -86,17 +102,40 @@ class _EventPump:
         self._stop.set()
         self._thread.join(timeout=2.0)
 
+    def _emit_connection(self, connected: bool) -> None:
+        if self._on_connection is None:
+            return
+        self._on_connection(connected)
+        # The main loop also handles the transition, so a reconnect can re-fetch the
+        # thread and usage while a turn is active.
+        self.queue.put({"event": CONNECTION_EVENT, "data": {"connected": connected}})
+
     def _drain(self) -> None:
-        try:
-            for item in self._client.stream_events(thread_id=self._thread_id):
+        while not self._stop.is_set():
+            try:
+                self._emit_connection(True)
+                for item in self._client.stream_events(thread_id=self._thread_id):
+                    if self._stop.is_set():
+                        return
+                    self.queue.put(item)
                 if self._stop.is_set():
                     return
-                self.queue.put(item)
-        except (OpenBotClientError, OSError):
-            # The stream dropped; the reconcile pass will pick up the final state.
-            return
-        except Exception:  # noqa: BLE001 - a background reader must never kill the session
-            return
+                if self._on_connection is None:
+                    # Preserve the original one-shot behaviour for the plain/injected
+                    # client path; tests and scripts see exactly one stream.
+                    return
+                self._emit_connection(False)
+            except (OpenBotClientError, OSError):
+                # The stream dropped; the reconcile pass will pick up the final state.
+                if self._on_connection is None:
+                    return
+                self._emit_connection(False)
+            except Exception:  # noqa: BLE001 - a background reader must never kill the session
+                if self._on_connection is None:
+                    return
+                self._emit_connection(False)
+            if self._stop.wait(self._reconnect_seconds):
+                return
 
 
 class TurnState:
@@ -108,9 +147,11 @@ class TurnState:
         ui: UI,
         *,
         handles: dict[str, str] | None = None,
+        thread_id: str = "",
     ) -> None:
         self.client = client
         self.ui = ui
+        self.thread_id = thread_id
         self.open_runs: dict[str, dict[str, Any]] = {}
         self.waiters: list[dict[str, Any]] = []
         self.seen_messages: set[str] = set()
@@ -120,6 +161,9 @@ class TurnState:
         self.ever_active = False
         # Maps an actor id to its bot handle, so a run can be announced by name.
         self.handles = handles or {}
+        # True when the boot hydration read the thread, so the first stream
+        # "connected" (which only confirms that same read) can skip a re-fetch.
+        self.boot_seeded = False
 
     def seed(self, detail: dict[str, Any]) -> None:
         """Adopt a thread fetch as the baseline, like the UI's `hydrate`."""
@@ -136,6 +180,130 @@ class TurnState:
         if actor_id and actor_id in self.handles:
             return self.handles[actor_id]
         return "bot"
+
+
+def _rich_hook(ui: UI, name: str) -> Callable[..., Any] | None:
+    """Return an optional rich renderer hook, or ``None`` when unsupported.
+
+    ``PlainUI``, the inline ``TuiUI``, test fakes, and any third-party renderer keep
+    the original protocol; the managed renderer opts into these richer updates.
+    """
+    hook = getattr(ui, name, None)
+    return hook if callable(hook) else None
+
+
+def _set_activity(ui: UI, activity: Activity) -> None:
+    hook = _rich_hook(ui, "activity")
+    if hook is not None:
+        hook(activity)
+
+
+@contextmanager
+def _watching_turn(ui: UI) -> Iterator[None]:
+    """Mark the interval in which Ctrl-C means "stop watching this turn".
+
+    Only the managed renderer implements ``turn_active``; plain/inline/fake UIs
+    keep the ordinary SIGINT-like behaviour. The ``finally`` matters: an
+    interrupted, failed, or unaddressed turn must not leave the binding thinking
+    the next prompt is a turn.
+    """
+    hook = _rich_hook(ui, "turn_active")
+    if hook is not None:
+        hook(True)
+    try:
+        yield
+    finally:
+        if hook is not None:
+            hook(False)
+
+
+def _refresh_usage(client: OpenBotClient, state: TurnState) -> None:
+    hook = _rich_hook(state.ui, "usage")
+    if hook is None:
+        return
+    fetch = getattr(client, "get_thread_usage", None)
+    if not callable(fetch):
+        return
+    try:
+        usage = fetch(state.thread_id)
+    except (OpenBotClientError, OSError):
+        return
+    if isinstance(usage, dict):
+        hook(usage)
+
+
+def _seed_thread_state(client: OpenBotClient, state: TurnState) -> None:
+    """Re-read the thread detail and feed it to the rich renderer, if any.
+
+    This is the single place that hydrates the persistent header/transcript. Both
+    the initial session seed and each turn's baseline use it, so a renamed thread,
+    a newly joined participant, or a final message that arrived while the stream
+    was between events cannot leave the managed screen stale.
+    """
+    detail = client.get_thread(state.thread_id)
+    if not isinstance(detail, dict):
+        return
+    state.seed(detail)
+    hook = _rich_hook(state.ui, "thread_state")
+    if hook is not None:
+        hook(detail)
+    # Thread detail lists the runs that are *currently open*. Reconnecting does
+    # not replay the run events published while the stream was down, so the
+    # renderer must learn those runs from the snapshot too — else their next
+    # deltas arrive with no bot-owned stream and the footer keeps reporting an
+    # idle/disconnected-looking turn. `run_started` is the renderer's idempotent
+    # "adopt this run" hook (it does not invent text).
+    started = _rich_hook(state.ui, "run_started")
+    if started is not None:
+        for run in detail.get("runs", []) or []:
+            if not isinstance(run, dict):
+                continue
+            run_id = run.get("id")
+            if not run_id:
+                continue
+            handle = state.handle_for(run)
+            started(str(run_id), handle)
+            status = run.get("status")
+            if status == "waiting_human":
+                _set_activity(state.ui, Activity.interrupted(handle))
+            elif status == "queued":
+                _set_activity(state.ui, Activity.waiting(handle))
+
+
+def _seed_rich_state(client: OpenBotClient, state: TurnState) -> bool:
+    """Hydrate the persistent header/transcript from the existing REST surface.
+
+    Returns whether a hydration actually happened, so the first connection
+    transition — which merely confirms the stream the boot seed already read
+    from — can be told from a genuine reconnect that may have missed events.
+    """
+    if _rich_hook(state.ui, "thread_state") is None:
+        return False
+    try:
+        _seed_thread_state(client, state)
+    except (OpenBotClientError, OSError):
+        return False
+    _refresh_usage(client, state)
+    return True
+
+
+def _connection_handler(ui: UI) -> Callable[[bool], None] | None:
+    """Only the managed renderer needs live connection transitions."""
+    if _rich_hook(ui, "connection") is None:
+        return None
+
+    def _changed(connected: bool) -> None:
+        hook = _rich_hook(ui, "connection")
+        if hook is not None:
+            hook(connected)
+
+    return _changed
+
+
+def _close_ui(ui: UI) -> None:
+    hook = _rich_hook(ui, "close")
+    if hook is not None:
+        hook()
 
 
 def run_session(
@@ -159,21 +327,37 @@ def run_session(
     if ui is None:
         ui = PlainUI(input_fn=input_fn, output=output)
 
-    # The splash runs once, before the banner: the TUI clears the screen and draws a
-    # random art, the plain renderer does nothing. The loop does not care which — it just
-    # calls the protocol method, so there is no `isatty` or flag branch here.
-    ui.splash()
-    ui.start(thread_id, title)
-    handles = _fetch_handles(client, ui)
-
-    state = TurnState(client, ui, handles=handles)
-    # The stream is opened once for the whole session, before the first message, so a
-    # run started by that message cannot begin before we are listening (published
-    # events are not replayed). One long-lived reader is also cheaper than reconnecting
-    # for every turn.
-    pump = _EventPump(client, thread_id)
-    pump.start()
+    # Everything from the first renderer call onward lives inside the try:
+    # ``ui.start()`` is what enters the managed alternate screen, so any failure
+    # after it — a transport error the client's own mapping does not cover, a
+    # decoding surprise — must still reach the finally that closes the screen.
+    # On the old inline renderer the same window leaked nothing (start only
+    # printed a banner); the managed one would leave the tty stranded.
+    pump: _EventPump | None = None
     try:
+        # The splash runs once, before the banner: the TUI clears the screen and draws a
+        # random art, the plain renderer does nothing. The loop does not care which — it just
+        # calls the protocol method, so there is no `isatty` or flag branch here.
+        ui.splash()
+        ui.start(thread_id, title)
+        handles = _fetch_handles(client, ui)
+
+        state = TurnState(client, ui, handles=handles, thread_id=thread_id)
+        # Recorded so the first "connected" transition (below) does not re-fetch
+        # what this boot seed just read; a later reconnect still re-hydrates.
+        state.boot_seeded = _seed_rich_state(client, state)
+        # The stream is opened once for the whole session, before the first message, so a
+        # run started by that message cannot begin before we are listening (published
+        # events are not replayed). One long-lived reader is also cheaper than reconnecting
+        # for every turn. With a rich UI the pump also reports connection transitions so the
+        # footer can go honest about a dropped stream; the plain path keeps its original
+        # single-stream behaviour.
+        pump = _EventPump(
+            client,
+            thread_id,
+            on_connection=_connection_handler(ui),
+        )
+        pump.start()
         while True:
             try:
                 line = ui.ask("you> ")
@@ -196,36 +380,66 @@ def run_session(
                 _print_bots(client, ui)
                 continue
 
-            # Anything the pump has already queued (the previous turn's tail) is
-            # drained first, so this turn starts from a clean baseline.
-            _drain_queued(state, pump)
-            try:
-                result = client.send_message(thread_id, text)
-            except OpenBotClientError as e:
-                ui.info(f"Could not send message: {e}")
-                continue
-            ui.user(text)
-            sent_id = (result.get("message") or {}).get("id")
-            if sent_id:
-                state.seen_messages.add(sent_id)  # its echo on the stream is not news
-            if result.get("unaddressed"):
-                # The server already knows no bot was addressed, so no run can start and
-                # there is nothing to wait for — say so and return the prompt at once.
-                ui.info("(no bot was addressed — mention one with @handle)")
-                continue
-            if not result.get("addressed"):
-                # An unknown or disabled @handle: also nothing to wait for.
-                ui.info("(no bot received this — /bots lists the ones on this server)")
-                continue
-            try:
-                _run_turn(client, thread_id, state, pump,
-                          quiet_grace=quiet_grace, reconcile_seconds=reconcile_seconds,
-                          start_timeout=start_timeout)
-            except KeyboardInterrupt:
-                ui.end_reply()
-                ui.info("\nStopped watching; the bots keep working in this thread.")
+            # Tell the renderer that a turn is being watched until this iteration ends.
+            # Rich UIs use that to route Ctrl-C to the main-thread interrupt that
+            # stops the watch; the prompt path ends the session instead. The
+            # interrupt is caught around the WHOLE window below — draining the
+            # pump's backlog and posting the message included, not just the
+            # watch — because the renderer routes Ctrl-C here for the entire
+            # turn-active interval and a stray interrupt must land as
+            # "stopped watching", never as a traceback.
+            sent = False
+            with _watching_turn(ui):
+                try:
+                    _set_activity(ui, Activity.sending())
+
+                    # Anything the pump has already queued (the previous turn's tail) is
+                    # drained first, so this turn starts from a clean baseline.
+                    _drain_queued(state, pump)
+                    try:
+                        result = client.send_message(thread_id, text)
+                    except OpenBotClientError as e:
+                        ui.info(f"Could not send message: {e}")
+                        continue
+                    sent = True
+                    ui.user(text)
+                    sent_id = (result.get("message") or {}).get("id")
+                    if sent_id:
+                        state.seen_messages.add(sent_id)  # its echo on the stream is not news
+                    if result.get("unaddressed"):
+                        # The server already knows no bot was addressed, so no run can start and
+                        # there is nothing to wait for — say so and return the prompt at once.
+                        ui.info("(no bot was addressed — mention one with @handle)")
+                        _set_activity(ui, Activity.ready())
+                        continue
+                    if not result.get("addressed"):
+                        # An unknown or disabled @handle: also nothing to wait for.
+                        ui.info("(no bot received this — /bots lists the ones on this server)")
+                        _set_activity(ui, Activity.ready())
+                        continue
+                    _run_turn(client, thread_id, state, pump,
+                              quiet_grace=quiet_grace, reconcile_seconds=reconcile_seconds,
+                              start_timeout=start_timeout)
+                except KeyboardInterrupt:
+                    ui.end_reply()
+                    if sent:
+                        ui.info("\nStopped watching; the bots keep working in this thread.")
+                        _set_activity(ui, Activity.interrupted())
+                    else:
+                        # Interrupted before the message was posted (or while it
+                        # was in flight): nothing is running to watch, so the
+                        # honest state is ready, and the prompt returns.
+                        _set_activity(ui, Activity.ready())
     finally:
-        pump.stop()
+        # Close the screen before stopping the pump: if an exception escaped
+        # before the pump existed, there is nothing to stop, and if the pump is
+        # somehow wedged the alternate screen must still come down.
+        # /exit returns before finish() (preserving its historical silence), and an
+        # unexpected exception must not leave the managed alternate screen running.
+        # Plain and inline renderers have no close hook, so this is a no-op for them.
+        _close_ui(ui)
+        if pump is not None:
+            pump.stop()
 
 
 def _drain_queued(state: TurnState, pump: _EventPump) -> None:
@@ -235,6 +449,24 @@ def _drain_queued(state: TurnState, pump: _EventPump) -> None:
         except queue.Empty:
             return
         _handle_event(state, item)
+
+
+def _handle_connection(state: TurnState, connected: bool) -> None:
+    hook = _rich_hook(state.ui, "connection")
+    if hook is not None:
+        hook(connected)
+    if connected:
+        # A reconnect may have missed message, run, title, and usage transitions.
+        # `_seed_rich_state` refreshes usage as part of the same hydration; do not
+        # fetch it twice for every connection event. The very first "connected"
+        # only confirms the stream the boot seed already read from, so it must
+        # not re-fetch: ``run_session`` records that the boot seed happened
+        # (``state.boot_seeded``) and this handler consumes that record exactly
+        # once. Every later transition is a genuine reconnect and re-hydrates.
+        if state.boot_seeded:
+            state.boot_seeded = False
+            return
+        _seed_rich_state(state.client, state)
 
 
 def _fetch_handles(client: OpenBotClient, ui: UI) -> dict[str, str]:
@@ -286,8 +518,10 @@ def _run_turn(
     """
     ui = state.ui
     try:
-        state.seed(client.get_thread(thread_id))
-    except OpenBotClientError as e:
+        # This fetch is also the turn's baseline; let the rich renderer consume
+        # the same detail so its header/transcript cannot drift from the stream.
+        _seed_thread_state(client, state)
+    except (OpenBotClientError, OSError) as e:
         ui.info(f"Could not read the thread: {e}")
         return
 
@@ -323,7 +557,9 @@ def _handle_event(state: TurnState, item: dict[str, Any]) -> None:
     if not isinstance(data, dict):
         data = {}
 
-    if event == "message.created":
+    if event == CONNECTION_EVENT:
+        _handle_connection(state, bool(data.get("connected")))
+    elif event == "message.created":
         mid = data.get("id")
         if mid and mid in state.seen_messages:
             return
@@ -334,10 +570,20 @@ def _handle_event(state: TurnState, item: dict[str, Any]) -> None:
         _handle_run_updated(state, data)
     elif event == "run.event":
         _handle_run_event(state, data)
+    # Match the Electron thread page's invalidation rule: usage is refetched when
+    # a run/message changes or a run reports `running`, not on every text delta.
+    if usage_refresh_reason(event, data):
+        _refresh_usage(state.client, state)
+    elif event == "thread.updated":
+        title = data.get("title")
+        hook = _rich_hook(state.ui, "thread_title")
+        if isinstance(title, str) and hook is not None:
+            hook(title)
     elif event == "waiters.updated":
         state.waiters = list(data.get("waiters") or [])
         if state.waiters:
             state.ever_active = True
+            _set_activity(state.ui, Activity.approval(None, "a bot is waiting for you"))
 
 
 def _handle_run_updated(state: TurnState, run: dict[str, Any]) -> None:
@@ -346,28 +592,75 @@ def _handle_run_updated(state: TurnState, run: dict[str, Any]) -> None:
         return
     status = run.get("status")
     state.ever_active = True
+    handle = state.handle_for(run)
+    started = _rich_hook(state.ui, "run_started")
+    finished = _rich_hook(state.ui, "run_finished")
     if status in OPEN_RUN_STATUSES:
         if run_id not in state.open_runs:
             # First time this run is seen open: name the bot that picked the message up.
-            state.ui.bot_started(state.handle_for(run))
+            # Rich renderers get the run id so concurrent runs cannot share a stream.
+            if started is not None:
+                started(run_id, handle)
+            else:
+                state.ui.bot_started(handle)
         state.open_runs[run_id] = run
+        if status == "waiting_human":
+            _set_activity(state.ui, Activity.interrupted(handle))
+        else:
+            _set_activity(state.ui, Activity.waiting(handle))
     else:
         state.open_runs.pop(run_id, None)
         if state.streaming_run == run_id:
             state.streaming_run = None
+        if finished is not None:
+            finished(run_id, status)
+        if status == "failed":
+            _set_activity(state.ui, Activity.failed("run failed"))
+        elif not state.open_runs:
+            _set_activity(state.ui, Activity.ready())
+    # Ask at most once per question: a parked run stays `waiting_human` until its
+    # bot is free, so a repeat event would otherwise prompt for an answer again.
     interrupt = run.get("interrupt") or {}
     if status == "waiting_human" and interrupt and not interrupt.get("answered"):
         _answer_interrupt(state, run)
 
 
 def _handle_run_event(state: TurnState, data: dict[str, Any]) -> None:
-    if data.get("type") != "text_delta":
+    run_id = data.get("run_id")
+    kind = data.get("type")
+    payload = data.get("payload") or {}
+    if kind == "text_delta":
+        delta = payload.get("delta")
+        if not delta:
+            return
+        state.streaming_run = run_id
+        rich_delta = _rich_hook(state.ui, "run_delta")
+        if rich_delta is not None and run_id:
+            rich_delta(run_id, str(delta))
+        else:
+            state.ui.reply_delta(str(delta))
         return
-    delta = (data.get("payload") or {}).get("delta")
-    if not delta:
+    if kind == "tool_call":
+        hook = _rich_hook(state.ui, "run_tool")
+        if hook is not None:
+            hook(
+                run_id,
+                str(payload.get("name") or "tool"),
+                payload.get("args"),
+                tool_call_id=payload.get("id"),
+                status="running",
+            )
         return
-    state.streaming_run = data.get("run_id")
-    state.ui.reply_delta(str(delta))
+    if kind == "tool_result":
+        hook = _rich_hook(state.ui, "run_tool")
+        if hook is not None:
+            hook(
+                run_id,
+                str(payload.get("name") or "tool"),
+                tool_call_id=payload.get("tool_call_id"),
+                status=str(payload.get("status") or "success"),
+                content=str(payload.get("content") or ""),
+            )
 
 
 def _answer_interrupt(state: TurnState, run: dict[str, Any]) -> None:

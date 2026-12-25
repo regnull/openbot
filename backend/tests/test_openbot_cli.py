@@ -95,7 +95,7 @@ def test_get_thread_uses_limit_param():
     captured = {}
 
     def handler(req):
-        if req.url.path.startswith("/api/v1/threads/") and req.method == "GET":
+        if req.url.path == "/api/v1/threads/t1" and req.method == "GET":
             captured["params"] = dict(req.url.params)
             return _json_response({"id": "t1", "messages": [], "participants": []})
         return _json_response({}, status=404)
@@ -104,6 +104,27 @@ def test_get_thread_uses_limit_param():
     detail = c.get_thread("t1", limit=12)
     assert detail["id"] == "t1"
     assert captured["params"]["limit"] == "12"
+
+
+def test_get_thread_usage_uses_the_thread_usage_endpoint():
+    captured = {}
+
+    def handler(req):
+        if req.url.path == "/api/v1/threads/t1/usage" and req.method == "GET":
+            captured["path"] = req.url.path
+            return _json_response(
+                {"model_calls": 2, "prompt_tokens": 10, "completion_tokens": 4, "cost_usd": 0.25}
+            )
+        return _json_response({}, status=404)
+
+    c = _client(handler)
+    assert c.get_thread_usage("t1") == {
+        "model_calls": 2,
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+        "cost_usd": 0.25,
+    }
+    assert captured["path"] == "/api/v1/threads/t1/usage"
 
 
 def test_create_thread_posts_title_and_handles():

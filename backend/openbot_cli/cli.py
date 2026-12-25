@@ -49,18 +49,23 @@ Examples:
   openbot_cli --plain                      Force plain line output (no TUI).
   openbot_cli --no-splash                  Keep the TUI but skip the startup splash.
 
-The interactive session uses a TUI (editable input, history, styled replies) when
-stdin and stdout are a terminal. It opens with an ASCII-art splash — one of several
-arts, chosen at random each launch; --no-splash (or OPENBOT_CLI_SPLASH=0) turns that
-off. Piped, redirected or run in CI the session falls back to plain line output, so
-scripting is unaffected; --plain forces that fallback, as does OPENBOT_CLI_PLAIN=1.
+When stdin and stdout are a terminal, the interactive session is a managed
+full-screen TUI: a persistent thread/usage header, a scrollable Markdown transcript,
+an editable composer with history, and an always-visible activity footer that reports
+live status and event-stream health. PgUp/PgDn scroll the transcript; Ctrl-C at the
+composer ends the session, while Ctrl-C during a turn stops following that reply. It
+opens with an ASCII-art splash — one of several arts, chosen at random each launch;
+--no-splash (or OPENBOT_CLI_SPLASH=0) turns that off. Piped, redirected or run in CI
+the session falls back to plain line output, so scripting is unaffected; --plain forces
+that fallback, as does OPENBOT_CLI_PLAIN=1.
 
 The plain fallback is quiet for those intended cases. If the TUI was expected but could
 not be used — only one of stdin/stdout is a terminal, or prompt_toolkit is missing or
 fails to start — one line explaining why is written to stderr, so a downgrade is never
 silent.
 
-Exit with /exit (or Ctrl-C / Ctrl-D). A server this command started is stopped
+Exit with /exit or Ctrl-D, or Ctrl-C while the composer is at a prompt (an idle
+Ctrl-C between turns also ends the session). A server this command started is stopped
 again on exit; a server given with --server is left running.
 """
 

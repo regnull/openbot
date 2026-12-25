@@ -29,11 +29,32 @@ This installs the `openbot_cli` console script. Runtime deps: `httpx`, `click>=8
 
 ### The interactive TUI
 
-When stdin and stdout are a terminal, the session runs an interactive TUI
-(`prompt_toolkit`):
+When stdin and stdout are a terminal, the session runs a managed full-screen TUI
+(`prompt_toolkit`). Its layout mirrors the useful structure of the Electron thread
+screen and keeps the important context on screen instead of scrolling it away:
 
+- **a persistent header** — the thread title, participants/default bot, working
+  directory, and live usage counters (calls, tokens in/out, cost). A title change is
+  picked up from the server; usage is `—` until the first real fetch and shows real
+  zeroes afterwards.
+- **a scrollable Markdown transcript** — headings, bold/italic/strikethrough, lists,
+  block quotes, links, inline code and fenced code blocks are rendered for the
+  terminal width. Bot replies stream live under a `▌ @handle` header, tool calls appear
+  as compact `✓`/`✗` rows paired with their results, and a final message that matches a
+  streamed reply replaces it rather than duplicating it. PageUp/PageDown, Ctrl-Home
+  and Ctrl-End scroll back through history; the transcript follows new output again
+  once you return to the bottom.
+- **an editable composer** — arrow keys, Home/End, word motions, and Up/Down for input
+  history persisted to `~/.openbot_cli_history`. Enter submits; Ctrl-D on a non-empty
+  composer keeps its normal delete-character meaning, and on an empty composer at a
+  prompt it ends the session.
+- **an always-visible activity/connection footer** — the current state (`ready`,
+  `sending`, `waiting`, `interrupted`, approval, disconnected), the thread id, and the
+  key bindings. A dropped event stream is re-opened and the header, transcript and
+  usage are re-hydrated on reconnect; open runs are re-adopted from thread detail, so a
+  reply that continues after the reconnect still belongs to its bot.
 - **a startup splash** — the screen is cleared and one of **eight ASCII arts** is drawn
-  once, chosen **at random per launch**, then the prompt appears immediately (no extra
+  once, chosen **at random per launch**, then the session appears immediately (no extra
   keypress). The arts live in `openbot_cli/splash.py` (`SPLASH_ART`), stored verbatim as
   supplied; replace or add to that tuple to change the pool. The arts vary in width, so
   the gate is **per-art**: an art is drawn only when the terminal is at least as wide as
@@ -41,16 +62,12 @@ When stdin and stdout are a terminal, the session runs an interactive TUI
   one-line `OPENBOT` banner is drawn instead, so nothing wraps or garbles. Turn the
   splash off with `--no-splash` or `OPENBOT_CLI_SPLASH=0`. It exists only in the TUI: the
   plain path below never clears the screen or emits an escape sequence.
-- **editable input** at the `you>` prompt — arrow keys, Home/End, word motions,
-  and **Up/Down for input history**, persisted to `~/.openbot_cli_history`;
-- **a styled transcript** — your messages in one colour, bot replies under a
-  `▌ @handle` header naming the bot that picked the message up, system notes dimmed;
-- **a status toolbar** at the bottom showing the thread id and the key bindings;
-- streamed bot text appears as it arrives, and the finished reply is not printed a
-  second time.
 
-The TUI covers the whole interactive session; the server lifecycle, the REST/SSE
-protocol and the turn model below are unchanged.
+The TUI is one managed full-screen application, not a prompt that scrolls away; the
+server lifecycle, the REST/SSE protocol and the turn model below are unchanged. The
+older inline renderer remains as the `TuiUI(rich=False)` compatibility path and for
+focused unit tests. Plain output is a different renderer again and never imports the
+managed UI.
 
 ### Plain output — pipes, CI, and `--plain`
 
@@ -145,8 +162,11 @@ unset on the server side).
 | `/help` | Show the command list. |
 | `/bots` | List the bots available on this server. |
 | `/exit`, `/quit`, `exit`, `quit`, `Ctrl-D` | End the session (and stop an owned server). |
+| `PageUp` / `PageDown` | Scroll back through the transcript, or return toward the newest output. |
+| `Ctrl-Home` / `Ctrl-End` | Jump to the oldest visible transcript row / back to the live tail. |
 | `Ctrl-C` at the prompt | End the session. |
-| `Ctrl-C` while a bot is replying | Stop watching that turn; the bot keeps working in the thread. |
+| `Ctrl-C` while a bot is replying | Stop watching that turn; the bot keeps working in the thread. The next prompt is unaffected. |
+| `Ctrl-D` | Readline delete: with text in the composer it removes the character under the cursor, or the one before it when the cursor is at the end of the line (the normal state right after typing). With an empty composer it ends the session at a prompt; while a turn is running it does nothing (the key is not queued, so it cannot end the next prompt). |
 
 Mentions and hand-offs are parsed **server-side**, exactly as in the UI, so
 `@engineer ...` or a bot handing off to `@reviewer` behaves the same here.
