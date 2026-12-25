@@ -74,7 +74,7 @@ export default function RunCard({ run, events, streaming, botName }: { run: Run;
       <div className="flex min-h-8 items-center gap-2 px-2 py-1">
         <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={toggle} aria-expanded={open}>
           {open ? <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-faint" /> : <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-faint" />}
-          <Badge tone={tone(run.status)} pulse={run.status === "running"}>{run.status.replace("_", " ")}</Badge>
+          <Badge tone={run.interrupt?.answered ? "blue" : tone(run.status)} pulse={run.status === "running"}>{run.interrupt?.answered ? "answered" : run.status.replace("_", " ")}</Badge>
           <span className="whitespace-nowrap text-muted">{toolCalls} tool call{toolCalls === 1 ? "" : "s"}{failed > 0 && <span className="text-danger"> · {failed} failed</span>}</span>
           {usageLabel(run) && <span className="hidden truncate text-faint sm:inline" title="prompt + completion tokens for this run">{usageLabel(run)}</span>}
         </button>

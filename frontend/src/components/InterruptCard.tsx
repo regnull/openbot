@@ -1,13 +1,14 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Api } from "../api/client";
-import type { Run } from "../api/types";
+import type { Interrupt, Run } from "../api/types";
 import MarkdownContent from "./MarkdownContent";
 import { Button, ErrorText, Input } from "./ui";
 
 type Decision = "approve" | "reject";
 
-/** A bot has stopped and needs a person: a question to answer, or tool calls to approve. */
+/** A bot has stopped and needs a person: a question to answer, or tool calls to approve. Once answered
+ *  the controls go away, even though the bot may stay parked for a while: it can be busy elsewhere. */
 export default function InterruptCard({ run, botName, onDone }: { run: Run; botName?: string; onDone?: () => void }) {
   const qc = useQueryClient();
   const [answer, setAnswer] = useState("");
@@ -15,12 +16,23 @@ export default function InterruptCard({ run, botName, onDone }: { run: Run; botN
   // interrupt without remounting, so treat a missing entry as "approve".
   const [decisions, setDecisions] = useState<Record<number, Decision>>({});
   const decisionsFor = (n: number): Decision[] => Array.from({ length: n }, (_, i) => decisions[i] ?? "approve");
+  // The interrupt just answered, until the server's own `answered` flag arrives. Compared by identity,
+  // so a follow-up question (a new object) gets its controls back.
+  const [sent, setSent] = useState<Interrupt | null>(null);
   const resume = useMutation({
     mutationFn: (body: { answer?: string; decisions?: Decision[] }) => Api.resumeRun(run.id, body),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["inbox"] }); onDone?.(); },
+    onSuccess: () => { setSent(run.interrupt); setAnswer(""); setDecisions({}); qc.invalidateQueries({ queryKey: ["inbox"] }); onDone?.(); },
   });
   if (!run.interrupt) return null;
   const it = run.interrupt;
+  if (it.answered || sent === it) {
+    return (
+      <div role="status" className="mt-2 space-y-3 rounded-ui border border-line p-3 text-[13px]">
+        {it.kind === "question" && <MarkdownContent content={it.question ?? ""} />}
+        <p className="text-xs text-muted"><span className="font-medium text-ok">Answer sent.</span> {botName ?? "The bot"} will continue when ready.</p>
+      </div>
+    );
+  }
   return (
     <div className="mt-2 space-y-3 rounded-ui border border-warn/50 border-l-2 border-l-warn bg-warn/[0.06] p-3 text-[13px]">
       <div className="flex items-center gap-2 text-xs font-medium text-warn">

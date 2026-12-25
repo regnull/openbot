@@ -42,6 +42,10 @@ def webhook_body(item: InboxItem, message: Message | None) -> dict:
             "created_at": item.created_at.isoformat()}
 
 
+class NotWaiting(Exception):
+    """The run has no open question or approval: it moved on, or it was already answered."""
+
+
 @dataclass
 class Batch:
     run_id: str
@@ -151,6 +155,11 @@ class BotActor(_Worker):
                 return None
             if chosen.kind == "resume":
                 chosen.status = "processing"
+                # One answer per question. enqueue_resume refuses repeats, but a queue filled before it
+                # did can hold several, and a leftover would answer whatever this run asks next.
+                for extra in items:
+                    if extra.kind == "resume" and extra.run_id == chosen.run_id and extra is not chosen:
+                        extra.status, extra.processed_at = "cancelled", utcnow()
                 await activity.record(s, "resume.picked", session=session, thread_id=chosen.thread_id, actor_id=self.actor_id,
                                       run_id=chosen.run_id, item_id=chosen.id,
                                       summary=f"picked the answer from @{chosen.payload.get('from') or '?'}; resuming the run",
@@ -381,6 +390,7 @@ class ActorSystem:
         self.max_concurrent = max_concurrent
         self.sem = asyncio.Semaphore(max_concurrent)
         self._workers: dict[str, _Worker] = {}
+        self._answer_lock = asyncio.Lock()   # two answers at once: only the first may be taken
         self._started = False
 
     async def start(self) -> None:
@@ -595,7 +605,14 @@ class ActorSystem:
             log.exception("could not delete the checkpoint for run %s", run_id)
 
     async def enqueue_resume(self, run: Run, value, from_actor: Actor | None) -> InboxItem:
-        async with self.s.session_factory() as session:
+        """Queue the answer to a waiting run and mark its interrupt answered, which it stays until the
+        bot (perhaps busy elsewhere) picks the answer up. A second answer raises NotWaiting: it would
+        otherwise sit in the queue and answer the run's next question."""
+        async with self._answer_lock, self.s.session_factory() as session:
+            current = await session.get(Run, run.id)
+            if current is None or current.status != "waiting_human" or (current.interrupt or {}).get("answered"):
+                raise NotWaiting(run.id)
+            current.interrupt = {**(current.interrupt or {}), "answered": True}
             item = InboxItem(actor_id=run.actor_id, thread_id=run.thread_id, kind="resume", run_id=run.id,
                              payload={"resume": value, "from": from_actor.handle if from_actor else None})
             session.add(item)
@@ -605,7 +622,9 @@ class ActorSystem:
                                   summary=f"queued resume from @{from_actor.handle if from_actor else '?'} for the waiting run",
                                   kind="resume", value=activity.preview(value))
             await session.commit()
+            answered = to_json(RunOut, current)
         await self.s.bus.publish("inbox.updated", item.thread_id, to_json(InboxItemOut, item))
+        await self.s.bus.publish("run.updated", item.thread_id, answered)
         await self.notify(run.actor_id, thread_id=run.thread_id)
         return item
 

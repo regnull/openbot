@@ -1211,6 +1211,30 @@ def test_repl_answers_a_question_interrupt_and_resumes_the_run():
     assert c.resumed == [("r1", {"answer": "the east gate"})]
 
 
+def test_repl_does_not_ask_again_while_an_answer_waits_for_the_bot():
+    question = {"kind": "question", "question": "Which gate?"}
+    events = [
+        {"event": "run.updated", "data": {"id": "r1", "status": "waiting_human", "interrupt": question}},
+        {
+            "event": "run.updated",
+            "data": {"id": "r1", "status": "waiting_human", "interrupt": {**question, "answered": True}},
+        },
+        {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
+    ]
+    c = _FakeReplClient(events=events)
+    out = _Output()
+    run_session(
+        c,
+        "t1",
+        input_fn=_scripted(["muster the riders", "the east gate"]),
+        output=out,
+        quiet_grace=0.01,
+        start_timeout=0.5,
+    )
+    assert c.resumed == [("r1", {"answer": "the east gate"})]
+    assert out.text.count("Which gate?") == 1
+
+
 def test_repl_approves_a_tool_approval_interrupt():
     events = [
         {"event": "run.updated", "data": {"id": "r1", "status": "running"}},

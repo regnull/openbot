@@ -58,7 +58,7 @@ export default function MessageList({ state, participants, onRunLoaded, iconByAc
       if (!hasContent && (r.status === "queued" || r.status === "running")) {
         return <BotBusyIndicator key={r.id} botName={botName(r.actor_id) ?? "bot"} icon={iconByActor?.[r.actor_id]} />;
       }
-      return <div key={r.id} className="message-sheet message-assistant flex gap-3"><Avatar name={botName(r.actor_id) ?? "bot"} kind="bot" icon={iconByActor?.[r.actor_id]} /><div className="min-w-0 flex-1 space-y-1"><div className="message-meta"><span className="font-medium text-fg">{botName(r.actor_id) ?? "bot"}</span><span className="text-faint">{r.status.replace("_", " ")}</span></div><RunCard run={r} events={events} streaming={stream} />{r.status === "waiting_human" && <InterruptCard run={r} botName={botName(r.actor_id)} />}</div></div>;
+      return <div key={r.id} className="message-sheet message-assistant flex gap-3"><Avatar name={botName(r.actor_id) ?? "bot"} kind="bot" icon={iconByActor?.[r.actor_id]} /><div className="min-w-0 flex-1 space-y-1"><div className="message-meta"><span className="font-medium text-fg">{botName(r.actor_id) ?? "bot"}</span><span className="text-faint">{r.interrupt?.answered ? "answered" : r.status.replace("_", " ")}</span></div><RunCard run={r} events={events} streaming={stream} />{r.status === "waiting_human" && <InterruptCard run={r} botName={botName(r.actor_id)} />}</div></div>;
     })}
     {state.messages.length === 0 && active.length === 0 && (
       <EmptyState>

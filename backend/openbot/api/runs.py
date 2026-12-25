@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from openbot.api.deps import get_services, get_session
 from openbot.api.schemas import ResumeBody, RunDetail, RunEventOut, RunOut
 from openbot.db.models import InboxItem, Run, RunEvent
+from openbot.runtime.actors import NotWaiting
 from openbot.runtime.delivery import ack_items, human_actor
 from openbot.services import Services
 
@@ -40,6 +41,8 @@ async def resume_run(run_id: str, body: ResumeBody, session: AsyncSession = Depe
         raise HTTPException(404, "run not found")
     if run.status != "waiting_human" or not run.interrupt:
         raise HTTPException(409, "run is not waiting for human input")
+    if run.interrupt.get("answered"):
+        raise HTTPException(409, "already answered; the bot will continue when it is ready")
     if run.interrupt.get("kind") == "question":
         if body.answer is None:
             raise HTTPException(422, "answer is required for a question")
@@ -53,7 +56,11 @@ async def resume_run(run_id: str, body: ResumeBody, session: AsyncSession = Depe
                                                                    InboxItem.status == "queued"))).scalars().all())
     await ack_items(services, session, questions)
     you = await human_actor(session)
-    await services.actors.enqueue_resume(run, value, you)
+    try:
+        await services.actors.enqueue_resume(run, value, you)
+    except NotWaiting:
+        raise HTTPException(409, "already answered; the bot will continue when it is ready") from None
+    await session.refresh(run)
     return run
 
 
