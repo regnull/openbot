@@ -9,10 +9,10 @@ usage() {
   cat >&2 <<'EOF'
 Usage: openbot [--root DIRECTORY] [--db-root DIRECTORY] [--include-llm-call-details]
 
-Start OpenBot with DIRECTORY as the workspace root and DIRECTORY/.openbot/openbot.db
-as the SQLite database. DIRECTORY defaults to the current working directory; the database
-root defaults to ~/.openbot. Detailed per-model-call token data is omitted by default;
-use --include-llm-call-details to opt in.
+Start OpenBot with DIRECTORY as the workspace root. DIRECTORY defaults to the current
+working directory. The SQLite database is DIRECTORY/.openbot/openbot.db when that file
+exists, otherwise ~/.openbot/openbot.db; --db-root overrides both. Detailed per-model-call
+token data is omitted by default; use --include-llm-call-details to opt in.
 EOF
 }
 
@@ -76,7 +76,8 @@ while (($#)); do
 done
 
 workspace_root="$(canonical_directory "$(expand_path "$workspace_input")")"
-if [[ "$db_root_explicit" == false && -d "$workspace_root/.openbot" ]]; then
+# Look for the database itself: bot runs also create .openbot in the workspace, for their snapshots.
+if [[ "$db_root_explicit" == false && -f "$workspace_root/.openbot/openbot.db" ]]; then
   db_input="$workspace_root/.openbot"
 elif [[ "$db_root_explicit" == false ]]; then
   db_input="${HOME:?HOME is not set}/.openbot"
