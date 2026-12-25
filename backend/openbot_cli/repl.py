@@ -355,7 +355,8 @@ def _handle_run_updated(state: TurnState, run: dict[str, Any]) -> None:
         state.open_runs.pop(run_id, None)
         if state.streaming_run == run_id:
             state.streaming_run = None
-    if status == "waiting_human" and run.get("interrupt"):
+    interrupt = run.get("interrupt") or {}
+    if status == "waiting_human" and interrupt and not interrupt.get("answered"):
         _answer_interrupt(state, run)
 
 
