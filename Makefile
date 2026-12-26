@@ -45,8 +45,9 @@ github-release: ## build macOS + Linux apps from HEAD and publish them as the ne
 # Backward-compatible name retained for existing packaging workflows.
 electron-package: electron-release
 
-test:           ## run backend and frontend test suites (live provider smoke tests excluded)
+test:           ## run backend, launcher script and frontend test suites (live provider smoke tests excluded)
 	cd backend && uv run pytest -q
+	cd backend && uv run pytest -q ../scripts
 	cd frontend && pnpm test && pnpm typecheck
 
 smoke:          ## run the live provider smoke tests -- these call real APIs and cost money
