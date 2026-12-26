@@ -74,9 +74,8 @@ async def _rename(services, thread_id: str, actor: Actor, transcript: str) -> No
 
 
 async def finish_renames(services, timeout: float | None = None) -> None:
-    """Wait for the titles still being generated. Past `timeout` they are cancelled; the claim stays
-    consumed, like after a failed call."""
-    tasks = list(services._rename_tasks)
+    """Drain background thread titles and summaries before closing the store and model clients."""
+    tasks = [*services._rename_tasks, *services._summary_tasks.values()]
     if not tasks:
         return
     _, pending = await asyncio.wait(tasks, timeout=timeout)
