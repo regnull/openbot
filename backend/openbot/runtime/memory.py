@@ -114,7 +114,13 @@ def memory_text(value: object) -> str:
 
 
 async def relevant_memories(store: BaseStore, bot_id: str, query: str, limit: int = 8) -> list[str]:
-    items = await store.asearch(bot_namespace(bot_id), query=query or None, limit=limit)
+    ns = bot_namespace(bot_id)
+    try:
+        items = await store.asearch(ns, query=query or None, limit=limit)
+    except Exception:
+        # A run must not fail because its memories can't be ranked: take them unranked, as without embeddings.
+        log.warning("memory search failed for bot %s; using unranked memories", bot_id, exc_info=True)
+        items = await store.asearch(ns, limit=limit)
     return [memory_text(it.value) for it in items]
 
 
@@ -136,11 +142,15 @@ async def delete_memory(store: BaseStore, bot_id: str, key: str) -> bool:
 
 
 async def index_message(store: BaseStore, message: Message) -> None:
-    await store.aput(thread_namespace(message.thread_id), message.id, {
-        "content": message.content, "sender": message.sender_name,
-        "created_at": message.created_at.isoformat() if message.created_at else None,
-        "message_id": message.id,
-    })
+    """Make a posted message searchable. Best effort: the message is already saved and delivered."""
+    try:
+        await store.aput(thread_namespace(message.thread_id), message.id, {
+            "content": message.content, "sender": message.sender_name,
+            "created_at": message.created_at.isoformat() if message.created_at else None,
+            "message_id": message.id,
+        })
+    except Exception:
+        log.warning("could not index message %s; recall will not find it", message.id, exc_info=True)
 
 
 async def recall(store: BaseStore, thread_id: str, query: str, limit: int = 10) -> list[dict]:

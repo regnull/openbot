@@ -334,14 +334,16 @@ async def post_message(services, session: AsyncSession, *, thread_id: str, sende
                               kind=it.kind, owner_kind=owner.kind if owner else None)
     await session.commit()
     for m in messages:
-        if services.store is not None:
-            await memory.index_message(services.store, m)
         await services.bus.publish("message.created", thread_id, to_json(MessageOut, m))
     await _publish_items(services, items)
     # Delivering to a bot that cannot pick the items up right now is what makes the thread window
     # show its waiting state, so publish it in the same breath as the inbox items themselves.
     await publish_waiters(services, session, thread_id)
     await notify(services, items)
+    # After waking the bots: indexing calls the embedding provider, which may be slow.
+    if services.store is not None:
+        for m in messages:
+            await memory.index_message(services.store, m)
     if deliver:
         await maybe_auto_rename(services, thread_id)
     return PostResult(message=msg, addressed=targets, unaddressed=unaddressed, items=items, held=held)
