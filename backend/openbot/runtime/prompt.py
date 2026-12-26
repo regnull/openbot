@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from string import Template
+from typing import TYPE_CHECKING
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
@@ -10,6 +11,9 @@ from openbot.runtime.tool_loading import deferred_tools_section
 from openbot.skills import SkillInfo, skills_section
 from openbot.tools.builtin.scratchpad import scratchpad_section
 from openbot.tools.builtin.todo import todo_list_section
+
+if TYPE_CHECKING:
+    from openbot.runtime.thread_summary import ThreadSummary
 
 SYSTEM_PROMPT_FILE = Path(__file__).with_name("system_prompt.md")
 STABLE_SYSTEM_PROMPT_FILE = Path(__file__).with_name("stable_system_prompt.md")
@@ -105,6 +109,7 @@ def build_history(
     token_budget: int,
     max_messages: int,
     trigger_ids: set[str] | frozenset[str] = frozenset(),
+    summary: ThreadSummary | None = None,
 ) -> tuple[list[BaseMessage], int]:
     """Render the thread from the bot's point of view. Messages in `trigger_ids` (the ones that woke
     this run) are marked "(new)" so the model knows what it is answering; other bots may have posted
@@ -122,8 +127,18 @@ def build_history(
             break
         picked.append(m)
         used += cost
-    picked.reverse()
     out: list[BaseMessage] = []
+    if summary:
+        # Start with the ordinary window. Never drop a trigger it would have shown to fit a summary.
+        tail = [m for m in picked if (m.created_at, m.id) > summary.through or m.id in trigger_ids]
+        prefix = f"Earlier conversation summary:\n{summary.text}"
+        cost = estimate_tokens(prefix) + sum(estimate_tokens(m.content) for m in tail)
+        while cost > token_budget and len(tail) > 1 and tail[-1].id not in trigger_ids:
+            cost -= estimate_tokens(tail.pop().content)
+        if cost <= token_budget:
+            picked = tail
+            out.append(HumanMessage(content=prefix))
+    picked.reverse()
     for m in picked:
         if m.sender_kind == "bot" and m.sender_actor_id == actor_id:
             # Otherwise the model takes its cut-off reply for a finished one.

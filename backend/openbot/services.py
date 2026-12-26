@@ -38,4 +38,5 @@ class Services:
     _slack_listener: Any = None  # SlackDeliveryListener (started in start_background)
     _seed_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _rename_tasks: set = field(default_factory=set)  # thread titles being generated (runtime/renaming.py)
+    _summary_tasks: dict[tuple[str, str], asyncio.Task] = field(default_factory=dict)
     scheduler: Any = None

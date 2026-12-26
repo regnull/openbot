@@ -41,7 +41,7 @@ from openbot.db.models import (
     ThreadParticipant,
     utcnow,
 )
-from openbot.runtime import activity, memory
+from openbot.runtime import activity, memory, thread_summary
 from openbot.runtime.caching import caching_middleware
 from openbot.runtime.cli_agents import CliAgentError, adapter_for
 from openbot.runtime.cli_agents.run import execute_cli_turn
@@ -52,7 +52,7 @@ from openbot.runtime.context_limits import (
 )
 from openbot.runtime.delivery import DEFAULT_BOT_HANDLE, deliver_question, post_message
 from openbot.runtime.prompt import build_history, build_system_prompt_parts
-from openbot.runtime.providers import builtin_tools, effective_bot_profile
+from openbot.runtime.providers import builtin_tools, default_provider, effective_bot_profile
 from openbot.runtime.retry import ModelRetryMiddleware
 from openbot.runtime.snapshot import RunWindows, SnapshotStore, store_for_run
 from openbot.runtime.tool_failures import ToolFailureMiddleware
@@ -194,6 +194,7 @@ class RunProgress:
     tool_calls: int = 0
     reports: list[str] = field(default_factory=list)  # long text sent alongside tool calls; see compose_reply
     stop_reason: str = ""  # finish_reason / stop_reason of the turn that ended the run
+    summary_update: thread_summary.SummaryUpdate | None = None
 
 
 def _message_text(content) -> str:
@@ -666,7 +667,9 @@ class Runner:
         except Exception:
             log.exception("could not delete the checkpoint for run %s", run_id)
 
-    async def _prepare(self, bot: Actor, thread: Thread, run: Run) -> tuple[str, dict, int]:
+    async def _prepare(
+        self, bot: Actor, thread: Thread, run: Run, progress: RunProgress | None = None,
+    ) -> tuple[str, dict, int]:
         st = self.s.settings
         async with self.s.session_factory() as session:
             all_actors = (await session.execute(select(Actor))).scalars().all()
@@ -675,7 +678,7 @@ class Runner:
                     await session.execute(
                         select(Message)
                         .where(Message.thread_id == thread.id)
-                        .order_by(Message.created_at.desc())
+                        .order_by(Message.created_at.desc(), Message.id.desc())
                         .limit(st.history_max_messages * 2)
                     )
                 )
@@ -752,16 +755,23 @@ class Runner:
             rows = [
                 m
                 for m in rows
-                if m.sender_actor_id == bot.id
-                or bot.id in (m.mentions or [])
-                or m.id in trigger_ids
+                if thread_summary.visible_to(m, bot.id) or m.id in trigger_ids
             ]
+        summary = None
+        if self.s.store is not None:
+            try:
+                summary = await thread_summary.load_summary(self.s.store, thread.id, bot.id, scoped)
+                if progress is not None:
+                    progress.summary_update = thread_summary.plan_update(st, thread.id, scoped, rows, summary)
+            except Exception:
+                log.exception("could not load thread summary for run %s", run.id)
         history, older = build_history(
             list(rows),
             bot.id,
             token_budget=st.history_token_budget,
             max_messages=st.history_max_messages,
             trigger_ids=trigger_ids,
+            summary=summary,
         )
         older += max(0, total - len(rows))
         query = "\n".join(m.content for m in triggers)
@@ -1164,7 +1174,7 @@ class Runner:
             # in its reply too.
             progress.reports = await self._reports_so_far(run.id)
         try:
-            system_prompt, inputs, hop = await self._prepare(bot, thread, run)
+            system_prompt, inputs, hop = await self._prepare(bot, thread, run, progress)
             workspace_root = thread_workspace_root(
                 self.s.settings.workspace_root, thread.working_directory
             )
@@ -1220,6 +1230,8 @@ class Runner:
                     self, cli, bot, thread, run, seq, system_prompt, inputs["messages"],
                     workspace_root, hop, progress, started,
                 )
+                if progress.summary_update and default_provider(self.s.settings) is not None:
+                    progress.summary_update.schedule(self.s, bot)
                 return
             ctx = RunContext(
                 bot.id,
@@ -1303,6 +1315,8 @@ class Runner:
                     )
                 seq = await self._record(run, seq, "message", {"message_id": res.message.id})
             await self._end_run(run.id, "completed", langsmith_run_id=ls_id)
+            if progress.summary_update:
+                progress.summary_update.schedule(self.s, bot)
             log.info(
                 "run %s completed in %.1fs: reply=%d chars %s langsmith_run_id=%s",
                 run.id,
