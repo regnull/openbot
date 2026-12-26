@@ -138,6 +138,33 @@ Use `--port` if you want a fixed port instead of an ephemeral one:
 openbot_cli --port 8000
 ```
 
+#### The server's log goes to a file, not the terminal
+
+A server this command starts logs **only** to a file, so its startup warnings and every
+later line never land in the middle of your session. The startup banner names the file:
+
+```
+Started a local OpenBot server at http://127.0.0.1:53124
+Server log: /path/to/.openbot/logs/openbot.log
+```
+
+The file is the server's own `LOG_FILE` — `<state dir>/logs/openbot.log` beside the SQLite
+database by default, so a CLI-owned server shares one log with the rest of the install
+rather than inventing a second one. Override it with `--log-file PATH` or
+`OPENBOT_CLI_LOG_FILE`; `--log-file` wins over the variable, and both win over the server's
+configured path. Relative paths are resolved against the directory the CLI settles into.
+
+If the file cannot be opened (a permission problem, a missing directory that cannot be
+created, a read-only mount) the server still starts: one line goes to stderr, and the
+banner simply omits the `Server log:` line:
+
+```
+openbot_cli: could not write the server log ([Errno 13] Permission denied: '...'); it will stay on the terminal
+```
+
+Attached mode is untouched by all of this: nothing is started, and `--log-file` is rejected
+with `--server` because there is no server of ours whose log it could name.
+
 ### Attached mode — use a running server
 
 ```bash
@@ -200,6 +227,28 @@ equivalent of the UI's interrupt card.
    `should_exit`, joins the thread, then closes the socket.
 
 *Attached mode:* nothing is started; `check_attached_server()` only probes `/health`.
+
+### Server logging in owned mode
+
+Left alone, the server's logging floods the terminal: `create_app` installs a console
+handler, and uvicorn's default config adds a stderr handler for `uvicorn` plus a stdout one
+for `uvicorn.access`, so startup warnings and every HTTP access line interleave with the
+REPL. `start_owned_server` moves all of it into a file:
+
+- `resolve_log_file()` picks the destination: the explicit path, else `OPENBOT_CLI_LOG_FILE`,
+  else the server's own `Settings().log_file` (the same `<state dir>/logs/openbot.log` the
+  app's file sink already writes), else `~/.openbot/logs/openbot.log` when the settings
+  cannot be read at all. Delegating to `Settings` keeps one log per install instead of a
+  second convention nobody looks for.
+- The path is **probed** first (`open_log_file`), so an unopenable file becomes one line on
+  stderr while the server still starts — not a traceback out of a logging call later.
+- `redirect_server_logging()` reuses the app's file handler when it already writes to that
+  path, otherwise creates one, detaches every other handler from the `openbot`/`uvicorn`
+  loggers, and turns `propagate` off. `uvicorn.Config(log_config=None)` stops uvicorn from
+  installing its own stderr/stdout handlers. The result is returned as a
+  `ServerLogRedirect`, which `OwnedServer.stop()` calls to put every logger back: the
+  surgery is process-global, so leaving it in place would reconfigure logging for a later
+  session or an embedding application.
 
 ## Troubleshooting
 

@@ -13,6 +13,7 @@ Two flavours of test live here:
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -308,8 +309,11 @@ def test_removed_flags_are_gone(flag):
 # ---------------------------------------------------------------------------
 
 class _FakeOwned:
-    def __init__(self, base_url="http://127.0.0.1:9999"):
+    def __init__(self, base_url="http://127.0.0.1:9999", log_file=None):
         self.base_url = base_url
+        # Mirrors OwnedServer.log_file: the file the server's records went to, or None when it
+        # could not be opened (the real starter warns on stderr and leaves this None).
+        self.log_file = log_file
         self.stop_calls = 0
 
     def stop(self):
@@ -342,10 +346,11 @@ def seams(monkeypatch):
 
     _FakeClient.instances = []
 
-    def fake_starter(*, port=0):
+    def fake_starter(*, port=0, log_file=None):
         record["started_port"] = port
+        record["started_log_file"] = log_file
         record.setdefault("order", []).append("start")
-        owned = _FakeOwned()
+        owned = _FakeOwned(log_file=Path(log_file) if log_file is not None else "/fake/server.log")
         record["owned"] = owned
         return owned
 
@@ -413,7 +418,7 @@ def test_owned_mode_stops_the_server_even_when_the_session_blows_up(seams, monke
 
 
 def test_attached_mode_never_starts_or_stops_a_server(seams, monkeypatch):
-    def explode(*, port=0):
+    def explode(*, port=0, log_file=None):
         raise AssertionError("attached mode must not start a server")
 
     monkeypatch.setattr(cli_mod, "start_owned_server", explode)
@@ -446,7 +451,7 @@ def test_attached_mode_fails_fast_on_an_unreachable_server(seams, monkeypatch):
 
 
 def test_owned_mode_reports_a_startup_failure(seams, monkeypatch):
-    def fail(*, port=0):
+    def fail(*, port=0, log_file=None):
         raise ServerStartupError("boom")
 
     monkeypatch.setattr(cli_mod, "start_owned_server", fail)
@@ -456,7 +461,7 @@ def test_owned_mode_reports_a_startup_failure(seams, monkeypatch):
 
 
 def test_owned_mode_reports_a_port_collision(seams, monkeypatch):
-    def fail(*, port=0):
+    def fail(*, port=0, log_file=None):
         raise OSError(48, "Address already in use")
 
     monkeypatch.setattr(cli_mod, "start_owned_server", fail)
@@ -595,8 +600,10 @@ def test_owned_mode_surfaces_the_real_exception_not_a_timeout(seams, monkeypatch
     def broken_app():
         return FastAPI(lifespan=exploding_lifespan)
 
-    def real_start(*, port=0):
-        return session_mod.start_owned_server(port=port, app_factory=broken_app, startup_timeout=10.0)
+    def real_start(*, port=0, log_file=None):
+        return session_mod.start_owned_server(
+            port=port, log_file=log_file, app_factory=broken_app, startup_timeout=10.0
+        )
 
     monkeypatch.setattr(cli_mod, "start_owned_server", real_start)
     result = _invoke([])
@@ -696,6 +703,262 @@ def test_owned_server_leaves_no_thread_behind():
     after = {t.name for t in threading.enumerate()}
     assert "openbot-cli-server" not in after - before
     assert "openbot-cli-server" not in after
+
+
+# ---------------------------------------------------------------------------
+# Server logging: owned mode writes to a file, the terminal stays clean
+# ---------------------------------------------------------------------------
+
+def _logging_settings(tmp_path, **over):
+    """A throwaway ``Settings`` for the app's own ``configure_logging``.
+
+    The same object ``create_app`` passes it — the one whose ``log_file`` the server's file
+    sink is built from — minus the developer's ``.env``, so the test owns every path.
+    """
+    from openbot.config import Settings
+
+    kwargs = {"log_file": tmp_path / "server" / "logs" / "openbot.log", "_env_file": None}
+    kwargs.update(over)
+    return Settings(**kwargs)
+
+
+def _logging_app_factory(settings, *, log_line="lifespan-log-line"):
+    """An app factory that does what ``create_app`` does about logging, and nothing else.
+
+    It calls the real :func:`openbot.logsetup.configure_logging`, which is what installs the
+    console handler that used to flood the terminal, and then logs again from *inside the
+    app's lifespan* — i.e. on uvicorn's thread, after ``start_owned_server`` has redirected
+    the handlers. So a record in the file is proof the redirect caught server-thread
+    logging, not just the caller's own logger.
+    """
+    from contextlib import asynccontextmanager
+
+    from fastapi import FastAPI
+
+    from openbot.logsetup import configure_logging
+
+    def factory():
+        configure_logging(settings)
+
+        @asynccontextmanager
+        async def lifespan(app):
+            logging.getLogger("openbot.test_owned").info(log_line)
+            yield
+
+        app = FastAPI(lifespan=lifespan)
+
+        @app.get("/api/v1/health")
+        def health():
+            return {"status": "ok"}
+
+        return app
+
+    return factory
+
+
+def test_resolve_log_file_prefers_the_flag_then_the_env_then_the_servers_own_file(monkeypatch, tmp_path):
+    """The precedence, and the default: the path the *server* would have used.
+
+    Not a new convention — ``Settings._default_log_file`` already puts the log beside the
+    database (``<db dir>/logs/openbot.log``), which is also where the app's own file sink
+    writes. Pointing the CLI at the same file keeps one log per install.
+    """
+    monkeypatch.delenv("LOG_FILE", raising=False)
+    monkeypatch.delenv("OPENBOT_ROOT_DIRECTORY", raising=False)
+    monkeypatch.delenv(session_mod.LOG_FILE_ENV, raising=False)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'db' / 'openbot.db'}")
+
+    assert session_mod.resolve_log_file() == tmp_path / "db" / "logs" / "openbot.log"
+    # OPENBOT_CLI_LOG_FILE overrides it...
+    assert session_mod.resolve_log_file(env={session_mod.LOG_FILE_ENV: str(tmp_path / "env.log")}) == (
+        tmp_path / "env.log"
+    )
+    # ...and --log-file overrides that.
+    assert session_mod.resolve_log_file(str(tmp_path / "flag.log")) == tmp_path / "flag.log"
+
+
+def test_owned_server_writes_its_log_to_a_file_and_keeps_the_terminal_clean(tmp_path, capsys):
+    """The regression for the reported bug: an owned server floods the terminal.
+
+    ``start_owned_server`` must route every server record to the log file. The app here runs
+    the real ``configure_logging`` (which installs the console handler) and logs from its
+    lifespan, so the assertion that nothing appeared on stdout/stderr is what fails when the
+    redirect is missing or when the console sink is left attached.
+    """
+    settings = _logging_settings(tmp_path)
+    owned = start_owned_server(
+        app_factory=_logging_app_factory(settings),
+        log_file=settings.log_file,
+        log_level="info",
+    )
+    try:
+        captured = capsys.readouterr()
+        assert owned.log_file == settings.log_file
+        text = settings.log_file.read_text()
+        # A record the app logged from its lifespan — uvicorn's own thread.
+        assert "lifespan-log-line" in text
+        # ...and one uvicorn logged itself. With log_config=None uvicorn installs no stderr
+        # handler, so its INFO line can only be in the file.
+        assert "Application startup complete" in text
+        # None of it reached the terminal: this is the interleaving the session used to sit in.
+        terminal = captured.out + captured.err
+        assert "lifespan-log-line" not in terminal
+        assert "Application startup complete" not in terminal
+    finally:
+        owned.stop()
+
+
+def test_owned_server_without_a_flag_uses_the_resolved_log_file(monkeypatch, tmp_path, capsys):
+    """With no ``--log-file`` the destination comes from :func:`resolve_log_file`.
+
+    ``resolve_log_file`` is pinned to a tmp path here (its own precedence is covered above)
+    so the test never writes into the developer's real log. The app is configured for a
+    *different* file on purpose: it pins that the path the CLI resolved wins, rather than the
+    server's configured file silently swallowing the records.
+    """
+    resolved = tmp_path / "resolved" / "openbot.log"
+    monkeypatch.setattr(session_mod, "resolve_log_file", lambda *a, **k: resolved)
+    settings = _logging_settings(tmp_path)
+
+    owned = start_owned_server(app_factory=_logging_app_factory(settings), log_level="info")
+    try:
+        captured = capsys.readouterr()
+        assert owned.log_file == resolved
+        assert "lifespan-log-line" in resolved.read_text()
+        assert "lifespan-log-line" not in captured.out + captured.err
+    finally:
+        owned.stop()
+
+
+def test_owned_server_log_file_argument_beats_the_servers_configured_log_file(tmp_path, capsys):
+    """``--log-file`` must actually be honoured, not quietly outranked by the app.
+
+    The app installs its own file sink at ``settings.log_file``; the explicit argument names
+    a different file. Reusing the app's handler just because it is a file sink would leave the
+    requested path empty while the records landed somewhere the user was not looking.
+    """
+    settings = _logging_settings(tmp_path)
+    asked_for = tmp_path / "asked-for" / "server.log"
+
+    owned = start_owned_server(
+        app_factory=_logging_app_factory(settings),
+        log_file=asked_for,
+        log_level="info",
+    )
+    try:
+        captured = capsys.readouterr()
+        assert owned.log_file == asked_for
+        assert "lifespan-log-line" in asked_for.read_text()
+        # The single destination is the one that was asked for...
+        assert "lifespan-log-line" not in settings.log_file.read_text()
+        # ...and the terminal, as always in owned mode, saw none of it.
+        assert "lifespan-log-line" not in captured.out + captured.err
+    finally:
+        owned.stop()
+
+
+def test_owned_server_warns_once_and_still_starts_when_the_log_file_cannot_be_opened(tmp_path, capsys):
+    """An unopenable log file degrades to one clear line, never a traceback or a dead session.
+
+    The parent path is a regular file, so creating the directory fails with an ``OSError``
+    even for a user who could otherwise write anywhere — the same failure a wrong permission
+    or a read-only mount produces.
+    """
+    blocker = tmp_path / "blocker"
+    blocker.write_text("this is a file, not a directory")
+
+    owned = start_owned_server(app_factory=_mini_app, log_file=blocker / "sub" / "openbot.log")
+    try:
+        captured = capsys.readouterr()
+        # No file: the caller can tell from this that the log stayed on the terminal.
+        assert owned.log_file is None
+        assert "could not write the server log" in captured.err
+        assert "Traceback" not in captured.err
+        # ...and the server is up regardless: a log file is not worth failing a session over.
+        assert httpx.get(f"{owned.base_url}/api/v1/health", timeout=5.0).status_code == 200
+    finally:
+        owned.stop()
+
+
+def test_owned_server_stop_restores_the_logging_it_replaced(tmp_path, caplog):
+    """The redirect is undone on stop, so it cannot leak into what runs next.
+
+    Detaching handlers and forcing ``propagate = False`` on the ``openbot``/``uvicorn``
+    loggers is process-global surgery. Left in place it would silently reconfigure logging for
+    a later CLI session, an embedding application, or any test that captures records at the
+    root logger — which is exactly what ``caplog`` does.
+    """
+    settings = _logging_settings(tmp_path)
+    root = logging.getLogger("openbot")
+
+    owned = start_owned_server(
+        app_factory=_logging_app_factory(settings), log_file=settings.log_file, log_level="info"
+    )
+    try:
+        assert root.propagate is False  # the point of the redirect
+    finally:
+        owned.stop()
+
+    # Propagation is back, so a record reaches the root logger again...
+    assert root.propagate is True
+    with caplog.at_level(logging.INFO, logger="openbot.after_stop"):
+        logging.getLogger("openbot.after_stop").info("after-stop-line")
+    assert "after-stop-line" in caplog.text
+    # ...and the app's own sinks are back on the logger, since they were only detached.
+    assert any(isinstance(h, logging.FileHandler) for h in root.handlers)
+    assert any(not isinstance(h, logging.FileHandler) for h in root.handlers)
+
+
+def test_attached_mode_opens_no_log_file(seams, monkeypatch, tmp_path):
+    """Attached mode touches no logging at all: we started nothing, so there is no log to move.
+
+    The env var and the opener are both watched, and the ``cli`` callback under test is the
+    real one, so this fails if a later change moves the log setup above the ``--server``
+    branch (or points it at the environment unconditionally).
+    """
+    wanted = tmp_path / "attached" / "cli.log"
+    monkeypatch.setenv(session_mod.LOG_FILE_ENV, str(wanted))
+    opened: list = []
+    monkeypatch.setattr(session_mod, "open_log_file", lambda *a, **k: opened.append(a) or None)
+    monkeypatch.setattr(session_mod, "resolve_log_file", lambda *a, **k: opened.append("resolved"))
+
+    result = _invoke(["--server", "http://remote.test:8000"])
+
+    assert result.exit_code == 0, result.output
+    assert opened == []
+    assert not wanted.exists()
+    assert not wanted.parent.exists()
+
+
+def test_owned_mode_reports_where_the_server_log_went(seams):
+    """Owned mode names the log file, so the path is discoverable without reading session.py."""
+    result = _invoke(["--log-file", "/tmp/bespoke-server.log"])
+    assert result.exit_code == 0, result.output
+    assert seams["started_log_file"] == "/tmp/bespoke-server.log"
+    assert "Server log: /tmp/bespoke-server.log" in result.output
+
+
+def test_owned_mode_says_nothing_about_the_log_file_when_it_could_not_be_opened(seams, monkeypatch):
+    """When the file could not be opened there is no path to advertise.
+
+    ``start_owned_server`` has already warned on stderr and left ``log_file`` ``None``; the
+    CLI must not invent a reassuring "Server log: ..." line for a file that is not being
+    written.
+    """
+    monkeypatch.setattr(
+        cli_mod, "start_owned_server", lambda *, port=0, log_file=None: _FakeOwned(log_file=None)
+    )
+    result = _invoke([])
+    assert result.exit_code == 0, result.output
+    assert "Server log:" not in result.output
+
+
+def test_log_file_with_attach_mode_is_a_usage_error(seams):
+    """``--log-file`` names a file for a server we start; with ``--server`` there is none."""
+    result = _invoke(["--server", "http://remote.test:8000", "--log-file", "/tmp/x.log"])
+    assert result.exit_code != 0
+    assert "--log-file only applies" in result.output
+    assert "started_log_file" not in seams
 
 
 def test_owned_server_reports_the_lifespan_exception_not_a_timeout():
@@ -894,9 +1157,9 @@ def test_owned_mode_starts_a_postgres_deployment_the_sqlite_preflight_would_refu
 
     started: list[int] = []
 
-    def fake_starter(*, port=0):
+    def fake_starter(*, port=0, log_file=None):
         started.append(port)
-        return _FakeOwned()
+        return _FakeOwned(log_file="/fake/server.log")
 
     monkeypatch.setattr(session_mod, "_probe_sqlite_connection", lambda: NoExtensionSupport())
     monkeypatch.setattr(cli_mod, "start_owned_server", fake_starter)
