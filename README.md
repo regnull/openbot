@@ -558,7 +558,7 @@ route except `/health` requires an `X-API-Key` header.
 | GET | `/inbox?status=queued` | `@you`'s inbox |
 | POST | `/inbox/{item_id}/ack` | mark an item done (any actor) |
 | GET | `/runs?thread_id=`, `/runs/{id}` | |
-| POST | `/runs/{id}/resume` | `{answer}` for a question, or `{decisions: ["approve"\|"reject", ...]}` for an approval |
+| POST | `/runs/{id}/resume` | `{answer}` for a question, or `{decisions: ["approve"\|"reject", ...]}` for an approval. Add `interrupt_id` (the run's `interrupt.id`) to have the answer refused with a 409 if the run has moved on to another question |
 | POST | `/runs/{id}/cancel` | cancels a queued/running/waiting run |
 | GET | `/activity?thread_id=&actor_id=&run_id=&event=&level=&after_id=&before_id=&limit=` | the activity log, oldest first: every delivery, queueing, pickup, run-status and settlement step. See [Troubleshooting](#troubleshooting). |
 | GET | `/tools`, `/providers`, `/health` | registry status, configured providers, liveness |

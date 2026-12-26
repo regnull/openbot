@@ -990,7 +990,8 @@ class Runner:
                 continue
             for source, update in data.items():
                 if source == "__interrupt__":
-                    interrupt = normalize_interrupt(update[0].value)
+                    # The id ties an answer to this pause, so it cannot answer the run's next one.
+                    interrupt = {**normalize_interrupt(update[0].value), "id": update[0].id}
                     seq = await self._record(run, seq, "interrupt", interrupt)
                     await activity.record(
                         self.s,

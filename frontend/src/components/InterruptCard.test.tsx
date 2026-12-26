@@ -28,9 +28,9 @@ afterEach(() => { act(() => root.unmount()); el.remove(); vi.restoreAllMocks(); 
 
 it("replaces the answer box once the answer is accepted, and brings it back for the next question", async () => {
   const resume = vi.spyOn(Api, "resumeRun").mockResolvedValue({} as Run);
-  await show(run({ kind: "question", question: "Merge?" }));
+  await show(run({ id: "i1", kind: "question", question: "Merge?" }));
   await submit("yes");
-  expect(resume).toHaveBeenCalledWith("r1", { answer: "yes" });
+  expect(resume).toHaveBeenCalledWith("r1", { answer: "yes", interrupt_id: "i1" });
   expect(input()).toBeNull();
   expect(el.textContent).toContain("Answer sent. QA will continue when ready.");
 

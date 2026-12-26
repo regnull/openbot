@@ -158,7 +158,7 @@ class RichFakeClient:
     def get_run(self, run_id):
         return {"id": run_id, "status": "completed", "interrupt": None}
 
-    def resume_run(self, run_id, *, answer=None, decisions=None):
+    def resume_run(self, run_id, *, answer=None, decisions=None, interrupt_id=None):
         body = {}
         if answer is not None:
             body["answer"] = answer

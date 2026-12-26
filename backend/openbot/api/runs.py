@@ -43,6 +43,8 @@ async def resume_run(run_id: str, body: ResumeBody, session: AsyncSession = Depe
         raise HTTPException(409, "run is not waiting for human input")
     if run.interrupt.get("answered"):
         raise HTTPException(409, "already answered; the bot will continue when it is ready")
+    if body.interrupt_id is not None and body.interrupt_id != run.interrupt.get("id"):
+        raise HTTPException(409, "that was already answered; the bot is now waiting for something else")
     if run.interrupt.get("kind") == "question":
         if body.answer is None:
             raise HTTPException(422, "answer is required for a question")

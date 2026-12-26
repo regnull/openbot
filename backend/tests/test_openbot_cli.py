@@ -210,6 +210,8 @@ def test_resume_run_posts_answer_and_decisions():
     assert captured["body"] == {"answer": "yes"}
     c.resume_run("r1", decisions=["approve", "reject"])
     assert captured["body"] == {"decisions": ["approve", "reject"]}
+    c.resume_run("r1", answer="yes", interrupt_id="i1")
+    assert captured["body"] == {"answer": "yes", "interrupt_id": "i1"}
 
 
 def test_health_probe_is_public_path():
@@ -1260,12 +1262,14 @@ class _FakeReplClient:
     def list_bots(self):
         return [{"handle": "chief_of_staff", "name": "Chief of Staff", "enabled": True, "active": True}]
 
-    def resume_run(self, run_id, *, answer=None, decisions=None):
+    def resume_run(self, run_id, *, answer=None, decisions=None, interrupt_id=None):
         body = {}
         if answer is not None:
             body["answer"] = answer
         if decisions:
             body["decisions"] = decisions
+        if interrupt_id:
+            body["interrupt_id"] = interrupt_id
         self.resumed.append((run_id, body))
         return {"id": run_id, "status": "running"}
 
@@ -1474,7 +1478,7 @@ def test_repl_answers_a_question_interrupt_and_resumes_the_run():
             "data": {
                 "id": "r1",
                 "status": "waiting_human",
-                "interrupt": {"kind": "question", "question": "Which gate?"},
+                "interrupt": {"kind": "question", "question": "Which gate?", "id": "i1"},
             },
         },
         {"event": "run.updated", "data": {"id": "r1", "status": "completed"}},
@@ -1492,7 +1496,7 @@ def test_repl_answers_a_question_interrupt_and_resumes_the_run():
     assert code == 0
     text = out.text
     assert "Which gate?" in text
-    assert c.resumed == [("r1", {"answer": "the east gate"})]
+    assert c.resumed == [("r1", {"answer": "the east gate", "interrupt_id": "i1"})]
 
 
 def test_repl_does_not_ask_again_while_an_answer_waits_for_the_bot():
