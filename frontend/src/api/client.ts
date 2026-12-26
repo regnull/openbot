@@ -66,7 +66,7 @@ export const Api = {
   getRun: (id: string) => api<RunDetail>(`/runs/${id}`),
   getThreadUsage: (threadId: string) => api<ThreadUsage>(`/threads/${threadId}/usage`),
   listDirectories: (path: string) => api<DirectoryListing>(`/workspace/directories?path=${encodeURIComponent(path || ".")}`),
-  resumeRun: (id: string, body: { answer?: string; decisions?: ("approve" | "reject")[] }) => api<Run>(`/runs/${id}/resume`, { method: "POST", json: body }),
+  resumeRun: (id: string, body: { answer?: string; decisions?: ("approve" | "reject")[]; interrupt_id?: string }) => api<Run>(`/runs/${id}/resume`, { method: "POST", json: body }),
   cancelRun: (id: string) => api<Run>(`/runs/${id}/cancel`, { method: "POST" }),
   listTools: () => api<{ tools: ToolInfo[]; errors: { file: string; error: string }[] }>("/tools"),
   listSkills: () => api<{ skills: SkillInfo[] }>("/tools/skills"),

@@ -285,7 +285,8 @@ linear. Other threads are unaffected.
 `POST /runs/{id}/resume` validates the answer against the interrupt kind, marks the human's
 `question` item done, and enqueues a `resume` item in the bot's mailbox. The worker picks it,
 resumes the checkpointed agent with `Command(resume=value)`, and the run continues under the same
-run id. Usage from both segments is summed onto the run.
+run id. The answer carries the id of the interrupt it was given for, and is dropped if the run has
+since stopped for something else. Usage from both segments is summed onto the run.
 
 Restart: `waiting_human` runs survive because their state is in the checkpointer.
 `running` and `queued` runs become `failed` with "server restarted" and a system notice is posted.

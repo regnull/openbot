@@ -169,6 +169,7 @@ async def test_ask_human_and_resume(settings):
     assert run.status == "waiting_human" and run.interrupt == {
         "kind": "question",
         "question": "Merge?",
+        "id": run.interrupt["id"],
     }
     async with services.session_factory() as s:
         qs = (

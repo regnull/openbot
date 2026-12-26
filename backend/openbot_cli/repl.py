@@ -677,7 +677,7 @@ def _answer_interrupt(state: TurnState, run: dict[str, Any]) -> None:
             return
         if not answer.strip():
             return
-        _resume(state, run["id"], {"answer": answer})
+        _resume(state, run, {"answer": answer})
         return
     actions = interrupt.get("actions") or []
     ui.end_reply()
@@ -690,12 +690,12 @@ def _answer_interrupt(state: TurnState, run: dict[str, Any]) -> None:
         ui.info("(no decision given; the bot stays paused)")
         return
     decisions = ["approve" if reply in {"y", "yes"} else "reject"] * len(actions)
-    _resume(state, run["id"], {"decisions": decisions})
+    _resume(state, run, {"decisions": decisions})
 
 
-def _resume(state: TurnState, run_id: str, body: dict[str, Any]) -> None:
+def _resume(state: TurnState, run: dict[str, Any], body: dict[str, Any]) -> None:
     try:
-        state.client.resume_run(run_id, **body)
+        state.client.resume_run(run["id"], interrupt_id=run["interrupt"].get("id"), **body)
     except OpenBotClientError as e:
         state.ui.info(f"Could not resume the run: {e}")
 

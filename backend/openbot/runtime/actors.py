@@ -141,7 +141,18 @@ class BotActor(_Worker):
                                            .order_by(InboxItem.created_at))).scalars().all()
             if not items:
                 return None
-            parked = set((await session.execute(select(Run.thread_id).where(Run.actor_id == self.actor_id, Run.status == "waiting_human"))).scalars().all())
+            waiting = (await session.execute(select(Run).where(Run.actor_id == self.actor_id, Run.status == "waiting_human"))).scalars().all()
+            parked = {r.thread_id for r in waiting}
+            # An answer requeued by a restart may have been used already: its run ended, or stopped again
+            # for something else. Answers queued before interrupts had ids carry none and are kept.
+            asking = {r.id: (r.interrupt or {}).get("id") for r in waiting}
+            for i in items:
+                if i.kind == "resume" and (i.run_id not in asking or i.payload.get("interrupt_id", asking[i.run_id]) != asking[i.run_id]):
+                    i.status, i.processed_at = "cancelled", utcnow()
+            items = [i for i in items if i.status == "queued"]
+            if not items:
+                await session.commit()
+                return None
             chosen = next((i for i in items if not (i.kind == "message" and i.thread_id in parked)), None)
             if chosen is None:
                 # Everything queued is mail for threads parked on a question this bot asked: nothing can
@@ -607,14 +618,17 @@ class ActorSystem:
     async def enqueue_resume(self, run: Run, value, from_actor: Actor | None) -> InboxItem:
         """Queue the answer to a waiting run and mark its interrupt answered, which it stays until the
         bot (perhaps busy elsewhere) picks the answer up. A second answer raises NotWaiting: it would
-        otherwise sit in the queue and answer the run's next question."""
+        otherwise sit in the queue and answer the run's next question. So does an answer to an earlier
+        interrupt than the current one: `run` is the row as the caller read it when it took the answer."""
+        interrupt_id = (run.interrupt or {}).get("id")
         async with self._answer_lock, self.s.session_factory() as session:
             current = await session.get(Run, run.id)
-            if current is None or current.status != "waiting_human" or (current.interrupt or {}).get("answered"):
+            if current is None or current.status != "waiting_human" or (current.interrupt or {}).get("answered") \
+                    or (current.interrupt or {}).get("id") != interrupt_id:
                 raise NotWaiting(run.id)
             current.interrupt = {**(current.interrupt or {}), "answered": True}
             item = InboxItem(actor_id=run.actor_id, thread_id=run.thread_id, kind="resume", run_id=run.id,
-                             payload={"resume": value, "from": from_actor.handle if from_actor else None})
+                             payload={"resume": value, "from": from_actor.handle if from_actor else None, "interrupt_id": interrupt_id})
             session.add(item)
             await session.flush()
             await activity.record(self.s, "inbox.enqueued", session=session, thread_id=run.thread_id, actor_id=run.actor_id,

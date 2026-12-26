@@ -20,7 +20,7 @@ export default function InterruptCard({ run, botName, onDone }: { run: Run; botN
   // so a follow-up question (a new object) gets its controls back.
   const [sent, setSent] = useState<Interrupt | null>(null);
   const resume = useMutation({
-    mutationFn: (body: { answer?: string; decisions?: Decision[] }) => Api.resumeRun(run.id, body),
+    mutationFn: (body: { answer?: string; decisions?: Decision[] }) => Api.resumeRun(run.id, { ...body, interrupt_id: run.interrupt?.id }),
     onSuccess: () => { setSent(run.interrupt); setAnswer(""); setDecisions({}); qc.invalidateQueries({ queryKey: ["inbox"] }); onDone?.(); },
   });
   if (!run.interrupt) return null;

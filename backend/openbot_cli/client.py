@@ -130,18 +130,22 @@ class OpenBotClient:
         *,
         answer: str | None = None,
         decisions: list[str] | None = None,
+        interrupt_id: str | None = None,
     ) -> dict[str, Any]:
         """Resume a run that stopped for a person (``waiting_human``).
 
         ``answer`` replies to a question interrupt; ``decisions`` approves or rejects
-        a tool-approval interrupt, one entry per requested action. Mirrors
-        ``Api.resumeRun`` in the web UI.
+        a tool-approval interrupt, one entry per requested action.
+        ``interrupt_id`` names the interrupt being answered, so the server refuses the
+        answer if the run has moved on. Mirrors ``Api.resumeRun`` in the web UI.
         """
         body: dict[str, Any] = {}
         if answer is not None:
             body["answer"] = answer
         if decisions:
             body["decisions"] = decisions
+        if interrupt_id:
+            body["interrupt_id"] = interrupt_id
         return self._request("POST", f"/api/v1/runs/{run_id}/resume", json=body)
 
     # -- SSE ---------------------------------------------------------------

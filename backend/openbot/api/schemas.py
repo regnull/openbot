@@ -419,6 +419,7 @@ class ScratchpadOut(BaseModel):
 class ResumeBody(BaseModel):
     answer: str | None = None
     decisions: list[Literal["approve", "reject"]] | None = None
+    interrupt_id: str | None = None     # the `interrupt.id` being answered; refused if the run has moved on
 
 
 def to_json(model_cls, obj) -> dict:
