@@ -3,10 +3,11 @@ and stubs every tool, so no provider is called and no tool code runs.
 
 Each scenario posts a message through the HTTP route and reads back what the thread shows."""
 
+import os
 import tempfile
 from pathlib import Path
 
-from agentprobe.sweep import sweep
+import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 
@@ -15,6 +16,14 @@ from openbot.main import create_app
 from openbot.runtime.providers import chat_model
 from tests import conftest
 from tests.conftest import build_test_services
+
+try:
+    from agentprobe.sweep import sweep
+except ModuleNotFoundError as e:
+    # A venv from before this dev dependency was added skips the sweep. CI must always run it.
+    if os.environ.get("CI") or e.name != "agentprobe":
+        raise
+    pytest.skip("needs agentprobe-toolkit: run `uv sync` in backend/", allow_module_level=True)
 
 
 def _settings(d: Path) -> Settings:
