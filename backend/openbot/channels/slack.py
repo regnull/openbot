@@ -51,8 +51,9 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openbot.channels.conversation import outgoing_text, receive_text
 from openbot.db.models import Actor, ExternalProfile, Thread
-from openbot.runtime.delivery import create_thread, post_message
+from openbot.runtime.delivery import create_thread
 from openbot.services import Services
 
 log = logging.getLogger(__name__)
@@ -264,8 +265,8 @@ async def process_slack_message(
     """Process an incoming Slack DM event.
 
     For commands, returns a response text to send immediately.
-    For regular messages, posts to the thread (triggering async bot processing)
-    and returns None -- the response will be delivered by SlackDeliveryListener.
+    For regular messages, posts to the thread (triggering async bot processing) or answers
+    the bot's open question; the response will be delivered by SlackDeliveryListener.
     """
     actor = await get_or_create_slack_actor(session, event.user_id)
 
@@ -277,20 +278,10 @@ async def process_slack_message(
     thread = await get_or_create_thread(services, session, event.channel_id, actor)
 
     try:
-        await post_message(
-            services,
-            session,
-            thread_id=thread.id,
-            sender=actor,
-            content=event.text,
-            to_handles=[],
-        )
+        return await receive_text(services, session, thread, actor, event.text)
     except Exception:
         log.exception("Failed to post Slack message to thread %s", thread.id)
         return "\u274c Error processing message"
-
-    # Return None -- the bot response will be delivered asynchronously
-    return None
 
 
 async def deliver_to_slack(services: Services, channel_id: str, text: str) -> bool:
@@ -499,19 +490,12 @@ class SlackDeliveryListener:
                 if event is None:
                     # Bus closed
                     break
-                if event.get("event") != "message.created":
-                    continue
                 await self._handle_event(event)
 
     async def _handle_event(self, event: dict) -> None:
         thread_id = event.get("thread_id")
-        data = event.get("data", {})
-        if not thread_id or not data:
-            return
-
-        # Only deliver messages from bots (not from the Slack user or system)
-        sender_kind = data.get("sender_kind")
-        if sender_kind != "bot":
+        text = outgoing_text(event)
+        if not thread_id or not text:
             return
 
         # Look up the thread to check for a Slack external_ref
@@ -524,11 +508,7 @@ class SlackDeliveryListener:
                 if channel_id is None:
                     return
 
-                content = data.get("content", "")
-                if not content:
-                    return
-
-                await deliver_to_slack(self._services, channel_id, content)
+                await deliver_to_slack(self._services, channel_id, text)
         except Exception:
             log.exception("Failed to deliver bot message to Slack DM (thread=%s)", thread_id)
 

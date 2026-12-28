@@ -40,8 +40,9 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openbot.channels.conversation import outgoing_text, receive_text
 from openbot.db.models import Actor, ExternalProfile, Thread
-from openbot.runtime.delivery import create_thread, post_message
+from openbot.runtime.delivery import create_thread
 from openbot.services import Services
 
 log = logging.getLogger(__name__)
@@ -236,8 +237,8 @@ async def process_telegram_message(
     """Process an incoming Telegram message.
 
     For commands, returns a response text to send immediately.
-    For regular messages, posts to the thread (triggering async bot processing)
-    and returns None -- the response will be delivered by TelegramDeliveryListener.
+    For regular messages, posts to the thread (triggering async bot processing) or answers
+    the bot's open question; the response will be delivered by TelegramDeliveryListener.
     """
     # Handle commands synchronously (they produce immediate responses)
     if update.is_command:
@@ -253,20 +254,10 @@ async def process_telegram_message(
     thread = await get_or_create_thread(services, session, update.chat_id, actor)
 
     try:
-        await post_message(
-            services,
-            session,
-            thread_id=thread.id,
-            sender=actor,
-            content=update.text,
-            to_handles=[],
-        )
+        return await receive_text(services, session, thread, actor, update.text)
     except Exception:
         log.exception("Failed to post Telegram message to thread %s", thread.id)
         return "\u274c Error processing message"
-
-    # Return None -- the bot response will be delivered asynchronously
-    return None
 
 
 async def deliver_to_telegram(services: Services, chat_id: int, text: str) -> bool:
@@ -469,19 +460,12 @@ class TelegramDeliveryListener:
                 if event is None:
                     # Bus closed
                     break
-                if event.get("event") != "message.created":
-                    continue
                 await self._handle_event(event)
 
     async def _handle_event(self, event: dict) -> None:
         thread_id = event.get("thread_id")
-        data = event.get("data", {})
-        if not thread_id or not data:
-            return
-
-        # Only deliver messages from bots (not from the Telegram user or system)
-        sender_kind = data.get("sender_kind")
-        if sender_kind != "bot":
+        text = outgoing_text(event)
+        if not thread_id or not text:
             return
 
         # Look up the thread to check for a Telegram external_ref
@@ -494,11 +478,6 @@ class TelegramDeliveryListener:
                 if chat_id is None:
                     return
 
-                # Deliver the bot's message to Telegram
-                content = data.get("content", "")
-                if not content:
-                    return
-
-                await deliver_to_telegram(self._services, chat_id, content)
+                await deliver_to_telegram(self._services, chat_id, text)
         except Exception:
             log.exception("Failed to deliver bot message to Telegram chat (thread=%s)", thread_id)
