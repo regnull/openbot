@@ -6,9 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openbot.api.deps import get_services, get_session
 from openbot.api.schemas import ResumeBody, RunDetail, RunEventOut, RunOut
-from openbot.db.models import InboxItem, Run, RunEvent
+from openbot.db.models import Run, RunEvent
 from openbot.runtime.actors import NotWaiting
-from openbot.runtime.delivery import ack_items, human_actor
+from openbot.runtime.delivery import answer_run, human_actor
 from openbot.services import Services
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -54,12 +54,8 @@ async def resume_run(run_id: str, body: ResumeBody, session: AsyncSession = Depe
         if not body.decisions or len(body.decisions) != n:
             raise HTTPException(422, f"decisions must have exactly {n} entries")
         value = {"decisions": [{"type": d} for d in body.decisions]}
-    questions = list((await session.execute(select(InboxItem).where(InboxItem.run_id == run_id, InboxItem.kind == "question",
-                                                                   InboxItem.status == "queued"))).scalars().all())
-    await ack_items(services, session, questions)
-    you = await human_actor(session)
     try:
-        await services.actors.enqueue_resume(run, value, you)
+        await answer_run(services, session, run, value, await human_actor(session))
     except NotWaiting:
         raise HTTPException(409, "already answered; the bot will continue when it is ready") from None
     await session.refresh(run)

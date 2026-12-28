@@ -353,6 +353,11 @@ async def deliver_question(services, run: Run, interrupt: dict) -> list[InboxIte
     async with services.session_factory() as session:
         parts = await _participants(session, run.thread_id)
         actors = {a.id: a for a in (await session.execute(select(Actor).where(Actor.id.in_([p.actor_id for p in parts])))).scalars()}
+        kinds = {a.kind for a in actors.values()}
+        if interrupt.get("kind") == "approval" and "external" in kinds and "human" not in kinds:
+            # Only the operator approves actions, and a chat with an outside person doesn't include them.
+            you = await human_actor(session)
+            actors[you.id] = you
         items = [InboxItem(actor_id=a.id, thread_id=run.thread_id, kind="question", run_id=run.id,
                            payload={"run_id": run.id, "bot_id": run.actor_id, "interrupt": interrupt})
                  for a in actors.values() if a.kind in ("human", "external")]
@@ -368,6 +373,15 @@ async def deliver_question(services, run: Run, interrupt: dict) -> list[InboxIte
     await _publish_items(services, items)
     await notify(services, items)
     return items
+
+
+async def answer_run(services, session: AsyncSession, run: Run, value, from_actor: Actor) -> None:
+    """Settle everyone's copy of the question a waiting run asked, and queue the answer for its bot.
+    Raises actors.NotWaiting if it was answered meanwhile."""
+    questions = list((await session.execute(select(InboxItem).where(InboxItem.run_id == run.id, InboxItem.kind == "question",
+                                                                   InboxItem.status == "queued"))).scalars().all())
+    await ack_items(services, session, questions)
+    await services.actors.enqueue_resume(run, value, from_actor)
 
 
 async def ack_items(services, session: AsyncSession, items: list[InboxItem]) -> None:

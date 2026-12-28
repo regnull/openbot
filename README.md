@@ -774,7 +774,9 @@ outbound delivery to external actors), Docker sandboxing for tools, chat platfor
 (Slack/Discord/etc.), and multi-node deployment. The actor system, the LangGraph store, and the
 tool registry are designed as the seams for adding these later.
 
-Telegram, Discord and Slack DM adapters ship today (see "Configuration"). Docker sandboxing for
+Telegram, Discord and Slack DM adapters ship today (see "Configuration"). When a bot asks a
+question in one of these chats, the person's next message is the answer; approvals are announced in the
+chat and given in the web or desktop app. Docker sandboxing for
 tools ([#145](https://github.com/regnull/openbot/issues/145)) remains open for contributors; group
 channels, threads-as-conversations, and approval cards on chat platforms are the natural next steps
 for the channel adapters.
