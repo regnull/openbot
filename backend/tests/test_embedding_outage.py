@@ -1,4 +1,5 @@
 """An embedding provider that is down must not stop messages, replies or scheduled messages."""
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -40,6 +41,22 @@ async def test_a_message_is_answered(client, services, thread):
     assert await outcome(client, services, thread) == (["go", "Done."], ["completed"])
 
 
+async def test_a_hanging_provider_does_not_delay_the_bot(client, services, thread, monkeypatch):
+    release = asyncio.Event()
+    async def hang(*args, **kwargs):
+        await release.wait()
+    monkeypatch.setattr(InMemoryStore, "aput", hang)
+    post = asyncio.create_task(client.post(f"/api/v1/threads/{thread['id']}/messages", json={"content": "go"}))
+    try:
+        async with asyncio.timeout(5):
+            while "Done." not in (await client.get(f"/api/v1/threads/{thread['id']}")).text:
+                await asyncio.sleep(0.02)
+        assert not post.done()
+    finally:
+        release.set()
+    assert (await post).status_code == 201
+
+
 async def test_a_scheduled_message_wakes_the_bot(client, services, thread):
     async with services.session_factory() as s:
         job = ScheduledMessage(thread_id=thread["id"], sender_actor_id=(await human_actor(s)).id, to_handles=["eng"],
@@ -48,7 +65,7 @@ async def test_a_scheduled_message_wakes_the_bot(client, services, thread):
         await s.commit()
     scheduler = Scheduler(services)
     await scheduler.run_due()
-    await scheduler.run_due()       # a failed first attempt is retried on the next sweep
+    await scheduler.run_due()       # if the first sweep fails, the retry must not mark it delivered with the bot asleep
     async with services.session_factory() as s:
         assert (await s.get(ScheduledMessage, job.id)).status == "delivered"
     assert await outcome(client, services, thread) == (["check CI", "Done."], ["completed"])
