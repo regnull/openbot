@@ -8,7 +8,7 @@ Prerequisites: Python 3.12+ with [uv](https://docs.astral.sh/uv/), Node 24+ with
 
 ```bash
 make setup   # backend deps, frontend deps, .env from template
-make test    # backend pytest + frontend tests/typecheck
+make test    # backend and launcher script pytest + frontend tests/typecheck
 make lint    # ruff, frontend lint, client-boundary check
 ```
 
