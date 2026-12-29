@@ -47,7 +47,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openbot.channels.conversation import outgoing_text, receive_text
+from openbot.channels.conversation import outgoing_text, receive_text, split_text
 from openbot.db.models import Actor, ExternalProfile, Thread
 from openbot.runtime.delivery import create_thread
 from openbot.services import Services
@@ -56,6 +56,7 @@ log = logging.getLogger(__name__)
 
 DISCORD_PREFIX = "discord:"
 DISCORD_THREAD_KIND = "chat"
+DISCORD_MAX_CHARS = 2000      # per message; a longer one is refused
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 # Gateway v10; intents value 1 << 12 (DIRECT_MESSAGES) is the only intent this
@@ -238,7 +239,7 @@ async def send_discord_message(services: Services, channel_id: str, text: str) -
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
                 url,
-                json={"content": text[:2000]},  # Discord's hard limit per message
+                json={"content": text},
                 headers={"Authorization": f"Bot {bot_token}"},
             )
             if response.status_code in (200, 201):
@@ -279,8 +280,10 @@ async def deliver_to_discord(services: Services, channel_id: str, text: str) -> 
     """Deliver a bot reply to Discord."""
     if not services.settings.discord_bot_token:
         return False
-    result = await send_discord_message(services, channel_id, text)
-    return result is not None
+    for part in split_text(text, DISCORD_MAX_CHARS):
+        if await send_discord_message(services, channel_id, part) is None:
+            return False
+    return True
 
 
 def _parse_channel_id_from_ref(external_ref: str | None) -> str | None:
@@ -488,12 +491,14 @@ class DiscordDeliveryListener:
 
     async def _handle_event(self, event: dict) -> None:
         thread_id = event.get("thread_id")
-        text = outgoing_text(event)
-        if not thread_id or not text:
+        if not thread_id:
             return
 
-        # Look up the thread to check for a Discord external_ref
         try:
+            text = outgoing_text(event)
+            if not text:
+                return
+            # Look up the thread to check for a Discord external_ref
             async with self._services.session_factory() as session:
                 thread = await session.get(Thread, thread_id)
                 if thread is None or not thread.external_ref:

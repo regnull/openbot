@@ -1,10 +1,12 @@
 """A bot that stops for a person in a Telegram, Slack or Discord chat: what is sent, and what a reply does."""
 import asyncio
+import json
 
+import httpx
 import pytest
 
 from openbot.channels import discord, slack, telegram
-from openbot.channels.conversation import STILL_WAITING
+from openbot.channels.conversation import STILL_WAITING, split_text
 from openbot.channels.discord import DiscordMessage
 from openbot.channels.slack import SlackEvent
 from openbot.channels.telegram import TelegramUpdate
@@ -86,3 +88,75 @@ async def test_an_approval_is_announced_but_only_given_in_the_app(client, servic
     assert (services.settings.workspace_root / "secret-plan").exists()
     assert sent[1:] == ["Written.", "You're welcome."]       # the message sent meanwhile is read afterwards
     assert (await client.get("/api/v1/inbox")).json() == []
+
+
+async def test_the_older_of_two_open_questions_is_answered_first(client, services, scripts, chat):
+    say, _ = chat
+    ask = ai(tool_calls=[call("ask_human", question="Which city?")])
+    scripts["chief_of_staff"], scripts["helper"] = [ask, ai("Booked.")], [ask, ai("Booked.")]
+    await client.post("/api/v1/bots", json=BOT)
+    await client.post("/api/v1/bots", json={**BOT, "handle": "helper", "name": "Helper"})
+    await say("@chief_of_staff @helper book a hotel")
+    older, newer = sorted((await client.get("/api/v1/runs")).json(), key=lambda run: run["created_at"])
+    await say("Paris")
+    status = {run["id"]: run["status"] for run in (await client.get("/api/v1/runs")).json()}
+    assert (status[older["id"]], status[newer["id"]]) == ("completed", "waiting_human")
+
+
+async def test_a_question_that_could_not_be_sent_can_still_be_answered(client, scripts, chat, monkeypatch):
+    say, sent = chat
+
+    async def fail(*_):
+        raise RuntimeError("no network")
+
+    scripts["chief_of_staff"] = [ai(tool_calls=[call("ask_human", question="Which city?")]), ai("Booked.")]
+    await client.post("/api/v1/bots", json=BOT)
+    with monkeypatch.context() as broken:
+        for module, name in ((telegram, "telegram"), (slack, "slack"), (discord, "discord")):
+            broken.setattr(module, f"deliver_to_{name}", fail)
+        await say("book a hotel")
+    await say("Paris")
+    assert sent == ["Booked."]
+
+
+async def test_a_malformed_event_does_not_stop_later_messages(client, services, scripts, chat):
+    say, sent = chat
+    scripts["chief_of_staff"] = [ai("Hello.")]
+    await client.post("/api/v1/bots", json=BOT)
+    await services.bus.publish("run.updated", thread_id="t", data={
+        "status": "waiting_human", "interrupt": {"kind": "approval", "actions": [{"name": None}]}})
+    await say("hi")
+    assert sent == ["Hello."]
+
+
+@pytest.mark.parametrize("module, field, limit", [(telegram, "text", 4096), (discord, "content", 2000)])
+async def test_a_long_reply_arrives_whole_in_several_messages(services, monkeypatch, module, field, limit):
+    received: list[str] = []
+
+    def chat_app(request):
+        text = json.loads(request.content)[field]
+        if len(text) > limit:
+            return httpx.Response(400)
+        received.append(text)
+        return httpx.Response(200, json={"ok": True})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(chat_app), **kw))
+    services.settings.telegram_bot_token = services.settings.discord_bot_token = "token"
+    deliver = telegram.deliver_to_telegram if module is telegram else discord.deliver_to_discord
+    reply = "\n".join(f"line {n}: some words" for n in range(500))
+    assert await deliver(services, "7", reply)
+    assert len(received) > 1 and "\n".join(received) == reply
+
+
+@pytest.mark.parametrize("text, parts", [
+    ("short", ["short"]),
+    ("12345", ["12345"]),
+    ("12345\n678", ["12345", "678"]),           # the break right after a full message
+    ("a b\nc d", ["a b", "c d"]),               # a line break before a space
+    ("ab cd ef", ["ab cd", "ef"]),
+    ("1234567", ["12345", "67"]),               # nowhere to break
+    ("ab\n\n\n\n\n\n\n\ncd", ["ab\n\n\n", "cd"]),       # no blank message in between
+])
+def test_split_text(text, parts):
+    assert split_text(text, 5) == parts
