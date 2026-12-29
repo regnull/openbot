@@ -239,6 +239,9 @@ class BotActor(_Worker):
                     await session.commit()
                 for i in rows:
                     await s.bus.publish("inbox.updated", i.thread_id, to_json(InboxItemOut, i))
+                if status == "cancelled":
+                    # Stopped before the runner got to where it ends a cancelled run itself.
+                    await self.system.cancel_run(batch.run_id)
             except Exception:
                 # Best-effort: bookkeeping must never abort the drain or mask the run's own error.
                 # Items left "processing" are requeued by recovery on the next start().
@@ -504,7 +507,7 @@ class ActorSystem:
                 return True
         async with self.s.session_factory() as session:
             run = await session.get(Run, run_id)
-            if run is None or run.status not in ("queued", "waiting_human"):
+            if run is None or run.status not in OPEN_RUN_STATUSES:
                 return False
             was = run.status
             run.status, run.finished_at = "cancelled", utcnow()

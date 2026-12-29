@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from sqlalchemy import select
@@ -201,6 +202,32 @@ async def test_cancel_before_any_output_posts_nothing_for_the_bot(settings):
     services, t = await setup(settings, {})
     run = await cancel_mid_stream(services, t, [])
     assert await bot_messages(services, run.id) == []
+    await services.actors.stop()
+
+
+@pytest.mark.parametrize("step, status", [("_set_status", "queued"), ("_next_seq", "running")])
+async def test_cancel_while_the_run_is_starting(settings, monkeypatch, step, status):
+    services, t = await setup(settings, {"eng": [ai("hello again")]})
+    reached = asyncio.Event()
+
+    async def hang(*args, **kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as starting:
+        starting.setattr(services.runner, step, hang)
+        await post(services, t, "go")
+        await asyncio.wait_for(reached.wait(), 5)
+        [run] = await runs(services)
+        assert run.status == status and await services.actors.cancel_run(run.id) is True
+        await services.actors.wait_idle()
+    [run] = await runs(services)
+    assert run.status == "cancelled" and run.finished_at is not None
+    assert [i.status for i in await items(services, "message") if i.run_id == run.id] == ["cancelled"]
+
+    await post(services, t, "are you there?")       # the bot is free again
+    await services.actors.wait_idle()
+    assert [r.status for r in await runs(services)] == ["cancelled", "completed"]
     await services.actors.stop()
 
 
