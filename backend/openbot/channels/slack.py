@@ -494,12 +494,14 @@ class SlackDeliveryListener:
 
     async def _handle_event(self, event: dict) -> None:
         thread_id = event.get("thread_id")
-        text = outgoing_text(event)
-        if not thread_id or not text:
+        if not thread_id:
             return
 
-        # Look up the thread to check for a Slack external_ref
         try:
+            text = outgoing_text(event)
+            if not text:
+                return
+            # Look up the thread to check for a Slack external_ref
             async with self._services.session_factory() as session:
                 thread = await session.get(Thread, thread_id)
                 if thread is None or not thread.external_ref:

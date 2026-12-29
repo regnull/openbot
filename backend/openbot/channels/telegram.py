@@ -40,7 +40,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openbot.channels.conversation import outgoing_text, receive_text
+from openbot.channels.conversation import outgoing_text, receive_text, split_text
 from openbot.db.models import Actor, ExternalProfile, Thread
 from openbot.runtime.delivery import create_thread
 from openbot.services import Services
@@ -49,6 +49,7 @@ log = logging.getLogger(__name__)
 
 TELEGRAM_PREFIX = "telegram:"
 TELEGRAM_THREAD_KIND = "chat"
+TELEGRAM_MAX_CHARS = 4096     # per message; a longer one is refused
 
 
 @dataclass
@@ -265,8 +266,10 @@ async def deliver_to_telegram(services: Services, chat_id: int, text: str) -> bo
     bot_token = services.settings.telegram_bot_token
     if not bot_token:
         return False
-    result = await send_telegram_message(bot_token, chat_id, text)
-    return result is not None
+    for part in split_text(text, TELEGRAM_MAX_CHARS):
+        if await send_telegram_message(bot_token, chat_id, part) is None:
+            return False
+    return True
 
 
 async def get_thread_for_telegram_chat(
@@ -464,12 +467,14 @@ class TelegramDeliveryListener:
 
     async def _handle_event(self, event: dict) -> None:
         thread_id = event.get("thread_id")
-        text = outgoing_text(event)
-        if not thread_id or not text:
+        if not thread_id:
             return
 
-        # Look up the thread to check for a Telegram external_ref
         try:
+            text = outgoing_text(event)
+            if not text:
+                return
+            # Look up the thread to check for a Telegram external_ref
             async with self._services.session_factory() as session:
                 thread = await session.get(Thread, thread_id)
                 if thread is None or not thread.external_ref:

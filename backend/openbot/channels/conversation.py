@@ -30,6 +30,16 @@ def outgoing_text(event: dict) -> str | None:
     return f"I need approval to use {tools} before I can continue. It has to be given in the OpenBot app."
 
 
+def split_text(text: str, limit: int) -> list[str]:
+    """Split a reply into messages of at most `limit` characters, at a line break or else a space if there is one."""
+    parts = []
+    while len(text) > limit:
+        cut = max(text.rfind("\n", 1, limit + 1), 0) or max(text.rfind(" ", 1, limit + 1), 0)
+        parts.append(text[:cut or limit])
+        text = text[cut + 1 if cut else limit:]
+    return [part for part in [*parts, text] if part.strip()]    # the chat apps refuse a blank message
+
+
 async def receive_text(services: Services, session: AsyncSession, thread: Thread, sender: Actor, text: str) -> str | None:
     """Take a chat message as the answer to the thread's oldest open question, or post it if there is
     none. Returns text to send back right away, if any."""
