@@ -36,6 +36,32 @@ async def test_run_lifecycle_via_api(client, services):
     assert (await client.post(f"/api/v1/runs/{run['id']}/cancel")).status_code == 409
 
 
+class TestTwoQuestionsInOneTurn:
+    @pytest.fixture
+    def scripts(self):
+        return {"eng": [ai(tool_calls=[call("ask_human", "a", question="Which branch?"),
+                                       call("ask_human", "b", question="Which label?")]), ai("Done.")]}
+
+    async def test_they_are_asked_one_after_the_other(self, client, services):
+        await client.post("/api/v1/bots", json=BOT)
+        t = (await client.post("/api/v1/threads", json={"handles": ["eng"]})).json()
+        await client.post(f"/api/v1/threads/{t['id']}/messages", json={"content": "go"})
+        await services.actors.wait_idle()
+        url = f"/api/v1/runs/{(await client.get('/api/v1/runs')).json()[0]['id']}"
+        answers = {"Which branch?": "main", "Which label?": "bug"}
+        while answers:      # either can come first
+            run = (await client.get(url)).json()
+            assert run["status"] == "waiting_human", run["error"]
+            answer = answers.pop(run["interrupt"]["question"])
+            assert (await client.post(f"{url}/resume", json={"answer": answer})).status_code == 200
+            await services.actors.wait_idle()
+        run = (await client.get(url)).json()
+        assert run["status"] == "completed"
+        assert [e["type"] for e in run["events"] if e["type"] in ("interrupt", "resumed")] == ["interrupt", "resumed"] * 2
+        results = {e["payload"]["tool_call_id"]: e["payload"]["content"] for e in run["events"] if e["type"] == "tool_result"}
+        assert results == {"a": "Human answered: main", "b": "Human answered: bug"}
+
+
 class TestAnswerOnce:
     @pytest.fixture
     def scripts(self):

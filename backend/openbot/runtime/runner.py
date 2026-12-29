@@ -1000,6 +1000,8 @@ class Runner:
                 continue
             for source, update in data.items():
                 if source == "__interrupt__":
+                    if interrupt is not None:
+                        continue    # another question of the same turn: it comes back once this one is answered
                     # The id ties an answer to this pause, so it cannot answer the run's next one.
                     interrupt = {**normalize_interrupt(update[0].value), "id": update[0].id}
                     seq = await self._record(run, seq, "interrupt", interrupt)
@@ -1157,6 +1159,8 @@ class Runner:
             seq = await self._record(
                 run, seq, "resumed", {"value": getattr(resume, "resume", None)}
             )
+            if (run.interrupt or {}).get("id"):     # a turn can ask several questions: say which one this answers
+                resume = Command(resume={run.interrupt["id"]: resume.resume})
         # Pin the id of the trace's root run instead of reading one back afterwards: under LangGraph's
         # streaming the runs collect_runs() hands back each look like roots in memory (their parent is
         # only established server-side from dotted_order), so the first one is a nested ChatOpenAI call
