@@ -52,6 +52,9 @@ rm -rf "$OUT"
 
 (
   cd "$WORK/openbot/frontend"
+  # Keep the builds unsigned: electron-builder otherwise signs with any certificate it finds in the
+  # keychain, which puts the releaser's name in a public download.
+  export CSC_IDENTITY_AUTO_DISCOVERY=false
   pnpm install --frozen-lockfile
   pnpm build
   builder=(pnpm exec electron-builder --config ../electron-builder.yml --publish never

@@ -3,6 +3,11 @@ productName: OpenBot
 copyright: "Copyright © OpenBot"
 directories:
   output: release
+# The default toolsets ship Intel-only mksquashfs and makensis binaries for macOS, which fail with
+# "spawn Unknown system error -86" on Apple Silicon without Rosetta. These have native arm64 builds.
+toolsets:
+  appimage: "1.0.3"
+  nsis: "1.2.1"
 files:
   - electron/**/*
   - dist/**/*
