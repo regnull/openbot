@@ -32,6 +32,7 @@ from openbot.runtime.delivery import (
     DEFAULT_BOT_HANDLE,
     ack_items,
     actor_by_handle,
+    add_participant,
     create_thread,
     human_actor,
 )
@@ -156,10 +157,7 @@ async def update_thread(thread_id: str, body: ThreadUpdate, session: AsyncSessio
     if bot.kind != "bot":
         raise HTTPException(422, f"default bot must be a bot: {body.default_bot_handle}")
     thread.default_bot_actor_id = bot.id
-    existing = (await session.execute(select(ThreadParticipant).where(
-        ThreadParticipant.thread_id == thread_id, ThreadParticipant.actor_id == bot.id))).scalar_one_or_none()
-    if existing is None:
-        session.add(ThreadParticipant(thread_id=thread_id, actor_id=bot.id))
+    await add_participant(session, thread_id, bot.id)
     await session.commit()
     parts = await participants_for(session, [thread_id])
     return await thread_out(session, thread, parts[thread_id], bot.handle)

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openbot.api.schemas import InboxItemOut, MessageOut, to_json
@@ -83,6 +84,14 @@ async def _actors_by_handle(session: AsyncSession) -> dict[str, Actor]:
 
 async def _participants(session: AsyncSession, thread_id: str) -> list[ThreadParticipant]:
     return list((await session.execute(select(ThreadParticipant).where(ThreadParticipant.thread_id == thread_id))).scalars().all())
+
+
+async def add_participant(session: AsyncSession, thread_id: str, actor_id: str) -> None:
+    """Add an actor to a thread unless it is in it. Two bots can bring in the same one at the same moment,
+    and the unique constraint would otherwise fail the later bot's whole reply."""
+    dialect = postgresql if session.get_bind().dialect.name == "postgresql" else sqlite
+    await session.execute(dialect.insert(ThreadParticipant).values(thread_id=thread_id, actor_id=actor_id)
+                          .on_conflict_do_nothing(index_elements=["thread_id", "actor_id"]))
 
 
 async def has_active_scheduled_work(session: AsyncSession, thread_id: str) -> bool:
@@ -259,7 +268,7 @@ async def post_message(services, session: AsyncSession, *, thread_id: str, sende
     # Message.mentions and shown in the message text), only the wake-up is deferred.
     for bot in targets:
         if bot.id not in part_ids:
-            session.add(ThreadParticipant(thread_id=thread_id, actor_id=bot.id))
+            await add_participant(session, thread_id, bot.id)
             part_ids.append(bot.id)
     messages = [msg]
     if held:

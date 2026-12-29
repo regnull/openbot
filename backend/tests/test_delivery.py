@@ -1,8 +1,11 @@
+import asyncio
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
 from openbot.db.models import InboxItem, Message, Thread, ThreadParticipant
+from openbot.runtime import delivery
 from openbot.runtime.delivery import create_thread, human_actor, post_message
 from tests.factories import bot_actor, external_actor
 
@@ -186,3 +189,29 @@ async def test_bot_handoff_wakes_only_the_first_mentioned_bot(services):
         assert set(res.message.mentions) == {eng.id, qa.id}
     assert len(await items(services, eng.id)) == 2
     assert await items(services, qa.id) == []
+
+
+async def test_two_bots_can_bring_in_the_same_bot_at_the_same_moment(services, monkeypatch):
+    async with services.session_factory() as s:
+        eng, qa, rev = bot_actor("eng"), bot_actor("qa"), bot_actor("rev")
+        s.add_all([eng, qa, rev])
+        await s.commit()
+        t = await create_thread(services, s, title="t", handles=["eng", "qa"], created_by=await human_actor(s))
+    read, both_read = delivery._participants, asyncio.Barrier(2)
+
+    async def read_together(session, thread_id):
+        found = await read(session, thread_id)
+        await asyncio.wait_for(both_read.wait(), 5)     # neither has added @rev yet
+        return found
+
+    async def reply(bot, content):
+        async with services.session_factory() as s:
+            return await post_message(services, s, thread_id=t.id, sender=bot, content=content, hop=1)
+
+    monkeypatch.setattr(delivery, "_participants", read_together)
+    results = await asyncio.gather(reply(eng, "@rev check the code"), reply(qa, "@rev check the tests"))
+    assert [[b.handle for b in r.addressed] for r in results] == [["rev"], ["rev"]]
+    async with services.session_factory() as s:
+        joined = (await s.execute(select(ThreadParticipant).where(ThreadParticipant.actor_id == rev.id))).scalars().all()
+        mail = (await s.execute(select(InboxItem).where(InboxItem.actor_id == rev.id))).scalars().all()
+    assert len(joined) == 1 and len(mail) == 2

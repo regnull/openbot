@@ -21,11 +21,10 @@ from openbot.db.models import (
     Run,
     ScheduledMessage,
     Thread,
-    ThreadParticipant,
     utcnow,
 )
 from openbot.runtime import activity
-from openbot.runtime.delivery import post_message
+from openbot.runtime.delivery import add_participant, post_message
 from openbot.runtime.waiters import publish_waiters, refresh_waiters_at_start
 
 log = logging.getLogger(__name__)
@@ -278,8 +277,6 @@ class BotActor(_Worker):
                 if not by_target:
                     return
                 bots_by_handle = {a.handle: a for a in (await session.execute(select(Actor).where(Actor.kind == "bot"))).scalars()}
-                part_ids = {p.actor_id for p in (await session.execute(
-                    select(ThreadParticipant).where(ThreadParticipant.thread_id == thread_id))).scalars()}
                 released: list[InboxItem] = []
                 for handle, hm in by_target.items():
                     target = bots_by_handle.get(handle)
@@ -292,9 +289,7 @@ class BotActor(_Worker):
                         .limit(1))).first()
                     if covered is not None:
                         continue        # a later reply already reached it for real, or this hold was already delivered
-                    if target.id not in part_ids:
-                        session.add(ThreadParticipant(thread_id=thread_id, actor_id=target.id))
-                        part_ids.add(target.id)
+                    await add_participant(session, thread_id, target.id)
                     item = InboxItem(actor_id=target.id, thread_id=thread_id, kind="message", message_id=hm.id)
                     session.add(item)
                     released.append(item)
