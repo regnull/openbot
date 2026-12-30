@@ -160,3 +160,29 @@ async def test_a_long_reply_arrives_whole_in_several_messages(services, monkeypa
 ])
 def test_split_text(text, parts):
     assert split_text(text, 5) == parts
+
+
+@pytest.mark.parametrize("name, field, limit", [
+    ("telegram", "text", httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 0.01}})),
+    ("discord", "content", httpx.Response(429, headers={"Retry-After": "0.01"}, json={"retry_after": 0.01})),
+    ("slack", "text", httpx.Response(429, headers={"Retry-After": "0.01"}, json={"ok": False, "error": "ratelimited"})),
+])
+async def test_a_reply_refused_for_sending_too_fast_is_sent_again(services, monkeypatch, name, field, limit):
+    received: list[str] = []
+    calls = 0
+
+    def chat_app(request):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return limit
+        received.append(json.loads(request.content)[field])
+        return httpx.Response(200, json={"ok": True})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(chat_app), **kw))
+    services.settings.telegram_bot_token = services.settings.discord_bot_token = services.settings.slack_bot_token = "token"
+    deliver = getattr({"telegram": telegram, "discord": discord, "slack": slack}[name], f"deliver_to_{name}")
+    for text in ("one", "two", "three"):
+        assert await deliver(services, "7", text)
+    assert received == ["one", "two", "three"]

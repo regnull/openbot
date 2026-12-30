@@ -43,11 +43,10 @@ import logging
 import re
 from dataclasses import dataclass
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openbot.channels.conversation import outgoing_text, receive_text, split_text
+from openbot.channels.conversation import outgoing_text, post_to_chat, receive_text, split_text
 from openbot.db.models import Actor, ExternalProfile, Thread
 from openbot.runtime.delivery import create_thread
 from openbot.services import Services
@@ -236,16 +235,15 @@ async def send_discord_message(services: Services, channel_id: str, text: str) -
 
     url = f"{DISCORD_API_BASE}/channels/{channel_id}/messages"
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                url,
-                json={"content": text},
-                headers={"Authorization": f"Bot {bot_token}"},
-            )
-            if response.status_code in (200, 201):
-                return response.json()
-            log.error("Discord API error: %s - %s", response.status_code, response.text)
-            return None
+        response = await post_to_chat(
+            url,
+            json={"content": text},
+            headers={"Authorization": f"Bot {bot_token}"},
+        )
+        if response.status_code in (200, 201):
+            return response.json()
+        log.error("Discord API error: %s - %s", response.status_code, response.text)
+        return None
     except Exception:
         log.exception("Failed to send Discord message")
         return None

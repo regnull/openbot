@@ -40,7 +40,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openbot.channels.conversation import outgoing_text, receive_text, split_text
+from openbot.channels.conversation import outgoing_text, post_to_chat, receive_text, split_text
 from openbot.db.models import Actor, ExternalProfile, Thread
 from openbot.runtime.delivery import create_thread
 from openbot.services import Services
@@ -221,12 +221,11 @@ async def send_telegram_message(bot_token: str, chat_id: int, text: str) -> dict
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(url, json={"chat_id": chat_id, "text": text})
-            if response.status_code == 200:
-                return response.json()
-            log.error("Telegram API error: %s - %s", response.status_code, response.text)
-            return None
+        response = await post_to_chat(url, json={"chat_id": chat_id, "text": text})
+        if response.status_code == 200:
+            return response.json()
+        log.error("Telegram API error: %s - %s", response.status_code, response.text)
+        return None
     except Exception:
         log.exception("Failed to send Telegram message")
         return None
