@@ -299,3 +299,10 @@ async def test_a_null_field_is_refused_and_not_saved(client, field):
     # A null tool list used to be saved, and every request that lists the bots failed from then on.
     listed = await client.get("/api/v1/bots")
     assert listed.status_code == 200 and listed.json()[0][field] == bot[field]
+
+
+async def test_a_disabled_bots_inbox_refuses_posts(client):
+    bot = (await client.post("/api/v1/bots", json={**BOT, "enabled": False})).json()
+    r = await client.post(f"/api/v1/bots/{bot['id']}/inbox", json={"content": "hello"})
+    assert (r.status_code, r.json()["detail"]) == (409, "bot is disabled")
+    assert (await client.get(f"/api/v1/bots/{bot['id']}/inbox")).json() == []
