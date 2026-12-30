@@ -102,6 +102,10 @@ _STABLE_SYSTEM_PROMPT_TEMPLATE = Template(STABLE_SYSTEM_PROMPT_FILE.read_text(en
 _DYNAMIC_SYSTEM_PROMPT_TEMPLATE = Template(DYNAMIC_SYSTEM_PROMPT_FILE.read_text(encoding="utf-8"))
 
 
+# Marks a trigger that arrived while the bot was working on its previous reply (see build_history).
+STALE_TRIGGER = " (new, arrived before your last reply; it may already be handled)"
+
+
 def build_history(
     messages: list[Message],
     actor_id: str,
@@ -155,7 +159,7 @@ def build_history(
         if m.id in trigger_ids:
             stale = last_own is not None and (m.created_at, m.id) < last_own
             tag = (
-                " (new, arrived before your last reply; it may already be handled)"
+                STALE_TRIGGER
                 if stale
                 else " (new)"
             )
