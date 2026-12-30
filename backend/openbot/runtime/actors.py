@@ -283,7 +283,7 @@ class BotActor(_Worker):
                 released: list[InboxItem] = []
                 for handle, hm in by_target.items():
                     target = bots_by_handle.get(handle)
-                    if target is None:
+                    if target is None or not target.enabled:
                         continue
                     covered = (await session.execute(
                         select(InboxItem.id).join(Message, Message.id == InboxItem.message_id)
