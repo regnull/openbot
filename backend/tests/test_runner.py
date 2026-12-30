@@ -1,5 +1,7 @@
+import asyncio
 import sys
 
+import pytest
 from langgraph.types import Command
 from sqlalchemy import select
 
@@ -508,3 +510,34 @@ async def test_an_approved_tool_call_is_counted_and_reported_once(settings):
     assert (row.status, row.model_calls, row.total_tokens) == ("completed", 2, 220)
     assert [e.type for e in await events(services, run.id)].count("tool_call") == 1
     assert (await messages(services, thread.id))[-1].content == f"{report}\n\ndone"
+
+
+@pytest.mark.parametrize("text", ["Saving it now.", ""])
+async def test_a_run_cancelled_after_an_approved_tool_keeps_what_it_had(settings, text):
+    settings.workspace_root.mkdir(parents=True, exist_ok=True)
+    services, _bot, thread, run = await make(
+        settings,
+        {"eng": [ai(text, tool_calls=[call("write_file", path="f", content="ok")]), ai("done")]},
+        tool_names=["write_file"],
+        approval_tools=["write_file"],
+    )
+    await services.runner.execute(run.id)
+    record, ran = services.runner._record, asyncio.Event()
+
+    async def stop_after_the_tool(r, seq, type_, payload):
+        seq = await record(r, seq, type_, payload)
+        if type_ == "tool_result":
+            ran.set()
+            await asyncio.Event().wait()
+        return seq
+
+    services.runner._record = stop_after_the_tool
+    resumed = asyncio.create_task(
+        services.runner.execute(run.id, resume=Command(resume={"decisions": [{"type": "approve"}]}))
+    )
+    await asyncio.wait_for(ran.wait(), 5)
+    resumed.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await resumed
+    kept = [(m.content, m.meta) for m in await messages(services, thread.id) if m.run_id == run.id]
+    assert kept == [(text, {"interrupted": True})]
