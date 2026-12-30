@@ -87,6 +87,19 @@ async def test_cron_active_is_scoped_per_thread(client, services):
     assert (await _listed(client, b["id"]))["cron_active"] is False
 
 
+async def test_waiting_is_scoped_per_thread(client, services):
+    """Queued mail in one thread must not mark another thread waiting.
+
+    The list endpoint computes `waiting` in bulk, so this pins that the result is intersected with
+    each thread's own id rather than collapsed into one flag for the whole page.
+    """
+    a = await _thread_with_bot(client, handle="enga")
+    b = await _thread_with_bot(client, handle="engb")
+    await client.post(f"/api/v1/threads/{a['id']}/messages", json={"content": "@enga please"})
+    assert (await _listed(client, a["id"]))["waiting"] is True
+    assert (await _listed(client, b["id"]))["waiting"] is False
+
+
 async def test_signals_are_independent(client, services):
     """A thread can be waiting and cron active at once; the dot's precedence is a UI concern, but the
     server must report both honestly rather than collapsing them."""
@@ -98,11 +111,19 @@ async def test_signals_are_independent(client, services):
 
 
 async def test_thread_detail_also_carries_the_new_signals(client, services):
-    """GET /threads/{id} shares ThreadOut, so a freshly opened thread page sees the same flags."""
+    """GET /threads/{id} shares ThreadOut, so a freshly opened thread page sees the same flags.
+
+    Both flags are asserted in the True direction: a `waiting` that is merely defaulted to False would
+    satisfy a False-only assertion while the detail page silently disagreed with the list.
+    """
     t = await _thread_with_bot(client)
+    await client.post(f"/api/v1/threads/{t['id']}/messages", json={"content": "@eng please"})
     await _schedule(services, t["id"], "pending")
     detail = (await client.get(f"/api/v1/threads/{t['id']}")).json()
-    assert detail["cron_active"] is True and detail["waiting"] is False
+    listed = await _listed(client, t["id"])
+    assert detail["cron_active"] is True
+    assert detail["waiting"] is True
+    assert detail["waiting"] == listed["waiting"] and detail["cron_active"] == listed["cron_active"]
 
 
 async def test_waiting_ignores_non_bot_mail(client, services):
