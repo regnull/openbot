@@ -121,10 +121,12 @@ def build_history(
     last_own = (own[-1].created_at, own[-1].id) if own else None
     picked: list[Message] = []
     used = 0
+    full = False
     for m in reversed(ordered):
         cost = estimate_tokens(m.content)
-        if picked and (len(picked) >= max_messages or used + cost > token_budget):
-            break
+        full = full or bool(picked and (len(picked) >= max_messages or used + cost > token_budget))
+        if full and m.id not in trigger_ids:    # what the run has to answer is always shown
+            continue
         picked.append(m)
         used += cost
     out: list[BaseMessage] = []
