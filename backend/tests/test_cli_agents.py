@@ -1025,3 +1025,13 @@ def test_opencode_an_error_event_fails_even_a_zero_exit():
             "error": {"name": "UnknownError", "data": {"message": "unknown provider for model X"}}})
     with pytest.raises(base.CliAgentError, match="unknown provider for model X"):
         p.finish(exit_code=0, stderr="", resumed=False, baseline=None)
+
+
+async def test_a_turn_without_text_says_so_in_the_thread(settings, fake):
+    home, exe = fake
+    settings.claude_code_path = str(exe)
+    script(home, {"lines": [init_line(), result_line("")]})
+    services, _eng, t, run = await make(settings)
+    await services.runner.execute(run.id)
+    assert (await get(services, Run, run.id)).status == "completed"
+    assert "returned an empty reply" in (await thread_messages(services, t.id))[-1].content
