@@ -44,8 +44,10 @@ async def _kill_group(proc: asyncio.subprocess.Process, job=None) -> None:
         await proc.wait()
         return
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except ProcessLookupError:
+        # The shell leads its group (start_new_session). Its pid can't be looked up once the shell has
+        # exited, but what it left running in the background is still in the group.
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
         pass
     await proc.wait()
 

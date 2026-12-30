@@ -664,3 +664,13 @@ async def test_edit_file_decodes_escapes_next_to_text_beyond_ascii(tmp_path):
     out = await edit_file.ainvoke({"path": "notes.py", "old_string": r"a\tcafé €", "new_string": "b", "runtime": rt(tmp_path)})
     assert "escape-normalized" in out
     assert (tmp_path / "notes.py").read_text(encoding="utf-8") == "b\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends the job object")
+async def test_run_shell_timeout_kills_what_an_exited_shell_left_running(tmp_path):
+    """`cmd &` lets the shell exit while cmd keeps its output open: the timeout found no shell to look the
+    group up by, and left cmd running."""
+    out = await run_shell.ainvoke({"command": "(sleep 2; touch late) &", "timeout": 1, "runtime": rt(tmp_path)})
+    assert "timed out" in out
+    await asyncio.sleep(1.5)
+    assert not (tmp_path / "late").exists()
