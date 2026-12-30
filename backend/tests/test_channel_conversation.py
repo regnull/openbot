@@ -120,6 +120,15 @@ async def test_a_question_that_could_not_be_sent_can_still_be_answered(client, s
     assert sent == ["Booked."]
 
 
+async def test_a_failed_run_is_not_met_with_silence(client, scripts, chat):
+    say, sent = chat
+    scripts["chief_of_staff"] = [RuntimeError("secret detail")]
+    await client.post("/api/v1/bots", json=BOT)
+    await say("book a hotel")
+    assert len(sent) == 1 and "secret detail" not in sent[0]
+
+
+
 async def test_a_malformed_event_does_not_stop_later_messages(client, services, scripts, chat):
     say, sent = chat
     scripts["chief_of_staff"] = [ai("Hello.")]

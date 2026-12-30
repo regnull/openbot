@@ -19,15 +19,18 @@ from openbot.services import Services
 # The bus events a chat can send something for (see outgoing_text).
 CHAT_EVENTS = frozenset({"message.created", "run.updated"})
 STILL_WAITING = "I'm still waiting for an approval in the OpenBot app. I'll read your message after that."
+RUN_FAILED = "Something went wrong and I couldn't finish. Send a message to try again."
 RATE_LIMIT_TRIES = 5
 RATE_LIMIT_MAX_WAIT = 60.0      # seconds; replies to every chat wait in the same line
 
 
 def outgoing_text(event: dict) -> str | None:
-    """The text a bus event sends to the chat: a bot's message, or what it just stopped to ask."""
+    """The text a bus event sends to the chat: a bot's message, what it just stopped to ask, or that it failed."""
     data = event.get("data") or {}
     if event.get("event") == "message.created":
         return data.get("content") if data.get("sender_kind") == "bot" else None
+    if event.get("event") == "run.updated" and data.get("status") == "failed":
+        return RUN_FAILED       # not the error: the person in the chat may not be the operator
     interrupt = data.get("interrupt") or {}
     if event.get("event") != "run.updated" or data.get("status") != "waiting_human" or interrupt.get("answered"):
         return None
