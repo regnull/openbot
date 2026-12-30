@@ -20,6 +20,8 @@ STILL_WAITING = "I'm still waiting for an approval in the OpenBot app. I'll read
 RATE_LIMIT_TRIES = 5
 RATE_LIMIT_MAX_WAIT = 60.0      # seconds; replies to every chat wait in the same line
 
+OUTGOING_EVENTS = frozenset({"message.created", "run.updated"})     # the ones outgoing_text reads
+
 
 def outgoing_text(event: dict) -> str | None:
     """The text a bus event sends to the chat: a bot's message, or what it just stopped to ask."""

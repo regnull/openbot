@@ -9,7 +9,7 @@ CLOSED = None   # sentinel a subscriber receives when the bus shuts down
 
 class EventBus:
     def __init__(self, maxsize: int = 1000) -> None:
-        self._subs: dict[asyncio.Queue, str | None] = {}
+        self._subs: dict[asyncio.Queue, tuple[str | None, frozenset[str] | None]] = {}
         self._maxsize = maxsize
         self.closed = False
 
@@ -28,8 +28,8 @@ class EventBus:
 
     async def publish(self, event: str, thread_id: str | None, data: dict) -> None:
         item = {"event": event, "thread_id": thread_id, "data": data}
-        for q, filt in list(self._subs.items()):
-            if filt is not None and filt != thread_id:
+        for q, (filt, events) in list(self._subs.items()):
+            if (filt is not None and filt != thread_id) or (events is not None and event not in events):
                 continue
             if q.full():
                 self._drop_oldest(q)
@@ -53,9 +53,10 @@ class EventBus:
             pass
 
     @asynccontextmanager
-    async def subscribe(self, thread_id: str | None) -> AsyncIterator[asyncio.Queue]:
+    async def subscribe(self, thread_id: str | None, events: frozenset[str] | None = None) -> AsyncIterator[asyncio.Queue]:
+        """Events of one thread, or of all. A slow reader names the `events` it needs, or the rest push them out."""
         q: asyncio.Queue = asyncio.Queue(maxsize=self._maxsize)
-        self._subs[q] = thread_id
+        self._subs[q] = (thread_id, events)
         if self.closed:
             self._offer(q, CLOSED)
         try:

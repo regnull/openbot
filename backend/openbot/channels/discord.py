@@ -46,7 +46,13 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openbot.channels.conversation import outgoing_text, post_to_chat, receive_text, split_text
+from openbot.channels.conversation import (
+    OUTGOING_EVENTS,
+    outgoing_text,
+    post_to_chat,
+    receive_text,
+    split_text,
+)
 from openbot.db.models import Actor, ExternalProfile, Thread
 from openbot.runtime.delivery import create_thread
 from openbot.services import Services
@@ -476,7 +482,7 @@ class DiscordDeliveryListener:
     async def _loop(self) -> None:
         bus = self._services.bus
         # Subscribe to all threads (thread_id=None) so we can filter for Discord ones.
-        async with bus.subscribe(thread_id=None) as queue:
+        async with bus.subscribe(thread_id=None, events=OUTGOING_EVENTS) as queue:
             while self._running:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)

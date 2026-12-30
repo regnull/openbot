@@ -10,6 +10,7 @@ from openbot.channels.conversation import STILL_WAITING, split_text
 from openbot.channels.discord import DiscordMessage
 from openbot.channels.slack import SlackEvent
 from openbot.channels.telegram import TelegramUpdate
+from openbot.db.models import Thread
 from tests.fakes import ai, call
 
 BOT = {"handle": "chief_of_staff", "name": "Chief", "provider": "openai", "model": "gpt-5.5"}
@@ -186,3 +187,45 @@ async def test_a_reply_refused_for_sending_too_fast_is_sent_again(services, monk
     for text in ("one", "two", "three"):
         assert await deliver(services, "7", text)
     assert received == ["one", "two", "three"]
+
+
+@pytest.mark.parametrize("module, listener, field", [
+    (telegram, "TelegramDeliveryListener", "text"),
+    (discord, "DiscordDeliveryListener", "content"),
+    (slack, "SlackDeliveryListener", "text"),
+])
+async def test_a_reply_that_waits_in_line_is_not_pushed_out_by_a_bot_that_is_writing(
+    services, monkeypatch, module, listener, field
+):
+    received: list[str] = []
+    refused, done = asyncio.Event(), asyncio.Event()
+
+    def chat_app(request):
+        if not refused.is_set():
+            refused.set()
+            return httpx.Response(429, headers={"Retry-After": "0.2"}, json={})
+        received.append(json.loads(request.content)[field])
+        if len(received) == 2:
+            done.set()
+        return httpx.Response(200, json={"ok": True})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(chat_app), **kw))
+    services.settings.telegram_bot_token = services.settings.discord_bot_token = services.settings.slack_bot_token = "token"
+    name = module.__name__.rsplit(".", 1)[-1]
+    async with services.session_factory() as session:
+        session.add_all([Thread(id=chat, external_ref=f"{name}:{chat}") for chat in ("7", "8")])
+        await session.commit()
+    listening = getattr(module, listener)(services)
+    await listening.start()
+    try:
+        await asyncio.sleep(0.01)       # until it has subscribed
+        await services.bus.publish("message.created", "7", {"sender_kind": "bot", "content": "one"})
+        await asyncio.wait_for(refused.wait(), 5)
+        await services.bus.publish("message.created", "8", {"sender_kind": "bot", "content": "two"})
+        for _ in range(1100):           # more than the bus keeps for a slow reader
+            await services.bus.publish("run.event", "other", {"type": "text_delta", "payload": {"delta": "word"}})
+        await asyncio.wait_for(done.wait(), 5)
+    finally:
+        await listening.stop()
+    assert received == ["one", "two"]
