@@ -322,6 +322,7 @@ class DiscordGatewayClient:
         self._task: asyncio.Task | None = None
         self._running = False
         self._seq: int | None = None
+        self._heartbeat_answered = True
         self._ws: object | None = None  # the active connection; set by _connect (tests patch it)
 
     async def start(self) -> None:
@@ -388,6 +389,7 @@ class DiscordGatewayClient:
             }
             await ws.send(json.dumps(identify))
 
+            self._heartbeat_answered = True
             hb = asyncio.create_task(self._heartbeat(ws, interval_ms / 1000.0))
             try:
                 async for raw in ws:
@@ -400,6 +402,11 @@ class DiscordGatewayClient:
         try:
             while True:
                 await asyncio.sleep(interval)
+                if not self._heartbeat_answered:
+                    log.warning("Discord gateway did not answer the last heartbeat; reconnecting")
+                    await ws.close(code=4000)       # Discord asks for anything but 1000 and 1001 here
+                    return
+                self._heartbeat_answered = False
                 await ws.send(json.dumps({"op": OP_HEARTBEAT, "d": self._seq}))
         except asyncio.CancelledError:
             return  # stop() ended the connection; nothing to report
@@ -412,6 +419,7 @@ class DiscordGatewayClient:
         except (ValueError, TypeError):
             return
         if frame.get("op") == OP_HEARTBEAT_ACK:
+            self._heartbeat_answered = True
             return
         if frame.get("op") != OP_DISPATCH:
             return
