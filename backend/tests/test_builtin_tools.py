@@ -664,3 +664,27 @@ async def test_edit_file_decodes_escapes_next_to_text_beyond_ascii(tmp_path):
     out = await edit_file.ainvoke({"path": "notes.py", "old_string": r"a\tcafé €", "new_string": "b", "runtime": rt(tmp_path)})
     assert "escape-normalized" in out
     assert (tmp_path / "notes.py").read_text(encoding="utf-8") == "b\n"
+
+
+def test_a_missing_line_does_not_compare_every_block_of_a_long_file(monkeypatch):
+    """The work grew with the cube of the file's length: one failed edit of a 2,000-line file blocked the server."""
+    from openbot.tools.builtin import files
+
+    calls = 0
+    normalize = files._normalize_whitespace
+
+    def counted(text):
+        nonlocal calls
+        calls += 1
+        return normalize(text)
+
+    monkeypatch.setattr(files, "_normalize_whitespace", counted)
+    assert files._candidate_ranges("return total\n" * 200, "return old_total") == []
+    assert calls < 2000
+
+
+async def test_edit_file_still_matches_a_line_that_is_split_in_the_file(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\nfoo(a,\n\n    b)\ny = 2\n")
+    out = await edit_file.ainvoke({"path": "a.py", "old_string": "foo(a, b)", "new_string": "bar()", "runtime": rt(tmp_path)})
+    assert "whitespace-normalized" in out
+    assert (tmp_path / "a.py").read_text() == "x = 1\nbar()\ny = 2\n"
