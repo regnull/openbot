@@ -94,6 +94,9 @@ class Scheduler:
                 await session.commit()
                 await self._publish(job)
             except Exception as exc:  # noqa: BLE001 - delivery providers may raise arbitrary errors
+                # After a database error the session refuses everything until it is rolled back.
+                await session.rollback()
+                await session.refresh(job)
                 job.last_error = str(exc)
                 job.status = "pending" if job.attempts < 3 else "failed"
                 await session.commit()
