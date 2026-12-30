@@ -488,3 +488,19 @@ async def test_a_report_written_before_ask_human_survives_the_resume(settings):
     await services.runner.execute(run.id, resume=Command(resume="yes"))
     last = (await messages(services, t.id))[-1].content
     assert last.startswith("## Findings") and last.endswith("Shipping, per the report above.")
+
+
+async def test_the_model_call_limit_covers_the_whole_run_across_a_question(settings):
+    """Each answer to a question started the count over, so a run that keeps asking never reached the limit."""
+    settings.max_model_calls_per_run = 2
+    ScriptedChatModel.seen.clear()
+    services, _bot, _thread, run = await make(settings, {"eng": [
+        ai(tool_calls=[call("ask_human", question="which?")]),
+        ai(tool_calls=[call("list_scheduled_messages", "b")]),
+        ai("one call too many"),
+    ]})
+    await services.runner.execute(run.id)
+    assert (await get(services, Run, run.id)).status == "waiting_human"
+    await services.runner.execute(run.id, resume=Command(resume="first"))
+    assert (await get(services, Run, run.id)).status == "completed"
+    assert len(ScriptedChatModel.seen) == 2

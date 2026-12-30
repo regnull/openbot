@@ -885,7 +885,8 @@ class Runner:
                 else []
             ),
             # Stops a run that keeps calling the model instead of answering; "end" posts a notice as the reply.
-            ModelCallLimitMiddleware(run_limit=self.model_call_limit(bot), exit_behavior="end"),
+            # LangChain's "thread" is one OpenBot run; its "run" starts over each time a question is answered.
+            ModelCallLimitMiddleware(thread_limit=self.model_call_limit(bot), exit_behavior="end"),
             # Marks "error: ..." tool results as errors and ends a run stuck repeating one failing call.
             ToolFailureMiddleware(st.max_repeated_tool_failures, st.tool_output_cap),
             summarizer,
