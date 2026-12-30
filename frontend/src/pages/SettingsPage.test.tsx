@@ -115,3 +115,21 @@ it("asks to connect a server without tools before granting it to bots, and lists
   expect(document.body.textContent).not.toContain("Bots with this server's tools");
   expect(listBots).not.toHaveBeenCalled();
 });
+
+it("keeps an unsaved edit when another setting in the same card is reset", async () => {
+  const limits = (steps: Partial<AppSetting>) => [setting("max_steps", 10, { group: "Run limits", type: "int", ...steps }), setting("max_hops", 10, { group: "Run limits", type: "int" })];
+  vi.mocked(Api.getSettings).mockResolvedValue(limits({ value: 50, overridden: true }));
+  const reset = vi.spyOn(Api, "resetSetting").mockResolvedValue(limits({}));
+  const inputs = () => [...el.querySelectorAll<HTMLInputElement>("input[inputmode=decimal]")];
+  const resetButton = () => [...el.querySelectorAll("button")].find((b) => b.textContent!.startsWith("reset to"));
+  await act(async () => root.render(<QueryClientProvider client={qc}><MemoryRouter><SettingsPage /></MemoryRouter></QueryClientProvider>));
+  await until(() => !!resetButton());
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(inputs()[1], "25");
+    inputs()[1].dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => { resetButton()!.click(); });
+  await until(() => !resetButton());
+  expect(reset.mock.calls[0][0]).toBe("max_steps");
+  expect(inputs().map((i) => i.value)).toEqual(["10", "25"]);
+});
