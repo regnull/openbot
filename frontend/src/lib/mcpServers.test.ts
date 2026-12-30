@@ -70,4 +70,10 @@ describe("parseArgs and formatArgs with quoting", () => {
     expect(formatArgs(["--root", "/Users/me/My Docs", "-y"])).toBe('--root "/Users/me/My Docs" -y');
     expect(parseArgs(formatArgs(["x y", "z"]))).toEqual(["x y", "z"]);
   });
+
+  it.each([
+    ['{"db": "main"}'], ["it's"], ['say "it\'s"'], ['"'], ["'"], [""], ["C:\\dir\\"], ['a\\"b'],
+  ])("round-trips %j", (arg) => {
+    expect(parseArgs(formatArgs(["-y", arg, "z"]))).toEqual(["-y", arg, "z"]);
+  });
 });
