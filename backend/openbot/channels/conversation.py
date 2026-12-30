@@ -16,11 +16,11 @@ from openbot.runtime.actors import NotWaiting
 from openbot.runtime.delivery import answer_run, post_message
 from openbot.services import Services
 
+# The bus events a chat can send something for (see outgoing_text).
+CHAT_EVENTS = frozenset({"message.created", "run.updated"})
 STILL_WAITING = "I'm still waiting for an approval in the OpenBot app. I'll read your message after that."
 RATE_LIMIT_TRIES = 5
 RATE_LIMIT_MAX_WAIT = 60.0      # seconds; replies to every chat wait in the same line
-
-OUTGOING_EVENTS = frozenset({"message.created", "run.updated"})     # the ones outgoing_text reads
 
 
 def outgoing_text(event: dict) -> str | None:

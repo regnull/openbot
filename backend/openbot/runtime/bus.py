@@ -54,7 +54,8 @@ class EventBus:
 
     @asynccontextmanager
     async def subscribe(self, thread_id: str | None, events: frozenset[str] | None = None) -> AsyncIterator[asyncio.Queue]:
-        """Events of one thread, or of all. A slow reader names the `events` it needs, or the rest push them out."""
+        """`events` limits the queue to those event names. A slow reader needs it: streamed replies publish
+        an event per token, and a full queue drops its oldest events."""
         q: asyncio.Queue = asyncio.Queue(maxsize=self._maxsize)
         self._subs[q] = (thread_id, events)
         if self.closed:
