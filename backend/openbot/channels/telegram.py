@@ -69,7 +69,7 @@ class TelegramUpdate:
 def parse_telegram_update(data: dict) -> TelegramUpdate | None:
     """Parse a raw Telegram update into our internal representation."""
     update_id = data.get("update_id")
-    message = data.get("message") or data.get("edited_message")
+    message = data.get("message")       # not "edited_message": an edit must not start a second run
     if message is None or update_id is None:
         return None
 
