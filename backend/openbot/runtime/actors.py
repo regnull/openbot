@@ -244,7 +244,7 @@ class BotActor(_Worker):
                     await self.system.cancel_run(batch.run_id)
             except Exception:
                 # Best-effort: bookkeeping must never abort the drain or mask the run's own error.
-                # Items left "processing" are requeued by recovery on the next start().
+                # Items left "processing" are sorted out by recovery on the next start().
                 log.exception("failed to finalize inbox items for run %s", batch.run_id)
             if thread_id is not None:
                 await self._release_held_handoffs(thread_id)
@@ -431,6 +431,10 @@ class ActorSystem:
                                       previous_status=was, item_ids=settled)
             requeued = []
             for it in (await session.execute(select(InboxItem).where(InboxItem.status == "processing"))).scalars():
+                if it.kind == "message" and it.run_id:
+                    # Its run already ended or is waiting for an answer: running it again would repeat the work.
+                    it.status, it.processed_at = "done", utcnow()
+                    continue
                 it.status = "queued"
                 requeued.append(it.id)
             if requeued:
