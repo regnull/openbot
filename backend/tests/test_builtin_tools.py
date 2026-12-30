@@ -272,6 +272,12 @@ async def test_run_shell_kills_process_group_on_timeout(tmp_path):
     pid_file = tmp_path / "child.pid"
     assert pid_file.exists()
     child_pid = int(pid_file.read_text().strip())
+    # A killed child still counts as alive until init has collected it, which takes a moment on a busy
+    # machine. Well short of the 5s after which `sleep` would be gone by itself.
+    for _ in range(40):
+        if not alive(child_pid):
+            break
+        await asyncio.sleep(0.05)
     assert not alive(child_pid)
 
 
