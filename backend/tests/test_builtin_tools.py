@@ -664,3 +664,21 @@ async def test_edit_file_decodes_escapes_next_to_text_beyond_ascii(tmp_path):
     out = await edit_file.ainvoke({"path": "notes.py", "old_string": r"a\tcafé €", "new_string": "b", "runtime": rt(tmp_path)})
     assert "escape-normalized" in out
     assert (tmp_path / "notes.py").read_text(encoding="utf-8") == "b\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake rg is a POSIX shell script")
+async def test_search_code_shows_lines_that_are_not_utf8(tmp_path, monkeypatch):
+    """rg sends such a line as base64 `bytes` instead of `text` (output copied from ripgrep 15.1.0)."""
+    from openbot.tools.builtin.search import search_code
+
+    (tmp_path / "out.json").write_text(
+        '{"type":"match","data":{"path":{"text":"legacy.txt"},"lines":{"bytes":"bmVlZGxlIGNhZukK"},"line_number":1}}\n'
+        '{"type":"match","data":{"path":{"text":"n.txt"},"lines":{"text":"needle here\\n"},"line_number":1}}\n'
+        '{"type":"summary","data":{}}\n')
+    rg = tmp_path / "bin" / "rg"
+    rg.parent.mkdir()
+    rg.write_text(f"#!/bin/sh\ncat {tmp_path}/out.json\n")
+    rg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{rg.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    out = await search_code.ainvoke({"pattern": "needle", "runtime": rt(tmp_path)})
+    assert out.splitlines() == ["legacy.txt:1: needle caf\ufffd", "n.txt:1: needle here"]
