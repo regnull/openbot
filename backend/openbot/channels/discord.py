@@ -114,12 +114,10 @@ def parse_discord_message(data: dict) -> DiscordMessage | None:
     if not channel_id or not author_id:
         return None
 
-    is_command = content.startswith("/")
-    command = None
-    if is_command:
-        match = re.match(r"^/(\w+)(?:\s+.*)?$", content)
-        if match:
-            command = match.group(1).lower()
+    # Not every "/" starts a command: "/home/ann/project" is text.
+    match = re.match(r"/(\w+)(?=\s|$)", content)
+    is_command = match is not None
+    command = match.group(1).lower() if match else None
 
     return DiscordMessage(
         id=data.get("id"),
