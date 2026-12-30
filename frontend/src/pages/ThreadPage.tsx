@@ -95,11 +95,10 @@ export default function ThreadPage() {
   const fetched = detail.data;
   if (fetched && fetched !== hydratedFrom && stateId === id) {
     setHydratedFrom(fetched);
-    // The response holds the latest messages. When it has older ones too and none of its own were known here,
-    // some are missing in between, and "Load older" only looks before the first one shown. Start over from
-    // this page then, so what is missing can be loaded.
-    const known = new Set(state.messages.map((m) => m.id));
-    const gap = fetched.has_more && !fetched.messages.some((m) => known.has(m.id));
+    // The response holds the latest messages. When there are older ones too and its first one was not known
+    // here, some may be missing before it, and "Load older" only looks before the first one shown. Start over
+    // from this page then, so what is missing can be loaded. (A later one may be known: it can arrive live first.)
+    const gap = fetched.has_more && !state.messages.some((m) => m.id === fetched.messages[0].id);
     setState((s) => hydrate(gap ? { ...s, messages: s.messages.filter((m) => m.created_at > fetched.messages[0].created_at) } : s, fetched));
     setHasMore(fetched.has_more);
   }
@@ -119,7 +118,7 @@ export default function ThreadPage() {
     }
   }, [fetched, hydratedFrom, id, state]);
   // Ack on open and whenever new messages land, so the inbox badge stays honest.
-  useEffect(() => { Api.ackThread(id).then(() => qc.invalidateQueries({ queryKey: ["inbox"] })).catch(() => {}); }, [id, qc, state.messages.length]);
+  useEffect(() => { Api.ackThread(id).then(() => qc.invalidateQueries({ queryKey: ["inbox"] })).catch(() => {}); }, [id, qc, state.messages.at(-1)?.id]);
   // Events published while the SSE socket was down are not replayed, so a reconnect leaves the
   // locally-reduced thread state behind. Refetch the thread instead of trusting it.
   useBusEvents(id, (e) => {
@@ -135,9 +134,10 @@ export default function ThreadPage() {
     onSuccess: (r) => setNotice(r.unaddressed ? "No bot was addressed. Mention a bot with @handle or set a default bot to wake one up." : null),
   });
   const loadOlder = useMutation({
-    mutationFn: () => Api.getThread(id, state.messages[0].id),
-    onSuccess: (older) => {
+    mutationFn: (before: string) => Api.getThread(id, before),
+    onSuccess: (older, before) => {
       if (older.id !== id) return;     // the reader went to another thread meanwhile
+      if (state.messages[0]?.id !== before) return;    // the page started over meanwhile, so this no longer connects
       setState((s) => hydrate(s, older));
       setHasMore(older.has_more);
     },
@@ -262,7 +262,7 @@ export default function ThreadPage() {
       <div ref={scrollContainer} onScroll={updateScrollStickiness} className="scrollbar-subtle flex-1 overflow-y-auto py-5">
         {hasMore && state.messages.length > 0 && (
           <div className="mb-4 space-y-1 text-center">
-            <Button variant="secondary" size="sm" onClick={() => loadOlder.mutate()} disabled={loadOlder.isPending}>Load older messages</Button>
+            <Button variant="secondary" size="sm" onClick={() => loadOlder.mutate(state.messages[0].id)} disabled={loadOlder.isPending}>Load older messages</Button>
             <ErrorText error={loadOlder.error} />
           </div>
         )}
