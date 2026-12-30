@@ -192,6 +192,11 @@ class ThreadOut(BaseModel):
     participants: list[ParticipantOut] = []
     # Live processing state; message recency is not activity.
     active: bool = False
+    # A bot in this thread has queued, unpicked mail (busy elsewhere), so the thread is not finished
+    # even though nothing is running here right now.
+    waiting: bool = False
+    # A live scheduled message will post into this thread by itself, so the thread is not finished.
+    cron_active: bool = False
 
 
 class MessageOut(BaseModel):
