@@ -375,6 +375,27 @@ async def test_cancelling_a_waiting_run_drops_its_checkpoint(settings):
     await services.actors.stop()
 
 
+@pytest.mark.parametrize("reply, status", [
+    (ai("done"), "completed"),
+    (ai(tool_calls=[call("ask_human", question="ok?")]), "waiting_human"),
+])
+async def test_restart_does_not_rerun_a_message_its_run_already_handled(settings, reply, status):
+    services, t = await setup(settings, {"eng": [reply, ai("again")]})
+    await post(services, t, "go")
+    await services.actors.wait_idle()
+    await services.actors.stop()
+    async with services.session_factory() as s:
+        # The server died after the run ended, before its item was settled.
+        item = (await s.execute(select(InboxItem).where(InboxItem.kind == "message", InboxItem.run_id.is_not(None)))).scalar_one()
+        item.status, item.processed_at = "processing", None
+        await s.commit()
+    await services.actors.start()
+    await services.actors.wait_idle()
+    assert [r.status for r in await runs(services)] == [status]
+    assert [i.status for i in await items(services, "message") if i.run_id] == ["done"]
+    await services.actors.stop()
+
+
 async def test_restart_recovery_drops_checkpoints_of_failed_runs(settings):
     services, t = await setup(settings, {})
     async with services.session_factory() as s:
