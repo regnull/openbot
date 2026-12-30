@@ -170,7 +170,8 @@ async def update_bot(bot_id: str, body: BotUpdate, session: AsyncSession = Depen
     actor = await _get_bot_or_404(session, bot_id)
     data = body.model_dump(exclude_unset=True)
     _validate_tools(services, data.get("tool_names", actor.bot.tool_names), data.get("approval_tools", actor.bot.approval_tools),
-                    data.get("skill_names", actor.bot.skill_names))
+                    # A granted skill whose file is gone since must not block saving the rest.
+                    [s for s in data.get("skill_names") or [] if s not in actor.bot.skill_names])
     _validate_model(data.get("provider", actor.bot.provider), data.get("model", actor.bot.model),
                     data.get("model_settings", actor.bot.model_settings))
     if "handle" in data and data["handle"] != actor.handle and await handle_taken(session, data["handle"]):
