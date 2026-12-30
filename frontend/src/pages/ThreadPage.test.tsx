@@ -499,6 +499,34 @@ describe("ThreadPage window re-entry", () => {
     }
   });
 
+  it("can load every message missed during a long disconnect", async () => {
+    const at = (n: number) => msg(`n${n}`, `#${n}#`, new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString());
+    const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const shown = () => Array.from(text().matchAll(/#(\d+)#/g), (m) => Number(m[1]));
+    const older = () => [...el.querySelectorAll("button")].find((b) => b.textContent === "Load older messages");
+    server.t1 = range(1, 40).map(at);
+    fake.api.getThread = (async (id: string, before?: string) => {      // pages of 50, like the server
+      const end = before ? server[id].findIndex((m) => m.id === before) : server[id].length;
+      return detail(id, server[id].slice(Math.max(0, end - 50), end), end > 50);
+    }) as never;
+    await mount("/threads/t1");
+    await until(() => shown().length === 40, "initial history");
+    server.t1 = range(1, 120).map(at);
+    await act(async () => {
+      sse.onReconnect!();
+      // Published after the reconnect and before the response is in: it must stay.
+      sse.onEvent!({ event: "message.created", thread_id: "t1", data: at(121) });
+    });
+    await until(() => shown().includes(120), "messages after the reconnect");
+    expect(shown()).toEqual(range(71, 121));
+    while (older()) {
+      const count = shown().length;
+      await act(async () => { older()!.click(); });
+      await until(() => shown().length > count, "older messages");
+    }
+    expect(shown()).toEqual(range(1, 121));
+  });
+
   it("settles a run that finished while the page was away", async () => {
     await mount("/threads/t1");
     await until(() => text().includes("first reply") && text().includes("running"), "open run card");

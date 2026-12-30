@@ -95,7 +95,12 @@ export default function ThreadPage() {
   const fetched = detail.data;
   if (fetched && fetched !== hydratedFrom && stateId === id) {
     setHydratedFrom(fetched);
-    setState((s) => hydrate(s, fetched));
+    // The response holds the latest messages. When it has older ones too and none of its own were known here,
+    // some are missing in between, and "Load older" only looks before the first one shown. Start over from
+    // this page then, so what is missing can be loaded.
+    const known = new Set(state.messages.map((m) => m.id));
+    const gap = fetched.has_more && !fetched.messages.some((m) => known.has(m.id));
+    setState((s) => hydrate(gap ? { ...s, messages: s.messages.filter((m) => m.created_at > fetched.messages[0].created_at) } : s, fetched));
     setHasMore(fetched.has_more);
   }
   // A run this page still shows as open but the latest response no longer lists has finished
