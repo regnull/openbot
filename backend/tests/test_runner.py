@@ -488,3 +488,23 @@ async def test_a_report_written_before_ask_human_survives_the_resume(settings):
     await services.runner.execute(run.id, resume=Command(resume="yes"))
     last = (await messages(services, t.id))[-1].content
     assert last.startswith("## Findings") and last.endswith("Shipping, per the report above.")
+
+
+async def test_an_approved_tool_call_is_counted_and_reported_once(settings):
+    """Resuming after an approval streams the message that asked for it again. It is not a new model call."""
+    settings.workspace_root.mkdir(parents=True, exist_ok=True)
+    usage = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+    report = "report " * 90 + "end"
+    services, _bot, thread, run = await make(
+        settings,
+        {"eng": [ai(report, tool_calls=[call("write_file", path="f", content="ok")], usage=usage), ai("done", usage=usage)]},
+        tool_names=["write_file"],
+        approval_tools=["write_file"],
+    )
+    await services.runner.execute(run.id)
+    assert (await get(services, Run, run.id)).status == "waiting_human"
+    await services.runner.execute(run.id, resume=Command(resume={"decisions": [{"type": "approve"}]}))
+    row = await get(services, Run, run.id)
+    assert (row.status, row.model_calls, row.total_tokens) == ("completed", 2, 220)
+    assert [e.type for e in await events(services, run.id)].count("tool_call") == 1
+    assert (await messages(services, thread.id))[-1].content == f"{report}\n\ndone"
