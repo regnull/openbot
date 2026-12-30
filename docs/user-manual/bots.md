@@ -91,8 +91,12 @@ The editor shows whether the CLI was found, its version, and its login state.
   **Memory** and **Settings**. **Settings** is the editor described above.
 - **Enabled** (in the editor) controls whether the bot takes part at all. A disabled bot is
   not woken by mentions.
-- **Cancel & purge** (in the bot page header) stops its runs and removes its stored data.
-  This is destructive and there is no undo.
+- **Cancel & purge** (in the bot page header) cancels its current run and drops everything
+  queued in its inbox — the way out when a bot is stuck. The bot, its memories and its
+  scratchpad are kept; nothing is deleted, so it is safe to run.
+- **Delete bot** (at the bottom of the **Settings** tab) permanently removes the bot. It is
+  refused while the bot still has an open run, so use **Cancel & purge** first if one is in
+  flight. Reach for this — not **Cancel & purge** — when you mean to remove the bot for good.
 
 ## Where to go next
 
