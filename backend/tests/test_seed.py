@@ -78,3 +78,11 @@ async def test_sync_updates_existing_demo_bots_without_touching_the_rest(service
         assert (chief.bot.provider, chief.bot.model) == ("ollama", "qwen3.6")      # the operator's pin survives
         custom = (await s.execute(select(Actor).where(Actor.handle == "custom"))).scalar_one()
         assert custom.bot.instructions == "mine" and custom.bot.tool_names == ["run_shell"]
+
+
+async def test_a_deleted_demo_team_does_not_come_back(client, services):
+    services.settings.openrouter_api_key = "k"
+    assert await seed_demo_bots(services) == 4
+    for bot in (await client.get("/api/v1/bots")).json():
+        assert (await client.delete(f"/api/v1/bots/{bot['id']}")).status_code == 204
+    assert await seed_demo_bots(services) == 0          # what every start does

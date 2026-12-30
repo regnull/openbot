@@ -149,6 +149,9 @@ async def seed_demo_bots(services) -> int:
         log.info("no provider configured; skipping demo bot seed")
         return 0
     async with services.session_factory() as session:
+        # Seeded before: someone who has deleted the whole team since doesn't want it back.
+        if await session.get(AppSetting, SETUP_COMPLETED_KEY) is not None:
+            return 0
         # Already seeded: another call raced ahead and finished first.
         if (await session.execute(select(Actor.id).where(Actor.kind == "bot").limit(1))).first():
             return 0
