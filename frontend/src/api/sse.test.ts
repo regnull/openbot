@@ -3,6 +3,8 @@ import { subscribeBusEvents } from "./sse";
 
 class FakeEventSource {
   onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  readyState = 1;
   listeners = new Map<string, EventListener>();
   closed = false;
   addEventListener(name: string, fn: EventListener) { this.listeners.set(name, fn); }
@@ -29,6 +31,38 @@ describe("subscribeBusEvents", () => {
     es.onopen!();
     es.onopen!();
     expect(onReconnect).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens a new stream after an error response ended the old one for good", () => {
+    vi.useFakeTimers();
+    try {
+      const opened: FakeEventSource[] = [];
+      const onEvent = vi.fn(), onReconnect = vi.fn();
+      const stop = subscribeBusEvents("/events", onEvent, onReconnect, () => {
+        opened.push(new FakeEventSource());
+        return opened.at(-1) as unknown as EventSource;
+      });
+      opened[0].onopen!();
+      opened[0].readyState = 0;           // a dropped connection: the browser retries by itself
+      opened[0].onerror?.();
+      vi.runAllTimers();
+      expect(opened).toHaveLength(1);
+      opened[0].readyState = 2;           // a 502: the browser gives up
+      opened[0].onerror?.();
+      vi.runAllTimers();
+      expect(opened).toHaveLength(2);
+      opened[1].onopen!();
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+      opened[1].emit("run.updated", { event: "run.updated", data: { id: "r1" } });
+      expect(onEvent).toHaveBeenCalledTimes(1);
+      opened[1].readyState = 2;
+      opened[1].onerror?.();
+      stop();
+      vi.runAllTimers();
+      expect(opened).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("works without an onReconnect callback", () => {
