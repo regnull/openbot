@@ -178,6 +178,9 @@ export default function Composer({ threadId, handles, onSend, disabled, hint, au
               attach(files);
             }}
             onKeyDown={(e) => {
+              // Enter that picks a word in an input method (Japanese, Chinese, ...). Safari ends the
+              // composition before this event, and only keyCode 229 still tells.
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (options.length) {
                 if (e.key === "ArrowDown") { e.preventDefault(); setSel((s) => (s + 1) % options.length); return; }
                 if (e.key === "ArrowUp") { e.preventDefault(); setSel((s) => (s - 1 + options.length) % options.length); return; }
