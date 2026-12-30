@@ -31,13 +31,13 @@ async def test_credentials_round_trip_encrypted_at_rest(services, tmp_path):
     key = load_or_create_key(None, tmp_path / "k.key")
     store = DbTokenStorage(services.session_factory, server="linear", key=key)
     assert await store.get_tokens() is None and await store.get_client_info() is None
-    await store.set_client_info(OAuthClientInformationFull(client_id="cid", redirect_uris=["http://127.0.0.1:8000/mcp/oauth/callback"]))
+    await store.set_client_info(OAuthClientInformationFull(client_id="secret-client", redirect_uris=["http://127.0.0.1:8000/mcp/oauth/callback"]))
     await store.set_tokens(OAuthToken(access_token="secret-access", refresh_token="secret-refresh"))
     assert (await store.get_tokens()).access_token == "secret-access"
-    assert (await store.get_client_info()).client_id == "cid"
+    assert (await store.get_client_info()).client_id == "secret-client"
     async with services.session_factory() as s:
         row = (await s.execute(select(McpCredential).where(McpCredential.server == "linear"))).scalar_one()
-    assert "secret-access" not in row.tokens and "secret-refresh" not in row.tokens and "cid" not in row.client_info
+    assert "secret-access" not in row.tokens and "secret-refresh" not in row.tokens and "secret-client" not in row.client_info
     await store.clear()
     assert await store.get_tokens() is None
 
