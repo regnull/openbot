@@ -109,6 +109,17 @@ async def has_active_scheduled_work(session: AsyncSession, thread_id: str) -> bo
     )).first() is not None
 
 
+async def thread_ids_with_active_scheduled_work(session: AsyncSession, thread_ids: list[str]) -> set[str]:
+    """The bulk form of `has_active_scheduled_work`, for a thread list."""
+    if not thread_ids:
+        return set()
+    rows = (await session.execute(
+        select(ScheduledMessage.thread_id).where(ScheduledMessage.thread_id.in_(thread_ids),
+                                                ScheduledMessage.status.in_(ACTIVE_SCHEDULED_STATUSES)).distinct()
+    )).scalars().all()
+    return set(rows)
+
+
 async def notify(services, items: Iterable[InboxItem]) -> None:
     if services.actors is None:
         return

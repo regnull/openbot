@@ -1,11 +1,5 @@
 import type { Thread } from "../api/types";
 
-/** A thread is considered active when its most recent message is within the activity window. */
-export function isThreadActive(t: Thread, _now = Date.now()): boolean {
-  // Server-derived live-run state; recent messages remain after completion.
-  return t.active === true;
-}
-
 /** How many threads the sidebar shows before offering "See more". */
 export const RECENT_THREADS_LIMIT = 5;
 
