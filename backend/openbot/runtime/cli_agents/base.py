@@ -28,7 +28,7 @@ from langchain_core.messages import AIMessage, BaseMessage
 from pydantic import AliasChoices
 
 from openbot.config import Settings
-from openbot.runtime.prompt import STALE_TRIGGER
+from openbot.runtime.prompt import is_stale_trigger
 
 log = logging.getLogger(__name__)
 
@@ -235,8 +235,7 @@ def since_last_reply(messages: list[BaseMessage]) -> list[BaseMessage]:
     """What a resumed session has not seen yet: everything after the bot's own latest reply, and messages
     that arrived while the bot was writing it."""
     last = max((i for i, m in enumerate(messages) if isinstance(m, AIMessage)), default=-1)
-    return [m for i, m in enumerate(messages)
-            if i > last or (not isinstance(m, AIMessage) and STALE_TRIGGER in _content(m))]
+    return [m for i, m in enumerate(messages) if i > last or is_stale_trigger(m)]
 
 
 # --- the process ----------------------------------------------------------------------------------

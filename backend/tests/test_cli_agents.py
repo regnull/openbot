@@ -1052,3 +1052,16 @@ async def test_a_message_that_arrived_while_the_cli_worked_reaches_the_resumed_s
     second = calls(home)[1]
     assert "--resume" in second["argv"]
     assert "use port 9999" in second["stdin"] and "also add docs" in second["stdin"]
+
+
+async def test_a_message_that_quotes_the_marker_is_not_sent_again(settings, fake):
+    home, exe = fake
+    settings.claude_code_path = str(exe)
+    script(home, {"lines": TURN}, {"lines": [init_line(), result_line("ok")]})
+    services, eng, t, run = await make(
+        settings, content="what does (new, arrived before your last reply; it may already be handled) mean?")
+    await services.runner.execute(run.id)
+    await services.runner.execute((await queue(services, t.id, eng.id, "add docs")).id)
+    second = calls(home)[1]
+    assert "--resume" in second["argv"]
+    assert "add docs" in second["stdin"] and "arrived before" not in second["stdin"]

@@ -102,8 +102,9 @@ _STABLE_SYSTEM_PROMPT_TEMPLATE = Template(STABLE_SYSTEM_PROMPT_FILE.read_text(en
 _DYNAMIC_SYSTEM_PROMPT_TEMPLATE = Template(DYNAMIC_SYSTEM_PROMPT_FILE.read_text(encoding="utf-8"))
 
 
-# Marks a trigger that arrived while the bot was working on its previous reply (see build_history).
-STALE_TRIGGER = " (new, arrived before your last reply; it may already be handled)"
+def is_stale_trigger(message: BaseMessage) -> bool:
+    """Whether build_history marked it as arriving while the bot was working on its previous reply."""
+    return bool(message.additional_kwargs.get("stale_trigger"))
 
 
 def build_history(
@@ -155,11 +156,11 @@ def build_history(
                 )
             )
             continue
-        tag = ""
+        tag, stale = "", False
         if m.id in trigger_ids:
             stale = last_own is not None and (m.created_at, m.id) < last_own
             tag = (
-                STALE_TRIGGER
+                " (new, arrived before your last reply; it may already be handled)"
                 if stale
                 else " (new)"
             )
@@ -168,9 +169,12 @@ def build_history(
             tag += f" [attached {n_imgs} image{'s' if n_imgs > 1 else ''}]"
         line = f"[{m.sender_name}]{tag}: {m.content}"
         if out and isinstance(out[-1], HumanMessage):
+            stale = stale or is_stale_trigger(out[-1])
             out[-1] = HumanMessage(content=f"{out[-1].content}\n\n{line}")
         else:
             out.append(HumanMessage(content=line))
+        if stale:
+            out[-1].additional_kwargs["stale_trigger"] = True
     return out, len(ordered) - len(picked)
 
 
