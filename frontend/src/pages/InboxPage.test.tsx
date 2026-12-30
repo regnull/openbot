@@ -49,8 +49,8 @@ describe("InboxPage", () => {
     if (!b) throw new Error(`no ${label} button`);
     return b;
   };
-  const render = async (): Promise<void> => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const render = async (): Promise<QueryClient> => {
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: 5_000, retry: false } } });
     await act(async () => {
       root.render(
         <QueryClientProvider client={qc}>
@@ -58,6 +58,7 @@ describe("InboxPage", () => {
         </QueryClientProvider>,
       );
     });
+    return qc;
   };
 
   beforeEach(() => {
@@ -117,5 +118,27 @@ describe("InboxPage", () => {
     await render();
     await until(() => text().includes("Release planning"), "thread title");
     expect(text()).not.toContain("Mark all read");
+  });
+
+  it("shows the next question of a run that was just answered", async () => {
+    items = [question];
+    let current = run;
+    fake.api.getRun = () => Promise.resolve(current) as never;
+    // What the server does with an answer: the inbox item is gone and the question is marked answered.
+    fake.api.resumeRun = () => { items = []; current = { ...run, interrupt: { ...run.interrupt!, answered: true } }; return Promise.resolve(current) as never; };
+    const qc = await render();
+    await until(() => text().includes("Ship it?"), "question card");
+    const input = el.querySelector("input")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "yes");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { button("Answer").click(); });
+    await act(async () => { await qc.invalidateQueries({ queryKey: ["inbox"] }); });
+    await until(() => text().includes("All caught up"), "answered question to leave");
+    items = [{ ...question, id: "q2" }];
+    current = { ...run, interrupt: { kind: "question", question: "To production too?" } };
+    await act(async () => { await qc.invalidateQueries({ queryKey: ["inbox"] }); });
+    await until(() => text().includes("To production too?"), "follow-up question");
   });
 });
