@@ -308,8 +308,13 @@ class StoredExpiryOAuthProvider(OAuthClientProvider):
         await self._remember_metadata()
 
     async def _handle_refresh_response(self, response) -> bool:
+        previous = self.context.current_tokens
         ok = await super()._handle_refresh_response(response)
         if ok:
+            tokens = self.context.current_tokens
+            if tokens.refresh_token is None and previous is not None:
+                # Left out means "keep using the old one"; set_tokens does the same for the stored copy.
+                self.context.current_tokens = tokens.model_copy(update={"refresh_token": previous.refresh_token})
             await self._remember_metadata()
         return ok
 

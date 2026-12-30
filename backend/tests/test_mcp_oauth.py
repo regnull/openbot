@@ -286,3 +286,25 @@ async def test_a_credential_blob_that_is_not_an_object_reads_as_absent(services,
         row.tokens = store._fernet.encrypt(b'["not", "an", "object"]').decode()
         await s.commit()
     assert await store.get_tokens() is None
+
+
+async def test_a_refresh_that_leaves_out_the_refresh_token_can_be_followed_by_another(services, tmp_path):
+    """The server may leave refresh_token out of its answer, meaning "keep the old one". The stored copy did,
+    the connection in use did not, so its next refresh asked for a new authorization."""
+    import httpx
+
+    store = await _stale_credentials(services, tmp_path, expires_in=1)
+    provider = build_oauth_provider(store.url, "http://127.0.0.1:8001", store, PendingFlows(), "linear", allow=lambda: False)
+    refreshes = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            refreshes.append(b"refresh_token=refresh-1" in request.content)
+            return httpx.Response(200, json={"access_token": "fresh", "token_type": "Bearer", "expires_in": 3600})
+        return httpx.Response(200 if request.headers.get("Authorization") == "Bearer fresh" else 401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), auth=provider) as client:
+        assert (await client.get(store.url)).status_code == 200
+        provider.context.token_expiry_time = 1.0        # that one has expired too
+        assert (await client.get(store.url)).status_code == 200
+    assert refreshes == [True, True]
