@@ -75,7 +75,7 @@ def parse_skill(path: Path) -> SkillInfo:
     """Parse one SKILL.md-ish file into a SkillInfo, validating id, name, description."""
     try:
         content = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise SkillError(f"unreadable skill file {path}: {exc}") from exc
     data, _body = parse_skill_md(content)
     name = _clean(data.get("name"))

@@ -337,3 +337,9 @@ async def test_skills_endpoint_lists_discovered_skills(settings, client):
     assert r.status_code == 200
     (skill,) = r.json()["skills"]
     assert skill["id"] == "py" and "interactive rebase" in skill["description"]
+
+
+def test_a_skill_file_that_is_not_utf8_is_skipped(tmp_path):
+    write_skill(tmp_path, "py")
+    (tmp_path / "skills" / "legacy.md").write_bytes("café".encode("latin-1"))
+    assert [s.id for s in discover_skills(tmp_path)] == ["py"]
