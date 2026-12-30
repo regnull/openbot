@@ -41,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import logging
 import re
@@ -98,6 +99,8 @@ def parse_slack_event(event: dict) -> SlackEvent | None:
     user_id = event.get("user")
     if not text or not isinstance(text, str) or not user_id:
         return None
+
+    text = html.unescape(text)      # Slack sends &, < and > as entities
 
     is_command = text.startswith("/")
     command = None
