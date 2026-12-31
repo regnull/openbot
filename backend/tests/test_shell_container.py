@@ -1070,3 +1070,393 @@ async def test_an_adopted_container_that_records_no_masks_is_remade_before_the_f
         "the first command ran in a container that records no masks at all"
     assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
     assert mgr._signatures["t-1"] == sc.mask_signature(sc.plan_masks(mgr.config, ws))
+
+
+# --- the network policy (#450, criteria 2-4) ----------------------------------------------------------
+
+def egress_manager(image: str = "img:1", network: str = "egress",
+                   allow_hosts: tuple[str, ...] = ("github.com", "pypi.org")) -> sc.ShellContainerManager:
+    return sc.ShellContainerManager(ShellDockerConfig(image=image, uid="1000", gid="1000",
+                                                      hidden_files=(), network=network,
+                                                      allow_hosts=allow_hosts))
+
+
+def test_the_network_mode_defaults_to_none(monkeypatch, tmp_path):
+    """Criterion 1: off unless asked for. The default has to be the closed mode on every layer — the
+    settings default, the resolved config, and the `docker run` args a config built with nothing set
+    produces — because a container created in the wrong mode is a container that reaches the LAN."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_NETWORK", raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.network == "none"
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    argv = sc.plan_container(config, "t-1", ws).argv
+    assert argv[argv.index("--network") + 1] == "none"
+    assert "http_proxy" not in " ".join(argv)
+
+
+def test_the_network_mode_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_NETWORK", "egress")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_ALLOW_HOSTS", "github.com, example.org")
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert config.network == "egress"
+    assert config.allow_hosts == ("github.com", "example.org")
+
+
+@pytest.mark.parametrize("value", ["", "none", "none ", "NONE", "off", "0", "false"])
+def test_off_spellings_all_mean_no_route_out(monkeypatch, value):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_NETWORK", value)
+    assert Settings(_env_file=None).shell_docker_config.network == "none"
+
+
+def test_an_unusable_network_mode_is_refused_at_startup(monkeypatch):
+    """A mode this version cannot enforce must not be quietly read as "none" *or* be allowed through:
+    the operator would then hold a container whose reachability is not what they configured."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_NETWORK", "open")
+    with pytest.raises(Exception, match="OPENBOT_SHELL_DOCKER_NETWORK"):
+        Settings(_env_file=None)
+
+
+def test_the_allow_hosts_default_is_applied_when_unset(monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_ALLOW_HOSTS", raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert "github.com" in config.allow_hosts and "pypi.org" in config.allow_hosts
+
+
+def test_egress_plan_joins_the_internal_network_and_points_tools_at_the_proxy(tmp_path):
+    """What the container is given in the egress mode: the internal network (not a bridge), and the
+    proxy variables that make the one allowed route usable. The network is what confines; the
+    variables are what let an allowed host be reached without configuring every tool."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plan = sc.plan_container(egress_manager().config, "t-1", ws)
+    argv = plan.argv
+    assert argv[argv.index("--network") + 1] == "openbot-egress"
+    assert "none" not in [argv[argv.index("--network") + 1]]
+    env = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1]
+           for i, a in enumerate(argv) if a == "-e" and "=" in argv[i + 1]}
+    url = f"http://{sc.PROXY_ALIAS}:{sc.EGRESS_PORT}"
+    assert env["https_proxy"] == env["HTTPS_PROXY"] == url
+    assert env["http_proxy"] == url and env["all_proxy"] == url
+    # NO_PROXY is cleared rather than left to the image: an image that sets `NO_PROXY=*` would
+    # otherwise let a command bypass the proxy entirely and go out over the (internal) network's
+    # non-existent route — a confusing failure at best. It is pinned empty here.
+    assert env["no_proxy"] == "" and env["NO_PROXY"] == ""
+
+
+def test_the_network_mode_is_part_of_the_container_signature(tmp_path):
+    """Criterion: a container made in one mode is never reused in the other. The mode is folded into
+    the same digest a container records, so the existing "record and compare, remake on a mismatch"
+    mechanism covers it — not a second, parallel one that could disagree with the first."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    masks = sc.plan_masks(ShellDockerConfig("img:1", "1000", "1000", ()), ws)
+    off = sc.plan_signature(ShellDockerConfig("img:1", "1000", "1000", (), network="none"), masks)
+    on = sc.plan_signature(egress_manager().config, masks)
+    assert off != on, "a container made with the mode off would be reused with the mode on"
+    # The label docker run is given is that same digest, so what a container records is the plan it
+    # was really made from.
+    assert f"{sc.MASK_LABEL}={on}" in sc.plan_container(egress_manager().config, "t-1", ws).argv
+    # And a changed allowlist is a changed plan too: the proxy serves a different policy.
+    wider = egress_manager(allow_hosts=("github.com", "pypi.org", "example.org"))
+    assert sc.plan_signature(wider.config, masks) != on
+
+
+async def test_switching_the_mode_on_remakes_a_container_made_with_it_off(tmp_path, monkeypatch, calls):
+    """The end of that story: a thread whose first command ran with the mode off must not keep that
+    container when the operator turns egress on, and vice versa."""
+    seen, done = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    # The egress mode's network check and its proxy, which are not what this test is about.
+    done["network inspect"] = sc._Done(0, "true\n", "")
+    done["network connect"] = sc._Done(0, "", "")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    manager_off = sc.ShellContainerManager(ShellDockerConfig("img:1", "1000", "1000", ()))
+    manager_on = egress_manager()
+    await manager_off.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    # The same thread's container, judged by a manager whose plan asks for egress: the recorded
+    # signature differs, so the container is replaced rather than reused.
+    manager_on.adopt("t-1", "openbot-shell-t-1",
+                     sc.plan_signature(manager_off.config, sc.plan_masks(manager_off.config, ws)))
+    seen["docker"].clear()
+    await manager_on.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    runs = [c for c in seen["docker"] if c[0] == "run" and sc.container_name("t-1") in c]
+    assert len(runs) == 1, "a container made with the mode off was reused in egress mode"
+    assert runs[0][list(runs[0]).index("--network") + 1] == "openbot-egress"
+
+
+async def test_a_missing_egress_network_refuses_the_command(tmp_path, monkeypatch):
+    """Criterion: fail closed. No network means no container, and the error names the exact command
+    that fixes it — never a silent fall back to the host or to an unconfined container."""
+    seen = []
+
+    async def fake_docker(*args, **kwargs):
+        seen.append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(1, "", f"Error: No such network: {args[-1]}")
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    with pytest.raises(sc.ShellContainerError, match="does not exist"):
+        await egress_manager()._ensure("t-1", ws)
+    assert not [c for c in seen if c[0] == "run"], "a container was created without the network"
+
+
+async def test_a_non_internal_egress_network_refuses_the_command(tmp_path, monkeypatch):
+    """The check the whole mode rests on. A network created *without* `--internal` is a route to
+    everything the host can reach; a container on it would be reachable from the LAN and could reach
+    `host.docker.internal` and OpenBot's own API, which is exactly what this feature exists to
+    prevent. Refused, and the error says how to fix it."""
+    seen = []
+
+    async def fake_docker(*args, **kwargs):
+        seen.append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "false\n", "")           # exists, but is not internal
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    with pytest.raises(sc.ShellContainerError, match="not internal"):
+        await egress_manager()._ensure("t-1", ws)
+    assert not [c for c in seen if c[0] == "run"], \
+        "a container was created on a non-internal network, where the allowlist is not the only way out"
+
+
+async def test_the_mode_off_never_inspects_a_network(tmp_path, monkeypatch, calls):
+    """The other direction: with the mode off there is no network to check, and the manager must not
+    start issuing `docker network` calls for a feature the operator did not ask for."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    await sc.ShellContainerManager(ShellDockerConfig("img:1", "1000", "1000", ())).run(
+        thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert not [c for c in seen["docker"] if c[0] == "network"]
+
+
+async def test_the_egress_proxy_is_started_on_the_network_with_a_route_out(tmp_path, monkeypatch):
+    """The sidecar. It joins the internal network under the alias the commands' proxy variables name,
+    and *also* the default bridge — the one route out that an allowed host needs. Without the second
+    attachment every command looks blocked for a reason that has nothing to do with the command."""
+    seen = []
+
+    async def fake_docker(*args, **kwargs):
+        seen.append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("network", "connect"):
+            return sc._Done(0, "connected\n", "")
+        if args[0] == "inspect":
+            # Two probes reach an inspect: the proxy's own record (which asks for its label) and the
+            # readiness/`run` ones (`{{.State.Running}}`). Only the first must look absent here.
+            return sc._Done(1, "", "No such object") if "Labels" in args[2] else sc._Done(0, "true\n", "")
+        if args[0] == "run":
+            return sc._Done(0, "proxyid\n", "")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    await egress_manager()._ensure_network()
+    runs = [c for c in seen if c[0] == "run"]
+    assert len(runs) == 1
+    argv = list(runs[0])
+    # The last `--network` is the proxy's own: `_network_args` contributes the container's setting and
+    # this one is the proxy's, so both are checked rather than the first occurrence.
+    assert argv[argv.index("--network") + 1] == "openbot-egress"
+    assert argv[argv.index("--network-alias") + 1] == sc.PROXY_ALIAS
+    assert argv[argv.index("--entrypoint") + 1] == "python"
+    # The proxy's program travels with the command, so it runs inside the configured image.
+    assert "--allow" in argv and "github.com,pypi.org" == argv[argv.index("--allow") + 1]
+    assert "def decide(" in argv[argv.index("-c") + 1]
+    assert not [a for a in argv if a.startswith("http_proxy=")], \
+        "the proxy container was given the proxy variables, which would point it at itself"
+    assert ["network", "connect", "bridge", "proxyid"] in [list(c) for c in seen], \
+        "the proxy was given no route off the internal network"
+
+
+async def test_an_unchanged_proxy_is_reused_and_a_changed_allowlist_replaces_it(monkeypatch, calls):
+    """The proxy obeys the same record-and-compare rule as the containers: a restarted server reuses
+    the one already up, and a changed allowlist replaces it rather than leaving commands pointed at a
+    proxy that would refuse a host the operator just added."""
+    seen, _ = calls
+    name = sc.proxy_name("openbot-egress")
+    recorded = sc.proxy_signature(egress_manager().config)
+
+    async def matching_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, f"true|{recorded}\n", "") if "Labels" in args[2] else sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", matching_docker)
+    await egress_manager()._ensure_network()
+    assert not [c for c in seen["docker"] if c[0] == "run"], "a matching proxy was rebuilt needlessly"
+    seen["docker"].clear()
+    wider = egress_manager(allow_hosts=("github.com", "pypi.org", "example.org"))
+
+    async def stale_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("network", "connect"):
+            return sc._Done(0, "", "")
+        if args[0] == "inspect":
+            if "Labels" not in args[2]:
+                return sc._Done(0, "true\n", "")
+            return sc._Done(0, f"true|{recorded}\n", "")   # the old allowlist
+        if args[0] == "run":
+            return sc._Done(0, "proxyid\n", "")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", stale_docker)
+    await wider._ensure_network()
+    assert ["rm", "-f", name] in [list(c) for c in seen["docker"]], \
+        "a proxy serving the old allowlist was kept"
+    assert [c for c in seen["docker"] if c[0] == "run"], "no proxy was started for the new allowlist"
+
+
+def note_fake(proxy_log: str, address: str = "172.20.0.5\n", seen: dict | None = None):
+    """A `_docker` that answers what the block-note path asks for: the network check, the proxy's own
+    record, the container's address on the egress network, and the proxy's log. Kept explicit rather
+    than folded into the shared fake, whose prefix matching makes an `inspect` for the network's
+    `Internal` and one for a container's address hard to tell apart."""
+    async def fake_docker(*args, **kwargs):
+        if seen is not None:
+            seen["docker"].append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("network", "connect"):
+            return sc._Done(0, "", "")
+        if args[0] == "inspect":
+            if "NetworkSettings" in args[2]:
+                return sc._Done(0, address, "")
+            if sc.PROXY_LABEL in args[2]:
+                return sc._Done(1, "", "No such object")
+            return sc._Done(0, "true\n", "")
+        if args[0] == "logs":
+            return sc._Done(0, proxy_log, "")
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        return sc._Done(0, "", "")
+    return fake_docker
+
+
+async def test_a_blocked_request_becomes_an_actionable_note_on_the_result(tmp_path, monkeypatch, calls):
+    """Criterion 4. When the policy, not the command, is what refused something outbound, the result
+    says which host was blocked and what may be reached — the message a model can act on, rather than
+    a bare timeout or `Connection refused`."""
+    import time as _time
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    monkeypatch.setattr(sc, "_docker", note_fake(
+        "BLOCKED 172.20.0.5:41234 host 'evil.example.com' is not in the shell sandbox egress allowlist\n"
+        "ALLOWED 172.20.0.5:41235 github.com:443 via 140.82.121.4\n"
+        "BLOCKED 172.20.0.9:5555 host 'other.example.com' is not in the allowlist\n", seen=seen))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    before = int(_time.time())
+    result = await egress_manager().run(thread_id="t-1", workspace_root=ws,
+                                        command="curl evil.example.com", timeout=5)
+    assert b"evil.example.com" in result.blocked
+    assert b"172.20.0.9" not in result.blocked, "another thread's block leaked into this result"
+    assert b"other.example.com" not in result.blocked, "another thread's block leaked into this result"
+    logs = next(c for c in seen["docker"] if c[0] == "logs")
+    assert int(logs[logs.index("--since") + 1]) >= before, \
+        "the proxy log was read without a timestamp, so an earlier command's blocks would be reported"
+
+
+async def test_a_block_leaves_the_command_result_alone_when_the_proxy_says_nothing(
+        tmp_path, monkeypatch, calls):
+    """The note is best effort: a command that failed for its own reasons is not made to look like the
+    sandbox blocked it, and a daemon that cannot answer leaves the command's own output intact."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    monkeypatch.setattr(sc, "_docker", note_fake("ALLOWED 172.20.0.5:41234 github.com:443 via 140.82.121.4\n"))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    result = await egress_manager().run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert result.blocked == b""
+
+
+async def test_run_shell_tells_the_model_what_the_sandbox_blocked(tmp_path, monkeypatch, calls):
+    """The note has to reach the model, which is the whole point of criterion 4 — an error line the
+    model never sees explains nothing."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    monkeypatch.setattr(sc, "_docker", note_fake(
+        "BLOCKED 172.20.0.5:41234 host 'evil.example.com' is not in the shell sandbox egress allowlist\n"))
+    out = await run_shell.ainvoke({"command": "curl evil.example.com", "timeout": 5,
+                                   "runtime": rt(tmp_path, shell_containers=egress_manager())})
+    assert "evil.example.com" in out and "sandbox refused outbound traffic" in out
+
+
+async def test_a_containers_address_on_another_network_is_not_read(monkeypatch):
+    """The peer filter is what keeps the note about *this* thread: two threads share the egress
+    network, so without the address check one thread's block would be reported to the other. Here the
+    container's address cannot be read at all (it is not on the egress network), so nothing is claimed
+    rather than guessing."""
+    monkeypatch.setattr(sc, "_docker", note_fake("BLOCKED 172.20.0.9:5555 host 'other.example.com'\n",
+                                                 address="\n"))
+    note = await egress_manager()._egress_note("cid", 0)
+    assert note == b"", "the note was built without knowing this container's address"
+
+
+def test_the_network_boundary_is_not_runtime_editable():
+    """Like `shell_docker` itself: the settings API must not be able to widen the sandbox's
+    reachability, so none of the new keys may be settable through it."""
+    from openbot.runtime.app_settings import TUNABLES
+    assert not [k for k in TUNABLES if k.startswith("shell_docker")]
+    for key in ("OPENBOT_SHELL_DOCKER_NETWORK", "OPENBOT_SHELL_DOCKER_EGRESS_NETWORK",
+                "OPENBOT_SHELL_DOCKER_ALLOW_HOSTS"):
+        assert key.lower().removeprefix("openbot_") not in TUNABLES
+
+
+async def test_reclaim_refreshes_the_proxy_for_the_current_plan(services, monkeypatch, calls):
+    """A proxy left by an earlier process is judged by what it records, exactly as a container is, so
+    a restarted server does not keep serving an allowlist the config has moved on from."""
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, "", "")
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[0] == "inspect":
+            return sc._Done(1, "", "No such object")
+        if args[0] == "run":
+            return sc._Done(0, "proxyid\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    services.shell_containers = egress_manager()
+    await sc.reclaim(services)
+    assert ["network", "connect", "bridge", "proxyid"] in [list(c) for c in seen["docker"]]
+
+
+async def test_reclaim_stays_quiet_when_the_egress_network_is_unusable(services, monkeypatch, calls):
+    """A misconfigured egress mode must not stop the server from starting: the commands that need the
+    sandbox then fail with the actionable error, and every other feature keeps working."""
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, "", "")
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(1, "", "Error: No such network")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    services.shell_containers = egress_manager()
+    await sc.reclaim(services)          # must not raise

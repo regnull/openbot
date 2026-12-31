@@ -92,10 +92,23 @@ Opened up per thread by a setting (the policy itself is #450):
 
 - `--network none` — loopback only, no route out.
 - `--network openbot-egress` — a user-defined network for threads that need `git push`, `gh` or package
-  installs, optionally behind an egress proxy that allowlists hosts.
+  installs, behind an egress proxy that allowlists hosts.
 - `--network host` — **not supported**; it would put the command back beside the backend.
 
 The switch is a Settings value the tool reads, not something the command can set for itself.
+
+**As shipped (#450)**, one point is stronger than the sketch above: the egress network **must be
+`--internal`**, and the allowlisting proxy is **not optional**. A plain bridge cannot satisfy the
+reachability policy — measured on one, a command reached the Docker host and the operator's LAN
+address, so the backend's own API was reachable too — and `--internal` is what the kernel enforces
+against that. The proxy is therefore the *only* way out of an egress container: it is started as a
+sidecar on the internal network, joined also to the default bridge for real egress, and it resolves a
+name itself and refuses any address that is not globally routable. A network that is missing or not
+internal is refused rather than used, so a misconfigured network cannot quietly widen the policy. The
+mode and the allowlist are environment-only (`OPENBOT_SHELL_DOCKER_NETWORK`,
+`OPENBOT_SHELL_DOCKER_EGRESS_NETWORK`, `OPENBOT_SHELL_DOCKER_ALLOW_HOSTS`), like the rest of the
+sandbox, so a bot cannot widen its own confinement. `http_request` and `fetch_url` are not covered by
+this policy: they run in the backend process and keep its network access.
 
 ## 6. The backend in Docker (`compose.yaml`)
 
@@ -142,8 +155,10 @@ backend itself.
 - **The workspace bind mount is shared** with the host and the backend, so a command can write anything the
   operator can in that directory (that is the point), including a symlink the file tools could later
   follow.
-- **A command given the network** (#450) can reach whatever that network allows; `--network none` is the
-  only hard restriction, and even that is policy, not a wall.
+- **A command given the network** (#450) is on an *internal* network, so the kernel — not policy — is
+  what keeps the host, the LAN and OpenBot's own API unreachable; what it can reach beyond that is the
+  egress proxy's allowlist. `http_request`/`fetch_url` are outside all of this (they run in the
+  backend), so a bot can still reach anything the backend can through them.
 - **Resource use** (cpu, memory, disk, pids) is not bounded here; #451 covers the limits.
 - **The host Docker daemon**, if the backend is given the socket, is not confined at all (section 6).
 

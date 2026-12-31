@@ -32,6 +32,11 @@ async def _run_in_container(command: str, runtime: ToolRuntime[RunContext],
         parts.append("stdout:\n" + result.stdout.decode(errors="replace"))
     if result.stderr:
         parts.append("stderr:\n" + result.stderr.decode(errors="replace"))
+    if result.blocked:
+        # The sandbox, not the command, refused something outbound (#450). Said last, in the sandbox's
+        # own voice, so the model gets the actionable line — which host, and that only the allowlist
+        # may be reached — instead of a bare timeout or refused connection.
+        parts.append("the sandbox refused outbound traffic:\n" + result.blocked.decode(errors="replace"))
     return cap("\n".join(parts), runtime.context.shell_output_cap,
                hint="pipe through head/tail/grep or use --name-only style flags to get less output; to read code use read_file with a line range",
                workspace_root=runtime.context.workspace_root)

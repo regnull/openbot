@@ -14,7 +14,10 @@ What the command gets (design sections 3-5):
 
 * the thread's workspace (`RunContext.workspace_root`) mounted at ``/workspace``, which is also its
   working directory; `cwd` stays relative to the workspace, as before;
-* ``--network none`` — no route out of the container;
+* ``--network none`` — no route out of the container; or, with `OPENBOT_SHELL_DOCKER_NETWORK=egress`,
+  an *internal* network whose only way out is the allowlisting proxy in `shell_egress_proxy.py`
+  (issue #450 — see `_network_args`, `_ensure_network`). Neither mode has a route to the Docker host,
+  the operator's LAN or OpenBot's own API;
 * no part of the server's environment. The container's environment is the image's own plus the
   allowlist in `_env_args`; the client's environment is never forwarded, and the backend's
   ``/proc/<pid>/environ`` is in another pid namespace;
@@ -43,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +65,13 @@ IMAGE_LABEL = "openbot.image"
 # restart — can tell whether its plan has moved on and the container has to be remade.
 MASK_LABEL = "openbot.shell.masks"
 NAME_PREFIX = "openbot-shell-"
+# The egress proxy (#450), one per egress network, named from a digest of that network's name so two
+# servers sharing a daemon and a network share the one proxy. It carries its own label — *not* the
+# `openbot.shell` one `reclaim` sweeps — and is not per thread, so the thread sweep leaves it alone;
+# it is reused across restarts and removed by hand (idle cleanup is #451).
+PROXY_NAME_PREFIX = "openbot-shell-proxy-"
+PROXY_LABEL = "openbot.shell.proxy"
+EGRESS_PORT = 8888
 WORKSPACE = "/workspace"
 # The state directory's name (workspace.STATE_DIR) and its position in the container when no root
 # directory is set: exactly where the app itself keeps `.openbot` under a workspace. Masked by a
@@ -70,6 +81,9 @@ WORKSPACE = "/workspace"
 STATE_DIR_NAME = ".openbot"
 STATE_DIR_IN_CONTAINER = f"{WORKSPACE}/{STATE_DIR_NAME}"
 HOME_IN_CONTAINER = "/tmp"
+# The name the egress proxy answers to on the egress network. A fixed alias is enough because the proxy
+# is per *network*, not per thread, and the network has no other members.
+PROXY_ALIAS = "openbot-shell-proxy"
 # PATH inside the container: the standard one, not the server's (which points at its venv).
 CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # bash leads its own session, so the tree it starts (background jobs included) shares one process
@@ -108,6 +122,10 @@ class ShellResult:
     stdout: bytes
     stderr: bytes
     timed_out: bool = False
+    # A note appended to the result when the sandbox's policy, rather than the command, is what failed
+    # it (#450): what the egress proxy refused while the command ran. Kept separate from stderr so the
+    # caller can report it as the sandbox's explanation without pretending the command printed it.
+    blocked: bytes = b""
 
 
 async def _docker(*args: str, timeout: float = CONTROL_TIMEOUT, input: bytes | None = None) -> _Done:
@@ -144,8 +162,38 @@ def _env_args() -> list[str]:
             "-e", "LANG=C.UTF-8", "-e", f"PATH={CONTAINER_PATH}"]
 
 
+def _proxy_env(config: ShellDockerConfig) -> list[str]:
+    """The variables that point the command's tools at the egress proxy (#450), in the cases each
+    tool reads: `http_proxy`/`https_proxy` for curl, git and pip; the uppercase forms for the ones
+    that only read those; `all_proxy` for the rest. `no_proxy` is *cleared* rather than inherited —
+    an image that sets `NO_PROXY=*` would otherwise let a command talk straight out, and the internal
+    network has no other route, so the variables must be the only way out. It is deliberately not a
+    confinement of its own: the internal network is what confines, and these make the allowed route
+    usable without a per-tool configuration."""
+    url = f"http://{PROXY_ALIAS}:{EGRESS_PORT}"
+    return ["-e", f"http_proxy={url}", "-e", f"https_proxy={url}", "-e", f"all_proxy={url}",
+            "-e", f"HTTP_PROXY={url}", "-e", f"HTTPS_PROXY={url}", "-e", f"ALL_PROXY={url}",
+            "-e", "no_proxy=", "-e", "NO_PROXY="]
+
+
+def _network_args(config: ShellDockerConfig) -> list[str]:
+    """The `docker run` arguments for the configured network mode (#450). "none" is the default: no
+    route at all. "egress" joins the internal network the caller has already been checked to be
+    internal, whose only other member is the proxy, and points the command's tools at it."""
+    if config.network == "egress":
+        return ["--network", config.egress_network, *_proxy_env(config)]
+    return ["--network", "none"]
+
+
 def container_name(thread_id: str) -> str:
     return f"{NAME_PREFIX}{thread_id}"
+
+
+def proxy_name(egress_network: str) -> str:
+    """The proxy for one egress network: shared by every thread on it and across restarts, so its name
+    is derived from the network's name rather than from a thread."""
+    digest = hashlib.sha256(egress_network.encode()).hexdigest()[:8]
+    return f"{PROXY_NAME_PREFIX}{digest}"
 
 
 @dataclass(frozen=True)
@@ -162,14 +210,47 @@ class ContainerMasks:
     unplaced: tuple[str, ...] = ()
 
 
-def mask_signature(masks: ContainerMasks) -> str:
-    """A short digest of what a container hides, for the label a container carries and for the
-    per-command check that it still matches the plan. Sorted, so it depends on the *set* of masks and
-    not on the order they happened to be computed in, and prefixed per kind so a directory mask and a
-    file mask of the same path are not the same digest."""
+def mask_signature(masks: ContainerMasks, network: str = "none",
+                   egress_network: str = "openbot-egress",
+                   allow_hosts: tuple[str, ...] = ()) -> str:
+    """A short digest of a container's whole *plan* — what it hides **and** the network it is given —
+    for the label a container carries and for the per-command check that it still matches. Sorted, so
+    it depends on the *set* of masks and not on the order they happened to be computed in, and
+    prefixed per kind so a directory mask and a file mask of the same path are not the same digest.
+
+    The network is part of it (#450) and not a separate record: a container's network is fixed by
+    `docker run` exactly as its mounts are, so switching the mode — or the egress network, or the
+    allowlist the proxy serves — has to remake the container. Folding it into the same digest means the
+    one existing mechanism (record the digest, compare, replace) covers the network too, and a
+    container made in one mode can never be reused in the other. The defaults describe a config with
+    the mode off, which is what a caller passing masks alone is asking about."""
     material = "\n".join([f"dir {p}" for p in sorted(masks.tmpfs)]
-                         + [f"file {p}" for p in sorted(masks.files)])
+                         + [f"file {p}" for p in sorted(masks.files)]
+                         + [f"net {network}",
+                            f"egress {egress_network} {','.join(sorted(allow_hosts))}"])
     return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def plan_signature(config: ShellDockerConfig, masks: ContainerMasks) -> str:
+    """The digest of one container's plan, from the config that made it. The one call the manager, the
+    label and the tests all use, so the plan a container records and the plan compared against it are
+    always built the same way."""
+    return mask_signature(masks, config.network, config.egress_network, config.allow_hosts)
+
+
+def proxy_signature(config: ShellDockerConfig) -> str:
+    """The digest the egress proxy container records (#450): what the proxy *is* — the image it runs
+    in, the network it serves and the hosts it allows. A changed allowlist therefore replaces the
+    proxy rather than leaving running containers pointed at a proxy that would refuse the new host."""
+    material = f"proxy {config.image} {config.egress_network} {','.join(sorted(config.allow_hosts))}"
+    return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def proxy_source() -> str:
+    """The egress proxy's program, read from the module beside this one so there is a single copy and
+    it is the one the unit tests exercise. Sent to the daemon as `python -c <source>`, which keeps the
+    proxy inside the configured image — no extra build, no second image to pull or keep fresh."""
+    return (Path(__file__).with_name("shell_egress_proxy.py")).read_text()
 
 
 def _placements(raw: str, root: Path, config_root: Path | None,
@@ -331,6 +412,9 @@ class ContainerPlan:
     name: str
     argv: list[str]          # `docker` arguments that create the container
     masks: ContainerMasks    # what the plan hides inside the mount
+    signature: str           # the digest of the whole plan, as recorded on the container
+    network: str = "none"    # "none", or "egress" with the internal network to join
+    egress_network: str = "openbot-egress"
 
 
 def plan_masks(config: ShellDockerConfig, workspace_root: Path) -> ContainerMasks:
@@ -362,12 +446,13 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
     """Build the arguments from masks that are already resolved, so the label a container carries and
     the mounts it is given always describe the same plan."""
     name = container_name(thread_id)
+    signature = plan_signature(config, masks)
     argv = ["run", "-d", "--name", name,
             "--init",                       # a PID 1 that reaps what killed commands leave behind
-            "--network", "none",
+            *_network_args(config),
             "--label", f"{CONTAINER_LABEL}=1", "--label", f"{THREAD_LABEL}={thread_id}",
             "--label", f"{IMAGE_LABEL}={config.image}",
-            "--label", f"{MASK_LABEL}={mask_signature(masks)}",
+            "--label", f"{MASK_LABEL}={signature}",
             "-v", f"{root}:{WORKSPACE}", "-w", WORKSPACE,
             *_env_args()]
     for path in masks.tmpfs:
@@ -379,7 +464,8 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
         # on the host is untouched.
         argv += ["-v", f"/dev/null:{path}"]
     argv += ["--entrypoint", "sh", config.image, "-c", READINESS]
-    return ContainerPlan(name=name, argv=argv, masks=masks)
+    return ContainerPlan(name=name, argv=argv, masks=masks, signature=signature,
+                         network=config.network, egress_network=config.egress_network)
 
 
 def _why(done: _Done) -> str:
@@ -442,7 +528,11 @@ class ShellContainerManager:
         # that predates the key file is replaced rather than reused. `plan_masks` (not
         # `container_masks`) so a name that has become unusable refuses the command here too.
         masks = plan_masks(self.config, workspace_root)
-        signature = mask_signature(masks)
+        signature = plan_signature(self.config, masks)
+        # The network is part of the plan (it is in the signature above), but it can be missing or not
+        # be internal, and then the container must not be made at all: this is the fail-closed check
+        # for the whole feature, done here so *every* path to `docker run` passes through it.
+        await self._ensure_network()
         cached = self._ids.get(thread_id)
         if cached is not None and self._masks_still_fit(thread_id, signature) \
                 and await self._is_running(cached):
@@ -484,6 +574,106 @@ class ShellContainerManager:
 
     def _masks_still_fit(self, thread_id: str, signature: str) -> bool:
         return self._signatures.get(thread_id) == signature
+
+    async def _ensure_network(self) -> None:
+        """Fail closed unless the egress mode's network exists **and is internal**, then make sure the
+        proxy is up on it. The check is not a formality: a container on a non-internal network reaches
+        the host, the LAN and OpenBot's own API, which is exactly what this mode exists to prevent, so
+        a network that is missing or merely "not internal" refuses the command (as an error result)
+        instead of starting a container the operator believes is closed."""
+        if self.config.network != "egress":
+            return
+        network = self.config.egress_network
+        done = await _docker("network", "inspect", "--format", "{{.Internal}}", network)
+        if done.rc != 0:
+            raise ShellContainerError(
+                f"the shell sandbox's egress network {network!r} does not exist; create it once with "
+                f"`docker network create --internal {network}` (run_shell is refused until it does)")
+        if done.out.strip().lower() != "true":
+            # The whole policy rests on this. A network created without `--internal` is a route to
+            # everything the host can reach — host.docker.internal included — so the proxy's allowlist
+            # would be the only thing standing between a command and the LAN, and a command can talk
+            # IP-to-IP without a proxy. Refused, and named so the operator can fix it.
+            raise ShellContainerError(
+                f"the shell sandbox's egress network {network!r} is not internal; the sandbox refuses "
+                f"it because a container on it can reach the host and the local network. Remove it and "
+                f"recreate it with `docker network create --internal {network}`")
+        await self._ensure_proxy()
+
+    async def _ensure_proxy(self) -> None:
+        """Bring up the allowlisting proxy for this egress network if it is not already running. It is
+        one per network, not per thread: every container on the network shares it, and so does a second
+        server on the same daemon. It is attached to the internal network under the fixed alias the
+        commands' proxy variables point at, and to the default bridge — the only route it, and so an
+        allowed command, has off the internal network. Its allowlist is the config's, so a changed
+        allowlist is a changed container: the proxy is replaced rather than reused when the plan it
+        records no longer matches (the same rule the per-thread containers follow)."""
+        name = proxy_name(self.config.egress_network)
+        wanted = proxy_signature(self.config)
+        state = await _docker("inspect", "-f",
+                             f'{{{{.State.Running}}}}|{{{{index .Config.Labels "{PROXY_LABEL}"}}}}', name)
+        if state.rc == 0:
+            running, _, recorded = state.out.strip().partition("|")
+            if running == "true" and recorded == wanted:
+                return
+            log.info("replacing egress proxy %s: it records %s, but the plan asks for %s", name,
+                     recorded or "nothing", wanted)
+            await _docker("rm", "-f", name)
+        done = await _docker(
+            "run", "-d", "--name", name,
+            "--label", f"{PROXY_LABEL}={wanted}",
+            "--network", self.config.egress_network, "--network-alias", PROXY_ALIAS,
+            "--entrypoint", "python", self.config.image, "-c", proxy_source(), "--port",
+            str(EGRESS_PORT), "--allow", ",".join(self.config.allow_hosts), timeout=CREATE_TIMEOUT)
+        if done.rc != 0:
+            raise ShellContainerError(
+                f"could not start the shell sandbox's egress proxy ({self.config.image}): {_why(done)}")
+        proxy_id = done.out.strip()
+        # A route out for the proxy itself. Without it the proxy cannot reach even an allowed host, and
+        # every command looks blocked for a reason that has nothing to do with the command.
+        attached = await _docker("network", "connect", "bridge", proxy_id)
+        if attached.rc != 0:
+            await _docker("rm", "-f", proxy_id)
+            raise ShellContainerError(
+                f"could not give the shell sandbox's egress proxy a route out: {_why(attached)}")
+        if not await self._wait_ready(proxy_id):
+            logs = await _docker("logs", proxy_id)
+            await _docker("rm", "-f", proxy_id)
+            raise ShellContainerError(
+                "the shell sandbox's egress proxy stopped right after it started "
+                f"({self.config.image} needs python3): {_why(logs)}")
+        log.info("started shell sandbox egress proxy %s on network %s with %d allowed hosts", name,
+                 self.config.egress_network, len(self.config.allow_hosts))
+
+    async def _egress_note(self, container_id: str, since: float) -> bytes:
+        """What the proxy refused for *this* container while the command ran, as a note for the tool
+        result (acceptance criterion 4). The proxy names the peer address on every refusal and the
+        container's address on the egress network is known here, so the note is the blocks this thread
+        hit rather than every block on the network — which matters when two threads share the network.
+        Best effort by design: a command whose failure had nothing to do with the proxy is not made to
+        look like one, and a daemon that cannot answer leaves the command's own error alone."""
+        if self.config.network != "egress":
+            return b""
+        address = await _docker("inspect", "-f",
+                                f'{{{{(index .NetworkSettings.Networks "{self.config.egress_network}").IPAddress}}}}',
+                                container_id)
+        if address.rc != 0 or not address.out.strip():
+            return b""
+        peer = address.out.strip()
+        done = await _docker("logs", "--since", str(int(since)), proxy_name(self.config.egress_network))
+        blocked = []
+        for line in (done.out + done.err).splitlines():
+            if line.startswith("BLOCKED ") and peer in line and line not in blocked:
+                blocked.append(line)
+        if not blocked:
+            return b""
+        # `BLOCKED <client addr:port> <reason>`: the reason starts after the peer field, so a line for
+        # this container is shown without the address the manager already knows.
+        note = ("the shell sandbox's egress proxy blocked:\n"
+                + "\n".join(f"  {line.split(' ', 2)[2]}" for line in blocked)
+                + f"\n(only {', '.join(sorted(self.config.allow_hosts))} may be reached; see "
+                  "OPENBOT_SHELL_DOCKER_ALLOW_HOSTS)")
+        return note.encode()
 
     @staticmethod
     async def _masks_of(container_id: str) -> str | None:
@@ -566,6 +756,9 @@ class ShellContainerManager:
             if relative.parts:
                 workdir = f"{WORKSPACE}/{relative.as_posix()}"
         pgid_file = f"{EXEC_PGID_DIR}/openbot-exec-{uuid.uuid4().hex}.pgid"
+        # Stamped before the command runs, so the proxy's refusals read back afterwards are the ones
+        # this command caused (the proxy is shared; the timestamp is what makes the note thread-local).
+        started = time.time()
         argv = ["exec", "--user", f"{self.config.uid}:{self.config.gid}", *_env_args(),
                 "--workdir", workdir, container_id,
                 "setsid", "--wait", "bash", "-c", EXEC_WRAPPER, "openbot", pgid_file, command]
@@ -590,7 +783,8 @@ class ShellContainerManager:
                 except ProcessLookupError:
                     pass
             await proc.wait()
-        return ShellResult(exit_code=proc.returncode or 0, stdout=out, stderr=err)
+        return ShellResult(exit_code=proc.returncode or 0, stdout=out, stderr=err,
+                           blocked=await self._egress_note(container_id, started))
 
     async def _kill(self, container_id: str, thread_id: str, pgid_file: str) -> None:
         """Stop the command tree inside the container. The wrapper's pid is its process group, so one
@@ -653,6 +847,13 @@ async def reclaim(services) -> None:
             manager.adopt(thread_id, container_id, signature)
         else:
             await _docker("rm", "-f", container_id)
+    # A proxy left by an earlier process is judged the same way as a container: reused only if what it
+    # records matches the current plan, replaced otherwise (a changed allowlist, or a stale one). This
+    # is what keeps a restarted server's proxy honest without an unconditional rebuild.
+    try:
+        await manager._ensure_network()
+    except ShellContainerError as e:
+        log.warning("shell sandbox egress is configured but unusable: %s", e)
 
 
 async def remove_thread(services, thread_id: str) -> None:

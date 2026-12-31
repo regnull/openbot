@@ -351,11 +351,13 @@ For how these pieces fit together inside the backend, see [docs/architecture.md]
 
 - **`run_shell` can run in a per-thread container — opt-in, off by default.** With
   `OPENBOT_SHELL_DOCKER=1` (environment only), the command `docker exec`s into a container scoped to
-  the thread: its own filesystem, process tree and (by default, no) network, and only a minimal
-  environment — not the server's, not your provider keys. It is **not** a full confinement: the
-  container shares the kernel, the thread's working directory is a shared bind mount, and the file
-  tools, MCP servers and CLI bots still run as the server. Only a backend running on the host gets
-  the sandbox; one running in Docker needs the host socket, which is not shipped. Without it,
+  the thread: its own filesystem, process tree and a network that is off unless you opt into the
+  `egress` mode (which reaches an allowlist of hosts through a proxy, never the host or your LAN),
+  and only a minimal environment — not the server's, not your provider keys. It is **not** a full
+  confinement: the container shares the kernel, the thread's working directory is a shared bind
+  mount, and the file tools, MCP servers and CLI bots still run as the server (as do
+  `http_request`/`fetch_url`). Only a backend running on the host gets the sandbox; one running in
+  Docker needs the host socket, which is not shipped. Without it,
   `run_shell` runs on the host as before — as the server user, or as `SHELL_USER` with a minimal
   environment. See [Running shell commands in a container](#running-shell-commands-in-a-container)
   and the [shell sandbox](docs/user-manual/shell-sandbox.md).
@@ -377,7 +379,8 @@ For how these pieces fit together inside the backend, see [docs/architecture.md]
   bots, post messages as other actors, or answer its own approval questions. Setting
   `OPENBOT_API_KEY` closes that loop only as long as the key is not in the environment the shell
   tool inherits — and the [shell sandbox](docs/user-manual/shell-sandbox.md) keeps it out of a
-  command's environment.
+  command's environment. Nor does the [Network policy](#network-policy) below apply to them: they
+  run in the backend, so restricting the sandbox's egress does not restrict these two tools.
 - **The `?api_key=` query-string fallback leaks.** Browsers cannot set headers on an SSE
   (`EventSource`) connection, so `/api/v1/events` accepts the key as a query parameter and the
   frontend uses it. Query strings routinely end up in reverse-proxy access logs, browser history
@@ -411,6 +414,9 @@ OPENBOT_SHELL_DOCKER_IMAGE=python:3.14-bookworm   # any image with bash and sets
 OPENBOT_SHELL_DOCKER_UID=1000     # uid the command runs as; defaults to the server's
 OPENBOT_SHELL_DOCKER_GID=1000     # gid the command runs as; defaults to the server's
 OPENBOT_SHELL_DOCKER_HIDDEN_FILES=secret.key,.env # extra workspace files to mask; comma-separated
+OPENBOT_SHELL_DOCKER_NETWORK=none  # "none" (default) or "egress" — see the network section below
+OPENBOT_SHELL_DOCKER_EGRESS_NETWORK=openbot-egress # the internal network "egress" uses
+OPENBOT_SHELL_DOCKER_ALLOW_HOSTS=github.com,pypi.org # hosts the egress proxy may reach; default: common ones
 ```
 
 The tool's arguments, result format and output cap are the same as on the host, so nothing on the
@@ -468,7 +474,11 @@ a restart are adopted if their thread still exists and removed otherwise.
 - **The server's home.** A mount that is the home directory, or contains it (`working_directory="~"`
   is a supported value), is **refused**: the whole home — dotfiles, `~/.ssh` — would otherwise be in
   the command's reach, and no mask can cover it.
-- **The network.** `--network none`: no route out of the container.
+- **The network.** With the default mode, `--network none`: no route out of the container at all. The
+  opt-in `egress` mode allows a command to reach named hosts through a filtering proxy; see
+  [Network policy](#network-policy) below. In **both** modes the command has no route to the host, to
+  the operator's LAN, or to OpenBot's own API — the backend's HTTP API is *not* reachable from inside
+  the sandbox.
 - **A timeout or a cancel stops everything.** The command runs in its own process group inside the
   container, so a timeout or a cancelled run kills the whole tree — the command *and* whatever it
   started. Killing the `docker` client alone would not, so if the tree cannot be reached the
@@ -499,17 +509,79 @@ Still shared or unaddressed:
   backend's access. Only `run_shell` commands are containerised; containerising `patch_file`
   (design note section 7) is a follow-up
   ([#456](https://github.com/regnull/openbot/issues/456)), not yet shipped.
+- **`http_request` and `fetch_url`.** These run in the **backend process**, not in the container, and
+  are **not** covered by the shell network policy: they still use the backend's own network access and
+  can reach anything the backend can. In `egress` mode this is the sharp edge to know about — a
+  command cannot reach `evil.example.com`, but a bot with `http_request` can. Confining them is a
+  separate change, not part of this issue.
 - **The workspace itself.** Host and container share the mount, so a command can change files the
   file tools (and other threads on the same workspace) see.
-- **Network policy beyond "none".** There is no allowlist or proxy; enabling any network is a
-  separate issue (#450).
+
+### Network policy
+
+`OPENBOT_SHELL_DOCKER_NETWORK` picks one of two modes (issue #450):
+
+- **`none`** (the default). The container is started with `--network none`: no route out at all — not
+  the internet, not the host, not the operator's LAN, not OpenBot's own API.
+- **`egress`**. The container joins a Docker network that **must be `--internal`**, so the kernel still
+  gives it no route to the host, the LAN or OpenBot's API. The only way out is an allowlisting proxy
+  that OpenBot runs as a small sidecar container on that network; the command reaches the internet
+  *through* it and nothing else, and the proxy resolves a name itself and refuses any address that is
+  not globally routable, so a name that resolves to a private address is refused rather than dialled.
+
+Create the network first, once:
+
+```sh
+docker network create --internal openbot-egress
+```
+
+Then:
+
+```sh
+OPENBOT_SHELL_DOCKER_NETWORK=egress
+OPENBOT_SHELL_DOCKER_EGRESS_NETWORK=openbot-egress        # the network above
+OPENBOT_SHELL_DOCKER_ALLOW_HOSTS=github.com,api.github.com,pypi.org,files.pythonhosted.org
+```
+
+`ALLOW_HOSTS` is a comma-separated list of host names. An entry matches that host and its subdomains
+(`github.com` also allows `api.github.com`); matching is case-insensitive and ignores a trailing dot.
+Empty means a built-in list of the hosts a checkout or a package install needs (GitHub, PyPI, the npm
+registry and the Debian mirrors). Only ports 22, 443 and 9418 are allowed. The proxy is per network,
+reused across threads and commands, and replaced when the allowlist changes.
+
+Why a proxy rather than just switching the network on: a plain bridge network does not confine
+anything. Measured on a plain bridge, a command reached `host.docker.internal` and the operator's LAN
+address — so "turn the network on" would have made OpenBot's own API reachable from every sandboxed
+command. An internal network plus an allowlisting proxy is the smallest thing that grants the
+destinations a build needs without granting those. Because the kernel enforces the internal part, a
+misconfigured network cannot silently widen the policy: a network that is missing, or is not
+`--internal`, is **refused** and the command comes back as `error: ...` rather than running somewhere
+the operator did not ask for.
+
+When the proxy refuses a host, the result carries a note naming what was blocked and what may be
+reached, so the model can act on it instead of retrying:
+
+```
+error: ...
+the sandbox refused outbound traffic:
+the shell sandbox's egress proxy blocked:
+  host 'evil.example.com' is not in the shell sandbox egress allowlist
+(only api.github.com, github.com, pypi.org may be reached; see OPENBOT_SHELL_DOCKER_ALLOW_HOSTS)
+```
+
+This policy covers `run_shell` commands only. `http_request` and `fetch_url` run in the backend
+process and are **not** confined by it (see "What is not confined").
 
 ### Testing it
 
 The default suite does not need Docker: `backend/tests/test_shell_container.py` fakes the daemon and
-covers the arguments, the environment allowlist, the masks and every fail-closed path. The checks
-that need a real daemon are in `backend/tests/test_shell_container_live.py` under the opt-in `docker`
-marker, which the default `addopts` *deselects* — CI does not run them:
+covers the arguments, the environment allowlist, the masks, the network policy (modes, the plan
+signature, the fail-closed checks, the block note) and every fail-closed path.
+`backend/tests/test_shell_egress_proxy.py` covers the allowlist and address rules of the proxy itself
+with no daemon at all. The checks that need a real daemon are in
+`backend/tests/test_shell_container_live.py` under the opt-in `docker` marker, which the default
+`addopts` *deselects* — CI does not run them. They create the internal and plain networks they need
+and remove them afterwards:
 
 ```sh
 cd backend && uv run pytest -m docker     # starts real containers; needs a Docker daemon and network
@@ -763,6 +835,9 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `OPENBOT_SHELL_DOCKER_IMAGE` | `python:3.14-bookworm` | Image for those containers; needs `bash` and `setsid`. |
 | `OPENBOT_SHELL_DOCKER_UID`, `OPENBOT_SHELL_DOCKER_GID` | the server's | User/group the container runs the command as, so files it writes into the shared workspace keep the operator's ownership. |
 | `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` | `secret.key,mcp_token.key,.env` | Comma-separated workspace files to mask inside the container (mounted from `/dev/null`; an existing path only). The server's state directory and its own key files (`SECRET_KEY_FILE`, `MCP_TOKEN_KEY_FILE`) are masked automatically when they land inside the mount. |
+| `OPENBOT_SHELL_DOCKER_NETWORK` | `none` | `none` (no route out) or `egress` (an *internal* network plus an allowlisting proxy). Anything else is refused at startup. Environment only. See [Network policy](#network-policy). |
+| `OPENBOT_SHELL_DOCKER_EGRESS_NETWORK` | `openbot-egress` | The `--internal` Docker network `egress` uses. Create it with `docker network create --internal openbot-egress`; a missing or non-internal network is refused. |
+| `OPENBOT_SHELL_DOCKER_ALLOW_HOSTS` | a built-in list | Comma-separated hosts the egress proxy may reach (an entry also allows its subdomains). Empty means the built-in list of what a checkout or install needs (GitHub, PyPI, npm, Debian mirrors). |
 | `TOOLS_DIR` | `./tools` | Directory of plugin tool modules, loaded at startup. |
 | `CLAUDE_CODE_PATH` | *(unset)* | The `claude` executable for bots on the `claude-code` provider. Unset: looked up on `PATH` and in its usual install locations. |
 | `HERMES_PATH` | *(unset)* | The `hermes` executable for bots on the `hermes` provider. Unset: looked up on `PATH` and in its usual install locations. |

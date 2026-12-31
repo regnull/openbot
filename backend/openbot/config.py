@@ -14,6 +14,16 @@ LOCAL_PUBLIC_URL = "http://127.0.0.1:8000"
 # The image a thread's shell container runs in. The full Python image (not -slim) has bash, setsid,
 # git, curl and patch, which is what bots run commands against; see the README section.
 DEFAULT_SHELL_DOCKER_IMAGE = "python:3.14-bookworm"
+# Hosts the shell container's egress proxy may reach (#450), when the network mode is "egress". What a
+# checkout needs: GitHub (clone, push, gh, releases), PyPI, and the Debian and npm mirrors a container
+# installs from. A name matches a host exactly or as a parent domain, so `github.com` allows
+# `api.github.com`. Anything not listed is refused, and so is any host that resolves to a non-public
+# address — the proxy will not reach the host, the LAN, the router or OpenBot's own API.
+DEFAULT_SHELL_ALLOW_HOSTS = (
+    "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
+    "raw.githubusercontent.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org",
+    "deb.debian.org", "security.debian.org",
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +55,16 @@ class ShellDockerConfig:
     # `ShellContainerManager._ensure`.
     secret_files: tuple[str, ...] = ()
 
+    # Network policy (#450), one of "none" or "egress". "none" gives the container `--network none`:
+    # no route out at all. "egress" attaches it to the *internal* Docker network `egress_network`, so
+    # the kernel gives it no route to the host, the LAN, the router or OpenBot's own API, and its only
+    # way out is the allowlisting proxy this module runs on that network — which may reach
+    # `allow_hosts` and nothing else. The mode is part of the plan a container records, so a container
+    # made in one mode is never reused in the other.
+    network: str = "none"
+    egress_network: str = "openbot-egress"
+    allow_hosts: tuple[str, ...] = ()
+
 
 def _default_uid() -> str:
     # os.getuid/os.getgid are POSIX only. On Windows there is no id to pass, so commands run as the
@@ -54,6 +74,19 @@ def _default_uid() -> str:
 
 def _default_gid() -> str:
     return str(os.getgid()) if hasattr(os, "getgid") else "0"
+
+
+def _network_mode(raw: str) -> str:
+    """The shell container's network mode: "none" (the default) or "egress" (#450). Anything else is
+    refused at startup rather than silently treated as "none": an operator who typed a mode this
+    version cannot enforce should not get a container they believe is more open, or more closed, than
+    it is. Off is also the safe reading of an empty value, matching the other switches."""
+    mode = (raw or "").strip().lower()
+    if mode in ("", "none", "off", "0", "false"):
+        return "none"
+    if mode == "egress":
+        return "egress"
+    raise ValueError(f"OPENBOT_SHELL_DOCKER_NETWORK must be 'none' or 'egress', not {raw!r}")
 
 
 # Shared regex for validating Telegram Bot API tokens (format: <bot_id>:<token>).
@@ -204,6 +237,20 @@ class Settings(BaseSettings):
     shell_docker_hidden_files: Annotated[list[str], NoDecode] = Field(
         default=["secret.key", "mcp_token.key", ".env"],
         validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_HIDDEN_FILES"))
+    # What the sandboxed commands may reach (#450). Empty or "none" (the default) is `--network none`:
+    # no route out. "egress" attaches the container to an *internal* Docker network the operator
+    # creates, so the kernel gives it no route to the host, the LAN, the router or OpenBot's own API,
+    # and runs an allowlisting proxy on that network as the only way out. Env only, like the rest of
+    # this group: it is a security boundary, so the settings API must not be able to widen it.
+    shell_docker_network: str = Field(default="none",
+                                      validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_NETWORK"))
+    shell_docker_egress_network: str = Field(
+        default="openbot-egress",
+        validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_EGRESS_NETWORK"))
+    # The hosts the egress proxy may reach, comma-separated. Empty means the development defaults
+    # (GitHub, PyPI, the Debian and npm mirrors).
+    shell_docker_allow_hosts: Annotated[list[str], NoDecode] = Field(
+        default=[], validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_ALLOW_HOSTS"))
 
     @property
     def shell_docker_config(self) -> ShellDockerConfig | None:
@@ -218,7 +265,11 @@ class Settings(BaseSettings):
                                                     if raw.strip()),
                                  workspace_root=str(Path(self.workspace_root).expanduser().resolve()),
                                  state_dir=self._resolved_state_dir(),
-                                 secret_files=self._resolved_secret_files())
+                                 secret_files=self._resolved_secret_files(),
+                                 network=_network_mode(self.shell_docker_network),
+                                 egress_network=self.shell_docker_egress_network.strip() or "openbot-egress",
+                                 allow_hosts=tuple(raw.strip() for raw in self.shell_docker_allow_hosts
+                                                   if raw.strip()) or DEFAULT_SHELL_ALLOW_HOSTS)
 
     def _resolved_state_dir(self) -> str | None:
         """This server's state directory as an absolute path, for the shell container to mask. With a
@@ -273,7 +324,13 @@ class Settings(BaseSettings):
     def _empty_shell_docker_id_means_default(cls, v):
         return None if v == "" else v
 
-    @field_validator("shell_docker_hidden_files", mode="before")
+    @field_validator("shell_docker_network", mode="before")
+    @classmethod
+    def _validate_shell_docker_network(cls, v):
+        """Refuse an unenforceable mode at startup, not under a running command (#450)."""
+        return _network_mode(v if isinstance(v, str) else "")
+
+    @field_validator("shell_docker_hidden_files", "shell_docker_allow_hosts", mode="before")
     @classmethod
     def _split_shell_docker_hidden_files(cls, v):
         if isinstance(v, str):
