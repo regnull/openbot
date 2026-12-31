@@ -977,6 +977,13 @@ class Runner:
         # re-emit earlier AI messages in their update. Those are not new model calls: counting them again
         # tripled the usage totals, logged every old tool_call again and showed each reply twice in the UI.
         seen_replies: set[str] = set()
+        if isinstance(inputs, Command):
+            # Resuming after an approval re-emits the message that asked for it, counted before the pause.
+            state = await agent.aget_state(config)
+            replies = [m for m in state.values.get("messages", []) if isinstance(m, AIMessage)]
+            seen_replies = {m.id for m in replies if m.id}
+            if replies:     # still what a cancel has to keep until the next turn
+                progress.reply, progress.tool_calls = _text(replies[-1]), len(replies[-1].tool_calls)
         async for mode, data in agent.astream(
             inputs, config=config, context=ctx, stream_mode=["messages", "updates"]
         ):
