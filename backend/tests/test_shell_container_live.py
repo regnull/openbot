@@ -101,7 +101,7 @@ async def test_no_server_environment_reaches_the_command(thread, monkeypatch):
     assert SENTINEL not in text(result), "the server's environment leaked into the command"
     assert "OPENAI_API_KEY" not in out(result)
     # ...and the same is true for the container itself, which is started long after the env is set.
-    manager, thread_id, root = thread
+    manager, thread_id, _ = thread
     await manager.remove(thread_id)
     result = await run(thread, "env")
     assert SENTINEL not in text(result)
@@ -171,7 +171,7 @@ async def test_the_backend_process_environment_is_in_another_namespace(thread, m
     """/proc is the container's own pid namespace, so the server's environ is not there — not even
     under the container's PID 1, which is docker-init, not the backend."""
     monkeypatch.setenv("OPENAI_API_KEY", SENTINEL)
-    manager, thread_id, root = thread
+    manager, thread_id, _ = thread
     await manager.remove(thread_id)                       # restart so PID 1 sees the new environment
     result = await run(thread, "cat /proc/1/environ | tr '\\0' '\\n'; echo ---; "
                                "cat /proc/self/environ | tr '\\0' '\\n'")
@@ -183,7 +183,7 @@ async def test_the_backend_process_environment_is_in_another_namespace(thread, m
 
 async def test_a_timeout_stops_the_whole_command_tree(thread):
     """The command starts a child that would outlive it; after the timeout neither may be running."""
-    manager, thread_id, root = thread
+    _, thread_id, root = thread
     marker = root / "child-was-here"
     command = (f"sh -c 'sleep 30; touch {marker}' & "
                "echo started; sleep 30")
@@ -220,10 +220,9 @@ async def test_a_missing_image_is_an_error_not_a_host_run(thread, monkeypatch):
     manager.config = ShellDockerConfig(image="openbot-no-such-image:does-not-exist",
                                        uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=())
     marker = root / "host-run"
-    result = None
     with pytest.raises(sc.ShellContainerError):
-        result = await manager.run(thread_id=thread_id, workspace_root=root,
-                                   command=f"touch {marker}", timeout=30)
+        await manager.run(thread_id=thread_id, workspace_root=root,
+                          command=f"touch {marker}", timeout=30)
     assert not marker.exists(), "the command fell back to the host"
 
 
@@ -253,7 +252,7 @@ async def test_run_shell_reports_the_error_rather_than_running_on_the_host(threa
 # --- criterion 4/5 combined: recovery ------------------------------------------------------------------
 
 async def test_a_dead_container_is_recreated_transparently(thread):
-    manager, thread_id, root = thread
+    _, thread_id, _ = thread
     await run(thread, "echo one")
     docker("rm", "-f", sc.container_name(thread_id))
     result = await run(thread, "echo two")
@@ -261,7 +260,7 @@ async def test_a_dead_container_is_recreated_transparently(thread):
 
 
 async def test_removing_the_container_frees_the_name(thread):
-    manager, thread_id, root = thread
+    manager, thread_id, _ = thread
     await run(thread, "true")
     await manager.remove(thread_id)
     inspect = docker("inspect", sc.container_name(thread_id), check=False)
