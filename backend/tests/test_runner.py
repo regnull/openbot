@@ -479,17 +479,6 @@ async def test_mentions_inside_an_earlier_report_wake_nobody(settings):
         assert (await s.execute(select(InboxItem).where(InboxItem.actor_id == rev.id))).scalars().all() == []
 
 
-async def test_a_report_written_before_ask_human_survives_the_resume(settings):
-    from openbot.runtime.runner import REPORT_MIN_CHARS
-    report = "## Findings\n" + "finding. " * (REPORT_MIN_CHARS // 9 + 1)
-    script = [ai(report, tool_calls=[call("ask_human", question="Ship it?")]), ai("Shipping, per the report above.")]
-    services, _eng, t, run = await make(settings, {"eng": script})
-    await services.runner.execute(run.id)
-    await services.runner.execute(run.id, resume=Command(resume="yes"))
-    last = (await messages(services, t.id))[-1].content
-    assert last.startswith("## Findings") and last.endswith("Shipping, per the report above.")
-
-
 async def test_the_model_call_limit_covers_the_whole_run_across_a_question(settings):
     """Each answer to a question started the count over, so a run that keeps asking never reached the limit."""
     settings.max_model_calls_per_run = 2
@@ -504,3 +493,14 @@ async def test_the_model_call_limit_covers_the_whole_run_across_a_question(setti
     await services.runner.execute(run.id, resume=Command(resume="first"))
     assert (await get(services, Run, run.id)).status == "completed"
     assert len(ScriptedChatModel.seen) == 2
+
+
+async def test_a_report_written_before_ask_human_survives_the_resume(settings):
+    from openbot.runtime.runner import REPORT_MIN_CHARS
+    report = "## Findings\n" + "finding. " * (REPORT_MIN_CHARS // 9 + 1)
+    script = [ai(report, tool_calls=[call("ask_human", question="Ship it?")]), ai("Shipping, per the report above.")]
+    services, _eng, t, run = await make(settings, {"eng": script})
+    await services.runner.execute(run.id)
+    await services.runner.execute(run.id, resume=Command(resume="yes"))
+    last = (await messages(services, t.id))[-1].content
+    assert last.startswith("## Findings") and last.endswith("Shipping, per the report above.")
