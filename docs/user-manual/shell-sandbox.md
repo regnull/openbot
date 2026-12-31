@@ -1,0 +1,145 @@
+# The shell sandbox
+
+This page explains how OpenBot confines the two tools that run arbitrary commands —
+`run_shell` and `patch_file` — and what that confinement does and does not cover.
+
+If a bot has `run_shell` and you have not read this page, read it now: the sandbox is real
+but partial, and [What is not confined](#what-is-not-confined) is the part that matters most.
+
+## What it is, and what it protects you from
+
+`run_shell` runs whatever command a bot asks for. Left bare, that is a shell on your
+machine: the command could read your database, `secret.key`, your provider API keys and
+everything else the server can reach. The sandbox runs each command in a **container**, so
+the command does not get those things by default:
+
+- **Its own filesystem and process tree.** The command cannot see the backend's files,
+  `/proc` entries, MCP servers or the file tools' process — they are in different namespaces.
+- **A minimal environment.** No provider key, no `OPENBOT_API_KEY`, no `SECRET_KEY`
+  (see [Environment and secrets](#environment-and-secrets)).
+- **Its own network, off by default.** A command that needs no network cannot reach your
+  LAN, the cloud metadata service or the model providers
+  (see [Network](#network)).
+
+The unit of containment is the **thread**, not the command, so a bot keeps its work — the
+clone it made, the dependency it installed, the artifact it built — across commands and runs
+in that thread.
+
+## How a container is scoped
+
+One container per **thread**, created on demand and kept for the thread's life:
+
+1. **Created lazily** on the first `run_shell` or `patch_file` in a thread. A thread that
+   never runs a command never gets a container. If two runs for the thread start at once,
+   only one container is created.
+2. **Reused** for every later command in that thread, and for every run. Nothing is
+   reloaded between commands, so files an earlier command left behind are still there.
+3. **Removed** when the thread is deleted, and by an idle sweeper for threads that have gone
+   quiet past a timeout. Two threads never share a container, so one thread cannot see
+   another's files or processes.
+4. **Cancelling a run stops the command, not the thread's work.** OpenBot kills the running
+   command — normally leaving the container in place, and in the fallback case removing and
+   recreating it — so the thread keeps its files either way.
+5. **A backend restart reclaims containers** rather than duplicating them: containers whose
+   thread still exists are adopted, and any left over from a crash are removed.
+
+## What is mounted
+
+The container mounts **the thread's working directory at `/workspace`** — the same directory
+the file tools use. A command's working directory is relative to that mount, unchanged.
+
+- A thread may have its own working directory, which can be an absolute path or start with
+  `~/`, and need not sit under `WORKSPACE_ROOT`. That directory becomes `/workspace` for the
+  command, so the command's view matches the file tools'.
+- **On Linux**, a bind mount keeps the host's file ownership. OpenBot runs the command as the
+  same user the backend runs as, so files the command writes are owned by you, not by `root`,
+  and the file tools can edit them afterwards. On macOS this does not come up: Docker Desktop
+  runs in a VM that owns the files regardless.
+- **Docker Desktop only shares certain host paths** (`/Users`, `/Volumes`, `/private`, `/tmp`
+  and `/var/folders`). A thread whose working directory is outside them cannot be
+  containerised. In that case the command **fails with an error** rather than quietly running
+  unsandboxed.
+
+## Environment and secrets
+
+The command sees **only** a minimal image environment: `PATH`, `HOME`, `USER`, `LOGNAME` and
+`LANG`. It never inherits the backend's environment, so it gets:
+
+- no provider API keys,
+- no `OPENBOT_API_KEY`,
+- no `SECRET_KEY`.
+
+This is stronger than running the command merely as a separate user, because the container's
+own process namespace means the command cannot read the backend's environment out of
+`/proc` either. A variable a command legitimately needs is passed in explicitly; a secret it
+needs (a git token, for example) is mounted as a file or passed per command, never baked into
+the image.
+
+## Network
+
+Network access is **off by default**: a command gets loopback only and no route out. That is
+the right default for the common case — running a test, editing files, searching — none of
+which should reach your LAN or the providers.
+
+When a thread needs the network (to `git push`, to run `gh`, or to install a package),
+network access is opened **per thread** by a setting that OpenBot reads. The command cannot
+turn it on for itself. The supported policies are:
+
+| Policy | What the command can reach |
+|---|---|
+| Off (default) | Loopback only. No route out. |
+| A user-defined network | The hosts that network allows, for threads that need `git push`, `gh` or package installs. |
+| Host networking | **Not supported** — it would put the command back beside the backend. |
+
+## What is not confined
+
+The sandbox confines the two shell tools. It is not a confinement of the backend, and several
+things stay outside it:
+
+- **The kernel is shared.** A container is namespaces and cgroups, not a virtual machine. A
+  kernel bug is an escape route. Hardening that would take gVisor or Firecracker, which
+  OpenBot does not use.
+- **The file tools, MCP servers and CLI bots still run as the backend.** Only `run_shell` and
+  `patch_file` move into the container. `read_file`, `write_file`, `search_code` and friends
+  are in-process; MCP servers and CLI-backed bots are separate processes that belong to the
+  backend, with the backend's rights. See
+  [Tools and plugins](../../README.md#tools-and-plugins) and
+  [MCP servers](../../README.md#mcp-servers).
+- **The workspace mount is shared.** A command can write anything you can in the thread's
+  working directory (that is the point), and it can leave a symlink that a file tool later
+  follows.
+- **A command that has the network can reach whatever that network allows.** "Off" is the
+  only hard restriction, and even that is policy, not a wall.
+- **Resource use is not bounded here.** A runaway command is not capped on CPU, memory, disk
+  or process count. Resource limits are a separate, still-open piece of work.
+- **If the backend is given the host's Docker socket, nothing is confined.** See below.
+
+### The host Docker socket
+
+To start command containers, the backend needs a Docker client and an endpoint — normally the
+host's Docker socket bind-mounted into the backend. **Stated plainly: mounting the host socket
+gives the backend — and therefore any bot — control of the host.** Anything that can talk to
+`dockerd` can start a privileged container, mount `/` and read every secret, and the sandbox
+then confines nothing.
+
+For that reason the host socket is **not a default and is not shipped in `compose.yaml`.**
+The recommended setup is to **run the backend on the host** and put only the command
+containers in Docker, so no socket lives inside a container and the sandbox is real. The
+alternatives are a rootless Docker or a dedicated remote daemon on a separate host reached
+over a scoped endpoint, or — for people who accept a weaker sandbox than the backend's own
+isolation — the host socket explicitly opted in, which OpenBot treats as *"this backend can
+own your host."*
+
+> This creates a tension worth knowing about: a backend **in Docker** (the
+> [Backend in Docker](../../README.md#backend-in-docker) setup) needs the host Docker socket to
+> start the command containers, and that socket is not shipped in `compose.yaml`. So a stock
+> containerised backend does **not** get the sandbox; opting in to the socket gives you the
+> sandbox only in name, since the socket gives the backend the host. Run the backend on the host
+> for a sandbox that means something.
+
+## Where to go next
+
+- Decide which bots may run commands → [Bots](bots.md) and [Approvals and questions](approvals.md).
+- The full trust model and security notes → [README → Trust model / security](../../README.md#trust-model--security).
+- Configuration tables (`.env` and Settings) → [README → Configuration](../../README.md#configuration).
+- Contributor-level design → [docs/architecture.md](../architecture.md).
