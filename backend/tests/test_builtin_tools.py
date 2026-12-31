@@ -388,6 +388,16 @@ async def test_run_shell_kills_process_group_on_cancellation(tmp_path):
     assert not alive(child_pid)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends the job object")
+async def test_run_shell_timeout_kills_what_an_exited_shell_left_running(tmp_path):
+    """`cmd &` lets the shell exit while cmd keeps its output open: the timeout found no shell to look the
+    group up by, and left cmd running."""
+    out = await run_shell.ainvoke({"command": "(sleep 2; touch late) &", "timeout": 1, "runtime": rt(tmp_path)})
+    assert "timed out" in out
+    await asyncio.sleep(1.5)
+    assert not (tmp_path / "late").exists()
+
+
 def test_selectable_names():
     assert [t.name for t in SELECTABLE_TOOLS] == [
         "run_shell",
@@ -666,11 +676,25 @@ async def test_edit_file_decodes_escapes_next_to_text_beyond_ascii(tmp_path):
     assert (tmp_path / "notes.py").read_text(encoding="utf-8") == "b\n"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends the job object")
-async def test_run_shell_timeout_kills_what_an_exited_shell_left_running(tmp_path):
-    """`cmd &` lets the shell exit while cmd keeps its output open: the timeout found no shell to look the
-    group up by, and left cmd running."""
-    out = await run_shell.ainvoke({"command": "(sleep 2; touch late) &", "timeout": 1, "runtime": rt(tmp_path)})
-    assert "timed out" in out
-    await asyncio.sleep(1.5)
-    assert not (tmp_path / "late").exists()
+def test_a_missing_line_does_not_compare_every_block_of_a_long_file(monkeypatch):
+    """The work grew with the cube of the file's length: one failed edit of a 2,000-line file blocked the server."""
+    from openbot.tools.builtin import files
+
+    calls = 0
+    normalize = files._normalize_whitespace
+
+    def counted(text):
+        nonlocal calls
+        calls += 1
+        return normalize(text)
+
+    monkeypatch.setattr(files, "_normalize_whitespace", counted)
+    assert files._candidate_ranges("return total\n" * 200, "return old_total") == []
+    assert calls < 2000
+
+
+async def test_edit_file_still_matches_a_line_that_is_split_in_the_file(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\nfoo(a,\n\n    b)\ny = 2\n")
+    out = await edit_file.ainvoke({"path": "a.py", "old_string": "foo(a, b)", "new_string": "bar()", "runtime": rt(tmp_path)})
+    assert "whitespace-normalized" in out
+    assert (tmp_path / "a.py").read_text() == "x = 1\nbar()\ny = 2\n"

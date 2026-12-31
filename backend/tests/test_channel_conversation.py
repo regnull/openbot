@@ -4,12 +4,13 @@ import json
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from openbot.channels import discord, slack, telegram
 from openbot.channels.conversation import STILL_WAITING, split_text
-from openbot.channels.discord import DiscordMessage
-from openbot.channels.slack import SlackEvent
-from openbot.channels.telegram import TelegramUpdate
+from openbot.channels.discord import DiscordMessage, parse_discord_message
+from openbot.channels.slack import SlackEvent, parse_slack_event
+from openbot.channels.telegram import TelegramUpdate, parse_telegram_update
 from openbot.db.models import Thread
 from tests.fakes import ai, call
 
@@ -66,6 +67,32 @@ async def test_a_question_is_sent_and_the_next_message_answers_it(client, servic
     assert run["status"] == "completed"
     events = (await client.get(f"/api/v1/runs/{run['id']}")).json()["events"]
     assert "Human answered: Paris" in str(events)
+
+
+def parsed(app, text):
+    if app == "telegram":
+        return parse_telegram_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 7}, "from": {"id": 7}, "text": text}})
+    if app == "slack":
+        return parse_slack_event({"type": "message", "channel": "D7", "user": "U7", "text": text, "ts": "1"})
+    return parse_discord_message({"id": "1", "channel_id": "7", "author": {"id": "7", "username": "ann"}, "content": text})
+
+
+@pytest.mark.parametrize("app", ["telegram", "slack", "discord"])
+@pytest.mark.parametrize("text, command", [
+    ("/new", "new"),
+    ("/New please", "new"),
+    ("/new\nplease", "new"),
+    ("/home/ann/project", None),        # an answer to "which folder?", not a command
+    ("/", None),
+    ("see /new", None),
+])
+def test_only_a_slash_and_one_word_is_a_command(app, text, command):
+    message = parsed(app, text)
+    assert (message.is_command, message.command) == (command is not None, command)
+
+
+def test_a_telegram_command_can_name_the_bot():
+    assert parsed("telegram", "/new@my_openbot").command == "new"      # what Telegram sends in a group
 
 
 async def test_an_approval_is_announced_but_only_given_in_the_app(client, services, scripts, chat):
@@ -141,6 +168,19 @@ async def test_a_failed_run_is_announced_once_when_snapshots_are_on(client, serv
     await services.runner.wait_snapshots()      # the second publish is a background task
     await asyncio.sleep(0.05)                   # the listener reads it in its own task
     assert len(sent) == 1 and "secret detail" not in sent[0]
+
+
+async def test_a_reply_is_not_lost_while_other_bots_stream(services, chat):
+    """Streaming publishes an event per token. While one send was slow they filled the queue and pushed out replies."""
+    say, sent = chat
+    await say("hi")         # opens the chat's thread
+    async with services.session_factory() as session:
+        thread = (await session.execute(select(Thread))).scalar_one()
+    await services.bus.publish("message.created", thread.id, {"sender_kind": "bot", "content": "done"})
+    for _ in range(1000):
+        await services.bus.publish("run.event", "other", {"type": "text_delta", "payload": {"delta": "x"}})
+    await asyncio.sleep(0.2)
+    assert sent == ["done"]
 
 
 async def test_a_malformed_event_does_not_stop_later_messages(client, services, scripts, chat):

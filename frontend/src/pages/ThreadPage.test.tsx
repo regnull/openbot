@@ -499,6 +499,73 @@ describe("ThreadPage window re-entry", () => {
     }
   });
 
+  describe("after a long disconnect", () => {
+    const at = (n: number) => msg(`n${n}`, `#${n}#`, new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString());
+    const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const shown = () => Array.from(text().matchAll(/#(\d+)#/g), (m) => Number(m[1]));
+    const older = () => [...el.querySelectorAll("button")].find((b) => b.textContent === "Load older messages");
+    const loadAll = async () => {
+      while (older()) {
+        const count = shown().length;
+        await act(async () => { older()!.click(); });
+        await until(() => shown().length > count, "older messages");
+      }
+    };
+    let hold: Promise<void> | undefined;     // delays the answer for older messages
+    const open = async (count: number) => {
+      hold = undefined;
+      server.t1 = range(1, count).map(at);
+      fake.api.getThread = (async (id: string, before?: string) => {      // pages of 50, like the server
+        const end = before ? server[id].findIndex((m) => m.id === before) : server[id].length;
+        const page = detail(id, server[id].slice(Math.max(0, end - 50), end), end > 50);
+        if (before) await hold;
+        return page;
+      }) as never;
+      await mount("/threads/t1");
+      await until(() => shown().includes(count), "initial history");
+    };
+    // `live` is published after the reconnect and before the response is in.
+    const reconnect = async (count: number, live?: number) => {
+      server.t1 = range(1, count).map(at);
+      await act(async () => {
+        sse.onReconnect!();
+        if (live) sse.onEvent!({ event: "message.created", thread_id: "t1", data: at(live) });
+      });
+      await until(() => shown().includes(count - 1), "messages after the reconnect");
+    };
+
+    it.each([["not in the response", 121], ["also in the response", 120]])("can load every missed message, with a live one %s", async (_, live) => {
+      await open(40);
+      await reconnect(120, live);
+      expect(shown()).toEqual(range(71, live));
+      await loadAll();
+      expect(shown()).toEqual(range(1, live));
+    });
+
+    it("ignores older messages that were asked for before it", async () => {
+      await open(80);
+      let release = () => {};
+      hold = new Promise((resolve) => { release = resolve; });
+      await act(async () => { older()!.click(); });
+      await reconnect(160);
+      await act(async () => { release(); });
+      await until(() => !older()?.disabled, "the late answer");
+      expect(shown()).toEqual(range(111, 160));
+      await loadAll();
+      expect(shown()).toEqual(range(1, 160));
+    });
+
+    it("marks the new messages as read when there are as many as before", async () => {
+      const ack = vi.fn(() => Promise.resolve({ acked: 0 }));
+      fake.api.ackThread = ack as never;
+      await open(80);
+      ack.mockClear();
+      await reconnect(160);
+      expect(shown()).toHaveLength(50);
+      expect(ack).toHaveBeenCalled();
+    });
+  });
+
   it("settles a run that finished while the page was away", async () => {
     await mount("/threads/t1");
     await until(() => text().includes("first reply") && text().includes("running"), "open run card");

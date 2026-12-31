@@ -96,3 +96,12 @@ def test_uvicorn_exit_hook_closes_registered_buses():
         assert bus.closed is True
     finally:
         unregister()
+
+
+async def test_a_subscriber_for_some_events_is_not_pushed_out_by_others():
+    bus = EventBus(maxsize=2)
+    async with bus.subscribe(None, events=frozenset({"message.created"})) as q:
+        await bus.publish("message.created", "t1", {"x": 1})
+        for _ in range(5):
+            await bus.publish("run.event", "t2", {"delta": "x"})
+        assert [q.get_nowait()["data"] for _ in range(q.qsize())] == [{"x": 1}]

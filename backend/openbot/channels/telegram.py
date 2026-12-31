@@ -87,12 +87,10 @@ def parse_telegram_update(data: dict) -> TelegramUpdate | None:
         return None
 
     # Parse command if present
-    is_command = text.startswith("/")
-    command = None
-    if is_command:
-        match = re.match(r"^/(\w+)(?:\s+.*)?$", text)
-        if match:
-            command = match.group(1).lower()
+    # Not every "/" starts a command: "/home/ann/project" is text. In groups Telegram sends "/new@botname".
+    match = re.match(r"/(\w+)(?:@\w+)?(?=\s|$)", text)
+    is_command = match is not None
+    command = match.group(1).lower() if match else None
 
     return TelegramUpdate(
         update_id=update_id,
