@@ -186,7 +186,10 @@ def _candidate_ranges(content: str, old: str) -> list[tuple[int, int, str]]:
                 if end_line > line_number and not content_lines[end_line]:
                     continue
                 block = "\n".join(content_lines[line_number : end_line + 1])
-                if _normalize_whitespace(block) == normalized_old:
+                normalized_block = _normalize_whitespace(block)
+                if len(normalized_block) > len(normalized_old):
+                    break       # more lines only make it longer
+                if normalized_block == normalized_old:
                     start = sum(len(item) + 1 for item in content_lines[:line_number])
                     found.append((start, start + len(block), "whitespace-normalized"))
         if found:
