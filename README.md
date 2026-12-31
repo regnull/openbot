@@ -428,18 +428,27 @@ a restart are adopted if their thread still exists and removed otherwise.
 - **The environment.** The command gets the image's own environment plus a small allowlist (`PATH`,
   `HOME`, `USER`, `LOGNAME`, `LANG`). The server's environment — provider keys, `SECRET_KEY`,
   `OPENBOT_API_KEY` — is never forwarded. Use an image that does not bake secrets into `ENV`.
-- **The workspace state directory.** `<workspace>/.openbot` (where with a root directory the database
-  and `secret.key` live) is masked by a tmpfs, and `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` masks named
-  files inside the workspace by mounting `/dev/null` over them; the real files on the host are
-  untouched.
+- **The database and `secret.key`, wherever they are.** A thread's working directory may be any
+  absolute or `~/` path, so the server's state directory is *not* assumed to be `<workspace>/.openbot`:
+  the state directory's resolved position is masked wherever it lands inside the mount, and the
+  conventional `<workspace>/.openbot` (another instance rooted here) is masked too. Both are replaced
+  by an empty tmpfs — the real directory and the real files on the host are untouched.
+  `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` masks named files inside the workspace as well, by mounting
+  `/dev/null` over them; an absolute path, or a name relative to the thread's workspace (the
+  documented default) or to `WORKSPACE_ROOT`. A mount that *is* the server's state directory,
+  or a mask that would have to cover the whole mount, is **refused** rather than started.
+- **The server's home.** A mount that is the home directory, or contains it (`working_directory="~"`
+  is a supported value), is **refused**: the whole home — dotfiles, `~/.ssh` — would otherwise be in
+  the command's reach, and no mask can cover it.
 - **The network.** `--network none`: no route out of the container.
 - **A timeout or a cancel stops everything.** The command runs in its own process group inside the
   container, so a timeout or a cancelled run kills the whole tree — the command *and* whatever it
   started. Killing the `docker` client alone would not, so if the tree cannot be reached the
   container itself is removed and the next command starts a fresh one.
 - **Failures fail closed.** Docker missing or unreachable, a missing or unusable image, a workspace
-  path Docker does not share, or a kill that cannot reach the command tree all come back as
-  `error: ...`. The command is **never** run on the host instead.
+  path Docker does not share, a refused mount (the server's home, or the state directory itself), or
+  a kill that cannot reach the command tree all come back as `error: ...`. The command is **never**
+  run on the host instead.
 
 The command runs as `OPENBOT_SHELL_DOCKER_UID:GID` (the server's uid/gid by default) so files it
 writes into the shared workspace keep the operator's ownership. The image must have `bash` and

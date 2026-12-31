@@ -24,7 +24,15 @@ class ShellDockerConfig:
     image: str
     uid: str                      # the uid commands run as inside the container
     gid: str
-    hidden_files: tuple[str, ...]  # files inside the workspace that must not be readable from it
+    hidden_files: tuple[str, ...]  # files to mask, as configured (absolute or relative names)
+    # The directory a relative hidden name is documented to be relative to (WORKSPACE_ROOT). The
+    # container mounts the *thread's* directory instead, which may be any absolute or `~/` path, so a
+    # relative name is masked under either base — see `container_masks`.
+    workspace_root: str | None = None
+    # Where this server keeps its state (the database, secret.key), resolved — not assumed to be
+    # `<workspace>/.openbot`, because the mount is the thread's directory and `OPENBOT_ROOT_DIRECTORY`
+    # may put the state anywhere. None when there is no local state to locate.
+    state_dir: str | None = None
 
 
 def _default_uid() -> str:
@@ -192,14 +200,28 @@ class Settings(BaseSettings):
         run_shell on the host, or, with shell_user, on setpriv)."""
         if not self.shell_docker:
             return None
-        hidden = []
-        for raw in self.shell_docker_hidden_files:
-            path = Path(raw).expanduser()
-            hidden.append(str(path if path.is_absolute() else Path(self.workspace_root) / path))
         return ShellDockerConfig(image=self.shell_docker_image,
                                  uid=self.shell_docker_uid or _default_uid(),
                                  gid=self.shell_docker_gid or _default_gid(),
-                                 hidden_files=tuple(hidden))
+                                 hidden_files=tuple(raw.strip() for raw in self.shell_docker_hidden_files
+                                                    if raw.strip()),
+                                 workspace_root=str(Path(self.workspace_root).expanduser().resolve()),
+                                 state_dir=self._resolved_state_dir())
+
+    def _resolved_state_dir(self) -> str | None:
+        """This server's state directory as an absolute path, for the shell container to mask. With a
+        root directory that is `<root>/.openbot`; otherwise it is wherever a file database puts its
+        files (the default `./.openbot/openbot.db`). None when there is no local state to point at
+        (an external database and no root directory) — the container then masks only the
+        conventional `<workspace>/.openbot`."""
+        state = self.state_dir
+        if state is None and self.database_url.startswith("sqlite"):
+            database = make_url(self.database_url).database
+            if database and database != ":memory:":
+                state = Path(database).parent
+        if state is None:
+            return None
+        return str(Path(state).expanduser().resolve())
 
     @field_validator("shell_docker", mode="before")
     @classmethod

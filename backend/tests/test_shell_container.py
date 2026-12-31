@@ -125,7 +125,7 @@ def test_shell_docker_is_not_runtime_editable():
     # switching the sandbox off with a PATCH /settings call.
     from openbot.runtime.app_settings import TUNABLES
     assert not [k for k in TUNABLES if k.startswith("shell_docker")]
-    assert set(TUNABLES).isdisjoint(Settings.model_fields.keys() - set(TUNABLES))
+    assert "shell_docker" not in TUNABLES
 
 
 # --- the container's arguments (criteria 2 and 3) ------------------------------------------------------
@@ -141,7 +141,9 @@ def test_plan_mounts_the_thread_workspace_and_nothing_else(tmp_path):
     assert "--init" in argv
     assert f"{ws.resolve()}:{sc.WORKSPACE}" in argv
     assert argv[argv.index("-w") + 1] == sc.WORKSPACE
-    assert "--tmpfs" in argv and argv[argv.index("--tmpfs") + 1] == sc.STATE_DIR_IN_CONTAINER
+    # Nothing else is mounted: no state directory exists here yet, so there is no mask. (A mask at an
+    # absent path would make Docker create it on the host, in the operator's working directory.)
+    assert "--tmpfs" not in argv
     # Exactly one host bind mount: the workspace. Nothing from the server's home or the state dir.
     assert [argv[i + 1] for i, a in enumerate(argv) if a == "-v"] == [f"{ws.resolve()}:{sc.WORKSPACE}"]
     assert "openbot.shell=1" in argv and "openbot.thread=t-1" in argv
@@ -189,6 +191,103 @@ def test_hidden_files_under_a_subdirectory_workspace_are_left_alone(tmp_path):
     plan = sc.plan_container(config, "t-1", root / "thread")
     assert [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v"] == \
         [f"{(root / 'thread').resolve()}:{sc.WORKSPACE}"]
+
+
+def test_the_state_dir_is_masked_wherever_it_resolves_inside_the_mount(tmp_path):
+    # A thread's working_directory may be *any* absolute path, so the state directory can sit deep
+    # inside the mount (here `<app>` is a child of the mount) rather than at `/workspace/.openbot`.
+    # The mask follows the resolved position instead of assuming the top of the mount.
+    root = tmp_path / "workspace"
+    state = root / "app" / ".openbot"
+    state.mkdir(parents=True)
+    (state / "secret.key").write_text("SECRET")
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(state))
+    plan = sc.plan_container(config, "t-1", root)
+    assert f"{sc.WORKSPACE}/app/.openbot" in plan.masks.tmpfs
+    assert plan.masks.files == ()
+    assert "--tmpfs" in plan.argv
+
+
+def test_the_state_dir_is_masked_even_before_it_exists(tmp_path):
+    # The mask is fixed when the container is created, so it cannot wait for the database (or a
+    # secret.key written later) to appear: this server's own state directory is masked whether or not
+    # it is there yet, and is masked as a directory rather than as an empty file.
+    root = tmp_path / "workspace"
+    root.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(root / ".openbot"))
+    plan = sc.plan_container(config, "t-1", root)
+    assert f"{sc.WORKSPACE}/.openbot" in plan.masks.tmpfs
+    assert not (root / ".openbot").exists(), "building the plan created the state directory on the host"
+
+
+def test_a_relative_hidden_name_is_resolved_against_the_mount(tmp_path, monkeypatch):
+    # The documented defaults are relative names. Resolving them against the server's working
+    # directory (or against the configured WORKSPACE_ROOT only) can point at a path the mount does not
+    # have, and then the name vanishes without a word. Names are resolved against the mount first, so
+    # `secret.key` still hides the file the command can actually see.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret.key").write_text("DECOY")
+    monkeypatch.chdir(elsewhere)
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "secret.key").write_text("SECRET")
+    config = ShellDockerConfig("img:1", "1000", "1000", ("secret.key",), workspace_root=".")
+    plan = sc.plan_container(config, "t-1", root)
+    masked = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v" and "dev/null" in plan.argv[i + 1]]
+    assert f"/dev/null:{sc.WORKSPACE}/secret.key" in masked, "a relative hidden name was dropped"
+    assert plan.masks.unplaced == ()
+
+
+def test_a_mount_that_is_the_server_home_is_refused():
+    # `working_directory="~"` is accepted by validate_workspace_directory, and mounting the whole home
+    # would put dotfiles and ~/.ssh in the command's reach. That is refused rather than exposed.
+    config = ShellDockerConfig("img:1", "1000", "1000", ())
+    with pytest.raises(sc.ShellContainerError, match="home directory"):
+        sc.plan_container(config, "t-1", Path.home())
+    # A directory *inside* the home is fine: only the whole home (or an ancestor of it) is refused.
+    inside = Path.home() / "openbot-shell-mount-probe"
+    try:
+        inside.mkdir(exist_ok=True)
+        assert sc.plan_container(config, "t-1", inside).name == "openbot-shell-t-1"
+    finally:
+        inside.rmdir()
+
+
+def test_a_mount_above_the_server_home_is_refused():
+    # A thread rooted at an ancestor of `~` (say `/Users`, or `/` itself) also exposes the whole home.
+    config = ShellDockerConfig("img:1", "1000", "1000", ())
+    home = Path.home().resolve()
+    assert home.parents, "this test needs the home directory to have a parent"
+    with pytest.raises(sc.ShellContainerError, match="home directory"):
+        sc.plan_container(config, "t-1", home.parents[0])
+
+
+def test_the_reviewers_repro_is_masked_end_to_end_through_the_real_config(tmp_path, monkeypatch):
+    """The reviewer's repro: `OPENBOT_ROOT_DIRECTORY=<app>` and a thread whose working_directory is
+    `<app>`'s **parent**, so the state dir lands at `/workspace/<app>/.openbot` and the old fixed
+    top-of-mount mask missed it. `PROD-SECRET-KEY` was readable. Built from `Settings` — the real
+    config path — not a hand-fed `ShellDockerConfig`, so the wiring in `shell_docker_config` is
+    covered too."""
+    app = tmp_path / "app"
+    state = app / ".openbot"
+    state.mkdir(parents=True)
+    (state / "secret.key").write_text("PROD-SECRET-KEY")
+    (tmp_path / "secret.key").write_text("PROD-SECRET-KEY")
+    monkeypatch.setenv("OPENBOT_ROOT_DIRECTORY", str(app))
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    # The thread's directory is the app's parent, i.e. the whole mount.
+    plan = sc.plan_container(config, "t-1", tmp_path)
+    assert f"{sc.WORKSPACE}/app/.openbot" in plan.masks.tmpfs, \
+        "the resolved state directory was not masked where it actually lands"
+    assert plan.masks.unplaced == (), "the default hidden names could not be placed"
+    # And the relative defaults resolve to the workspace the command can see.
+    masked = {plan.argv[i + 1] for i, a in enumerate(plan.argv)
+              if a == "-v" and plan.argv[i + 1].startswith("/dev/null:")}
+    assert {f"/dev/null:{sc.WORKSPACE}/secret.key"} <= masked
 
 
 def test_readiness_checks_for_bash_and_setsid(tmp_path):

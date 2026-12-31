@@ -38,9 +38,10 @@ One container per **thread**, created on demand and kept for the thread's life:
    only one container is created.
 2. **Reused** for every later command in that thread, and for every run. Nothing is
    reloaded between commands, so files an earlier command left behind are still there.
-3. **Removed** when the thread is deleted, and by an idle sweeper for threads that have gone
-   quiet past a timeout. Two threads never share a container, so one thread cannot see
-   another's files or processes.
+3. **Removed** when the thread is deleted, or when a backend restart finds its thread gone
+   from the database. There is no idle sweeper yet — a container lives until its thread is
+   deleted or the backend restarts. Two threads never share a container, so one thread cannot
+   see another's files or processes.
 4. **Cancelling a run stops the command, not the thread's work.** OpenBot kills the running
    command — normally leaving the container in place, and in the fallback case removing and
    recreating it — so the thread keeps its files either way.
@@ -63,6 +64,11 @@ the file tools use. A command's working directory is relative to that mount, unc
   and `/var/folders`). A thread whose working directory is outside them cannot be
   containerised. In that case the command **fails with an error** rather than quietly running
   unsandboxed.
+- **Two mounts are refused outright**, because no mask can make them safe: mounting the
+  server's **home directory** (or any directory containing it — `working_directory="~"` is a
+  supported value), which would expose dotfiles and `~/.ssh`, and mounting the server's own
+  **state directory**, which would expose the database and `secret.key`. Both come back as
+  `error: ...`.
 
 ## Environment and secrets
 
@@ -85,20 +91,16 @@ Network access is **off by default**: a command gets loopback only and no route 
 the right default for the common case — running a test, editing files, searching — none of
 which should reach your LAN or the providers.
 
-When a thread needs the network (to `git push`, to run `gh`, or to install a package),
-network access is opened **per thread** by a setting that OpenBot reads. The command cannot
-turn it on for itself. The supported policies are:
-
-| Policy | What the command can reach |
-|---|---|
-| Off (default) | Loopback only. No route out. |
-| A user-defined network | The hosts that network allows, for threads that need `git push`, `gh` or package installs. |
-| Host networking | **Not supported** — it would put the command back beside the backend. |
+The container is always started with `--network none`, and **nothing** in this version can
+open it: there is no allowlist, no per-thread setting and no proxy. A thread that needs the
+network (to `git push`, to run `gh`, or to install a package) cannot use the sandboxed shell
+for it yet — network policy is a separate issue (#450), not yet shipped. Do not read a
+"supported policy" table here: this is the whole of it today.
 
 ## What is not confined
 
-The sandbox confines the two shell tools. It is not a confinement of the backend, and several
-things stay outside it:
+The sandbox confines **`run_shell` commands**. It is not a confinement of the backend, and
+several things stay outside it:
 
 - **The kernel is shared.** A container is namespaces and cgroups, not a virtual machine. A
   kernel bug is an escape route. Hardening that would take gVisor or Firecracker, which
@@ -113,10 +115,13 @@ things stay outside it:
 - **The workspace mount is shared.** A command can write anything you can in the thread's
   working directory (that is the point), and it can leave a symlink that a file tool later
   follows.
-- **A command that has the network can reach whatever that network allows.** "Off" is the
-  only hard restriction, and even that is policy, not a wall.
+- **The database and `secret.key` are hidden by masks, not by the mount.** The state directory
+  is masked (tmpfs) wherever it resolves inside the mount, and `OPENBOT_SHELL_DOCKER_HIDDEN_FILES`
+  masks named files with `/dev/null`. A mount that would expose the whole home, or that *is* the
+  state directory, is refused instead. So the confinement covers the paths the mode reaches — it
+  is not a filesystem jail for the whole host.
 - **Resource use is not bounded here.** A runaway command is not capped on CPU, memory, disk
-  or process count. Resource limits are a separate, still-open piece of work.
+  or process count. Resource limits are a separate, still-open piece of work (#451).
 - **If the backend is given the host's Docker socket, nothing is confined.** See below.
 
 ### The host Docker socket

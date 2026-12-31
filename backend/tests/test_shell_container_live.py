@@ -28,7 +28,7 @@ from openbot.tools.context import RunContext
 pytestmark = pytest.mark.docker
 
 # A small image with bash, setsid, git, ps and python3 (the default; override with OPENBOT_TEST_IMAGE).
-IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", sc.__dict__.get("DEFAULT_TEST_IMAGE", "python:3.14-bookworm"))
+IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", "python:3.14-bookworm")
 SENTINEL = "sk-sentinel-in-the-server-environment"
 
 
@@ -148,6 +148,53 @@ async def test_the_workspace_state_directory_is_hidden(thread, tmp_path):
     result = await run(thread, "ls -a /workspace; cat /workspace/.openbot/secret.key 2>&1 || true")
     assert "SECRET" not in text(result), "the state directory's secret.key was readable"
     assert "openbot.db" not in out(result), "the state directory was not masked"
+
+
+async def test_a_state_directory_deep_inside_the_mount_is_hidden(thread):
+    """The reviewer's repro: a thread's working_directory may be any absolute path, so with
+    OPENBOT_ROOT_DIRECTORY pointing at a child of the mount the state dir lands at
+    `/workspace/<app>/.openbot` — not the assumed top-of-mount position. The mask must follow it."""
+    manager, thread_id, root = thread
+    app = root / "app"
+    state = app / ".openbot"
+    state.mkdir(parents=True)
+    (state / "openbot.db").write_text("SQLite format 3\x00DATABASE")
+    (state / "secret.key").write_text("SECRET")
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(), state_dir=str(state))
+    await manager.remove(thread_id)
+    result = await run(thread, "cat /workspace/app/.openbot/secret.key 2>&1 || true; echo ---; "
+                               "ls -a /workspace/app")
+    assert "SECRET" not in text(result), "a nested state directory's secret.key was readable"
+    assert "openbot.db" not in out(result), "a nested state directory was not masked"
+    assert "--tmpfs" in " ".join(plan_argv(manager, thread_id, root)), "no mask was planned"
+
+
+def plan_argv(manager, thread_id, root) -> list[str]:
+    """The arguments the *current* config would build, for assertions about the plan (no daemon)."""
+    return sc.plan_container(manager.config, thread_id, root).argv
+
+
+async def test_a_relative_hidden_name_hides_the_file_in_the_mount(thread):
+    """The documented default is the relative name `secret.key`. It must resolve against the mounted
+    directory, which is the thread's own — not the server's working directory."""
+    manager, thread_id, root = thread
+    (root / "secret.key").write_text("SECRET")
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=("secret.key",))
+    await manager.remove(thread_id)
+    result = await run(thread, "cat /workspace/secret.key 2>&1; echo rc=$?")
+    assert "SECRET" not in text(result), "a relative hidden name did not hide the workspace file"
+    assert (root / "secret.key").read_text() == "SECRET", "the real file on the host was changed"
+
+
+async def test_mounting_the_home_is_refused_rather_than_exposed(thread):
+    """`working_directory="~"` is a supported value; mounting it would expose the whole home. The
+    manager refuses (fails closed) instead of starting a container over it."""
+    manager, thread_id, _ = thread
+    with pytest.raises(sc.ShellContainerError, match="home directory"):
+        await manager.run(thread_id=thread_id, workspace_root=Path.home(),
+                          command="cat ~/.ssh/id_rsa 2>&1 || true", timeout=30)
 
 
 async def test_a_named_hidden_file_in_the_workspace_is_empty(thread):

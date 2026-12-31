@@ -21,12 +21,16 @@ What the command gets (design sections 3-5):
 * the uid/gid from `ShellDockerConfig` (the operator's by default), so files it writes into the
   shared workspace keep the operator's ownership on Linux.
 
-What it must not reach (design section 3): the database, `secret.key` and the server's home. The
-home is simply absent — only the workspace is mounted — and the files that *can* sit inside the
-workspace (with `OPENBOT_ROOT_DIRECTORY` the state directory is `<root>/.openbot`, and
-`WORKSPACE_ROOT` may be the repository itself) are masked: the state directory by a tmpfs, and the
-database, `secret.key` and the MCP token key by mounting `/dev/null` over them. See `plan_container`
-and `hidden_files`.
+What it must not reach (design section 3): the database, `secret.key` and the server's home. The home
+is absent unless the thread's own working directory *is* the home — only that directory is mounted.
+Inside the mount two things are hidden from the command: the state directory, wherever the resolved
+`OPENBOT_ROOT_DIRECTORY` puts it, and `ShellDockerConfig.hidden_files`. Both positions are
+*computed*, not assumed: the state directory is not necessarily `.openbot` at the top of the mount
+(the mount is the thread's directory, which may be any absolute or `~/` path), and a relative hidden
+name is resolved against the mounted directory rather than the server's working directory. A path
+outside the mount is unreachable and needs no mask; a mount that *is* the state directory, or that
+sits inside something the operator asked to hide, is refused rather than exposed. See
+`container_masks`.
 """
 from __future__ import annotations
 
@@ -46,10 +50,13 @@ THREAD_LABEL = "openbot.thread"       # ...so a restart can tell its own contain
 IMAGE_LABEL = "openbot.image"
 NAME_PREFIX = "openbot-shell-"
 WORKSPACE = "/workspace"
-# The state directory (database, secret.key, tool output) as seen from inside the container. Mounted
-# as a tmpfs so the real one — the same path in a workspace that is also a root directory — is not
-# reachable. Tools are not allowed to touch it anyway (workspace.STATE_DIR).
-STATE_DIR_IN_CONTAINER = f"{WORKSPACE}/.openbot"
+# The state directory's name (workspace.STATE_DIR) and its position in the container when no root
+# directory is set: exactly where the app itself keeps `.openbot` under a workspace. Masked by a
+# tmpfs when anything is mounted at that path. When OPENBOT_ROOT_DIRECTORY *is* set the state
+# directory is `<root>/.openbot` and may sit deeper inside the mount — `container_masks` moves the
+# mask to the resolved position rather than assuming this one.
+STATE_DIR_NAME = ".openbot"
+STATE_DIR_IN_CONTAINER = f"{WORKSPACE}/{STATE_DIR_NAME}"
 HOME_IN_CONTAINER = "/tmp"
 # PATH inside the container: the standard one, not the server's (which points at its venv).
 CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -129,33 +136,149 @@ def container_name(thread_id: str) -> str:
     return f"{NAME_PREFIX}{thread_id}"
 
 
-def hidden_files(config: ShellDockerConfig, workspace_root: Path) -> list[Path]:
-    """The files to mask that are actually inside the mount: a path outside the workspace is not
-    reachable from the container in the first place, so there is nothing to do for it."""
+@dataclass(frozen=True)
+class ContainerMasks:
+    """What the container plan hides *inside* the mount, as container paths.
+
+    `tmpfs` directories are replaced by an empty filesystem; `files` are replaced by `/dev/null`
+    (readable, empty, writes discarded, the host file untouched). `unplaced` names configured entries
+    that could not be turned into a path at all, so a caller can report them instead of pretending
+    they were masked."""
+
+    tmpfs: tuple[str, ...]
+    files: tuple[str, ...]
+    unplaced: tuple[str, ...] = ()
+
+
+def _placements(raw: str, root: Path, config_root: Path | None) -> list[Path]:
+    """Every host path one configured mask could refer to. An absolute path is itself. A relative
+    name is tried under the mount first — "mask this name wherever the command can see it" — and then
+    under WORKSPACE_ROOT, which the docs say such a name is relative to. (Resolving against the
+    *server's working directory* instead is how a name used to point at a path the mount did not have
+    and then vanish without a word.)"""
+    entry = Path(raw).expanduser()
+    if entry.is_absolute():
+        return [_resolve(entry)]
+    bases = [root] if config_root is None else [root, config_root]
+    return [_resolve(base / entry) for base in bases]
+
+
+def _resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):     # ValueError: an embedded null byte, say
+        return None
+
+
+def container_masks(config: ShellDockerConfig, workspace_root: Path) -> ContainerMasks:
+    """The masks for a mount of `workspace_root`, with every position *computed*.
+
+    There is no fixed place to hide. The mount is the thread's own directory, which may be any
+    absolute or `~/` path; the server's state directory is `<OPENBOT_ROOT_DIRECTORY>/.openbot` or the
+    directory holding a local database, so it may sit anywhere — deep inside the mount, or nowhere
+    near it. So the server's state directory (database, `secret.key`) is masked wherever it resolves
+    *inside* the mount, and the conventional `<workspace>/.openbot` is masked too — another instance
+    rooted at this workspace would keep its own database and `secret.key` there.
+
+    Only paths that already exist are masked, except the server's own state directory: Docker creates
+    a missing mask target *on the host*, so masking an absent name would leave a stray directory (or
+    character device) in the operator's working directory. The server's state directory is the one
+    exception because it is the server's own path (created at startup anyway) and because masking it
+    unconditionally is what keeps a `secret.key` written *after* the container was created hidden —
+    the mask is fixed when the container is made, so it cannot wait for the file to appear.
+
+    Fails closed, rather than exposing the mount, when hiding would have to cover the whole mount:
+    the thread's directory *is* the server's state directory, or *is* a configured entry. It likewise
+    refuses a mount that is the server's home directory or contains it — the whole home, dotfiles and
+    `~/.ssh` included, would be in the command's reach and no mask can cover that (design section 3,
+    criterion 3: the rest of the home must not be readable from inside)."""
     root = Path(workspace_root).resolve()
-    hidden: list[Path] = []
+    home = _resolve(Path.home())
+
+    if home is not None and (root == home or root in home.parents):
+        raise ShellContainerError(
+            f"refusing to mount {root} for a shell command: it is the server's home directory (or "
+            "contains it), so the container would have the operator's whole home — dotfiles, "
+            "~/.ssh, other projects — in reach, which this mode is meant to prevent")
+
+    state = _resolve(Path(config.state_dir)) if config.state_dir is not None else None
+    if state is not None and state == root:
+        raise ShellContainerError(
+            f"{root} is OpenBot's state directory: mounting it would hand the command the database "
+            "and secret.key, and masking the whole mount would leave nothing to run the command in")
+
+    def inside(path: Path | None) -> str | None:
+        """The in-container path for a host path strictly inside the mount, else None."""
+        if path is None or root not in path.parents:
+            return None
+        return f"{WORKSPACE}/{path.relative_to(root).as_posix()}"
+
+    tmpfs: list[str] = []
+    files: list[str] = []
+    unplaced: list[str] = []
+    hidden: set[str] = set()
+
+    def add(host: Path, container_path: str, as_dir: bool | None = None) -> None:
+        hidden.add(container_path)
+        directory = host.is_dir() if as_dir is None else as_dir
+        (tmpfs if directory else files).append(container_path)
+
+    def covered(container_path: str) -> bool:
+        return any(container_path == m or container_path.startswith(f"{m}/") for m in hidden)
+
+    # This server's own state directory, wherever it lands inside the mount — masked whether or not it
+    # exists yet, because the mask is fixed when the container is created and the database (or a
+    # later-written secret.key) must not appear inside a container that is already running.
+    state_in_container = inside(state)
+    if state is not None and state_in_container is not None:
+        add(state, state_in_container, as_dir=True if not state.exists() else None)
+
+    # The conventional state directory of a workspace that is also a root directory: masked only if
+    # it is really there, so an unrelated workspace is not given a stray `.openbot` directory.
+    conventional = root / STATE_DIR_NAME
+    conventional_in_container = inside(conventional)
+    if conventional_in_container is not None and not covered(conventional_in_container) \
+            and conventional.exists():
+        add(conventional, conventional_in_container)
+
+    config_root = _resolve(Path(config.workspace_root)) if config.workspace_root else None
     for raw in config.hidden_files:
-        try:
-            path = Path(raw).resolve()
-        except OSError:
+        placements = _placements(raw, root, config_root)
+        if not any(place is not None for place in placements):
+            unplaced.append(raw)
             continue
-        if path.is_file() and (path == root or root in path.parents):
-            hidden.append(path)
-    return hidden
+        for path in placements:
+            if path is None:
+                continue
+            if path == root:
+                raise ShellContainerError(
+                    f"{raw!r} is the thread's own working directory: masking the whole mount would "
+                    "leave nothing to run the command in")
+            container_path = inside(path)
+            if container_path is None:
+                continue            # outside the mount: not reachable from the container anyway
+            if covered(container_path):
+                break               # already hidden wholesale by a tmpfs above it
+            if not path.exists():
+                continue            # nothing there to hide (a mask would create it in the workspace)
+            add(path, container_path)
+            break
+
+    return ContainerMasks(tuple(tmpfs), tuple(files), tuple(unplaced))
 
 
 @dataclass(frozen=True)
 class ContainerPlan:
     name: str
     argv: list[str]          # `docker` arguments that create the container
-    hidden: list[Path]       # host files the plan masks
+    masks: ContainerMasks    # what the plan hides inside the mount
 
 
 def plan_container(config: ShellDockerConfig, thread_id: str, workspace_root: Path) -> ContainerPlan:
     """The `docker run` for one thread's container. Pure, so the unit tests can check the mounts and
     the environment without a daemon (which is the point of keeping it out of the class below)."""
     root = Path(workspace_root).resolve()
-    hidden = hidden_files(config, root)
+    masks = container_masks(config, root)
     name = container_name(thread_id)
     argv = ["run", "-d", "--name", name,
             "--init",                       # a PID 1 that reaps what killed commands leave behind
@@ -163,14 +286,20 @@ def plan_container(config: ShellDockerConfig, thread_id: str, workspace_root: Pa
             "--label", f"{CONTAINER_LABEL}=1", "--label", f"{THREAD_LABEL}={thread_id}",
             "--label", f"{IMAGE_LABEL}={config.image}",
             "-v", f"{root}:{WORKSPACE}", "-w", WORKSPACE,
-            "--tmpfs", STATE_DIR_IN_CONTAINER,
             *_env_args()]
-    for path in hidden:
+    for path in masks.tmpfs:
+        # An empty filesystem over the state directory: anything the real one holds is gone from the
+        # container, and the host's copy is untouched.
+        argv += ["--tmpfs", path]
+    for path in masks.files:
         # A bind mount over the file: reading it returns EOF, writing is a no-op, and the real file
         # on the host is untouched.
-        argv += ["-v", f"/dev/null:{WORKSPACE}/{path.relative_to(root).as_posix()}"]
+        argv += ["-v", f"/dev/null:{path}"]
     argv += ["--entrypoint", "sh", config.image, "-c", READINESS]
-    return ContainerPlan(name=name, argv=argv, hidden=hidden)
+    if masks.unplaced:
+        log.warning("shell container for thread %s: could not place these hidden files: %s",
+                    thread_id, ", ".join(masks.unplaced))
+    return ContainerPlan(name=name, argv=argv, masks=masks)
 
 
 def _why(done: _Done) -> str:
