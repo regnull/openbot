@@ -1,0 +1,270 @@
+"""The container mode against the real Docker daemon (#449).
+
+Opt-in: `uv run pytest -m docker` (the default suite deselects `docker`, so CI does not run these —
+see the README section). They start real containers, so each test class removes its own.
+
+These are the checks the unit tests cannot make: that the command really runs in another filesystem,
+that the server's environment and secrets are really out of reach, that the network really is
+unreachable, and that a timeout really stops the tree and not just the `docker exec` client. Each one
+is written so it fails on the host path (which is exactly what "did the confinement hold" means).
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+from langchain.tools import ToolRuntime
+
+import openbot.tools.builtin.shell_container as sc
+from openbot.config import ShellDockerConfig
+from openbot.tools.builtin.shell import run_shell
+from openbot.tools.context import RunContext
+
+pytestmark = pytest.mark.docker
+
+# A small image with bash, setsid, git, ps and python3 (the default; override with OPENBOT_TEST_IMAGE).
+IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", sc.__dict__.get("DEFAULT_TEST_IMAGE", "python:3.14-bookworm"))
+SENTINEL = "sk-sentinel-in-the-server-environment"
+
+
+def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def daemon():
+    if shutil.which("docker") is None or docker("info", check=False).returncode != 0:
+        pytest.skip("Docker is not available")
+    if docker("image", "inspect", IMAGE, check=False).returncode != 0:
+        docker("pull", IMAGE)
+
+
+@pytest.fixture
+async def thread(tmp_path):
+    """A manager for one test, cleaned up after (the container is named from a unique thread id)."""
+    manager = sc.ShellContainerManager(ShellDockerConfig(image=IMAGE, uid=str(os.getuid()),
+                                                         gid=str(os.getgid()), hidden_files=()))
+    thread_id = f"live-{os.urandom(4).hex()}"
+    # The workspace the command is confined to, with a file outside it and a file inside it.
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (tmp_path / "outside").write_text("outside\n")
+    yield manager, thread_id, root
+    await manager.remove(thread_id)
+
+
+async def run(thread, command: str, timeout: int = 60, cwd: Path | None = None) -> sc.ShellResult:
+    manager, thread_id, root = thread
+    return await manager.run(thread_id=thread_id, workspace_root=root, command=command,
+                             timeout=timeout, cwd=cwd)
+
+
+def text(result: sc.ShellResult) -> str:
+    """Both streams, decoded — the container path returns bytes, as the host path does."""
+    return result.stdout.decode() + result.stderr.decode()
+
+
+def out(result: sc.ShellResult) -> str:
+    return result.stdout.decode()
+
+
+# --- criterion 2: it runs in a container, only the workspace is mounted, no server environment --------
+
+async def test_the_command_runs_in_a_container(thread):
+    result = await run(thread, "cat /proc/1/cgroup 2>/dev/null; test -f /.dockerenv && echo IN-DOCKER")
+    assert result.exit_code == 0
+    assert "IN-DOCKER" in text(result), "the command did not run in a container"
+
+
+async def test_only_the_workspace_is_mounted(thread):
+    _, _, root = thread
+    (root / "inside.txt").write_text("inside\n")
+    result = await run(thread, "cat inside.txt; ls /; test -e /Users && echo HOST-FS-LEAKED")
+    assert "inside" in out(result)
+    assert "HOST-FS-LEAKED" not in text(result), "a host path outside the workspace is visible"
+
+
+async def test_the_workspace_is_the_working_directory(thread):
+    result = await run(thread, "pwd")
+    assert out(result).strip() == sc.WORKSPACE
+
+
+async def test_no_server_environment_reaches_the_command(thread, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", SENTINEL)
+    monkeypatch.setenv("OPENBOT_SECRET", SENTINEL)
+    result = await run(thread, "env")
+    assert SENTINEL not in text(result), "the server's environment leaked into the command"
+    assert "OPENAI_API_KEY" not in out(result)
+    # ...and the same is true for the container itself, which is started long after the env is set.
+    manager, thread_id, root = thread
+    await manager.remove(thread_id)
+    result = await run(thread, "env")
+    assert SENTINEL not in text(result)
+
+
+async def test_the_command_runs_as_the_configured_user(thread):
+    result = await run(thread, "id -u; id -g")
+    assert out(result).split() == [str(os.getuid()), str(os.getgid())]
+
+
+async def test_files_written_into_the_workspace_keep_the_operator_ownership(thread):
+    _, _, root = thread
+    await run(thread, "printf 'made\\n' > from-container.txt")
+    created = root / "from-container.txt"
+    assert created.read_text() == "made\n"
+    if os.name == "posix" and os.getuid() != 0:
+        assert created.stat().st_uid == os.getuid()
+
+
+async def test_state_persists_between_commands(thread):
+    await run(thread, "echo kept > /tmp/state.txt")
+    result = await run(thread, "cat /tmp/state.txt")
+    assert out(result).strip() == "kept"
+
+
+async def test_cwd_inside_the_workspace_is_honoured(thread):
+    _, _, root = thread
+    (root / "sub").mkdir()
+    result = await run(thread, "pwd", cwd=root / "sub")
+    assert out(result).strip() == f"{sc.WORKSPACE}/sub"
+
+
+# --- criterion 3: the database, secret.key and the home are unreachable ------------------------------
+
+async def test_the_workspace_state_directory_is_hidden(thread, tmp_path):
+    """With OPENBOT_ROOT_DIRECTORY the state dir (database, secret.key) is <root>/.openbot. The
+    manager masks it with a tmpfs, so a workspace that is also the root does not expose it."""
+    manager, thread_id, root = thread
+    state = root / ".openbot"
+    state.mkdir()
+    (state / "openbot.db").write_text("SQLite format 3\x00DATABASE")
+    (state / "secret.key").write_text("SECRET")
+    await manager.remove(thread_id)
+    result = await run(thread, "ls -a /workspace; cat /workspace/.openbot/secret.key 2>&1 || true")
+    assert "SECRET" not in text(result), "the state directory's secret.key was readable"
+    assert "openbot.db" not in out(result), "the state directory was not masked"
+
+
+async def test_a_named_hidden_file_in_the_workspace_is_empty(thread):
+    manager, thread_id, root = thread
+    (root / "secret.key").write_text("SECRET")
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(str(root / "secret.key"),))
+    await manager.remove(thread_id)
+    result = await run(thread, "cat /workspace/secret.key; echo rc=$?")
+    assert "SECRET" not in text(result), "a masked file was readable"
+    assert (root / "secret.key").read_text() == "SECRET", "the real file on the host was changed"
+
+
+async def test_the_server_home_is_not_mounted(thread):
+    home = Path.home()
+    result = await run(thread, f"test -e {home} && echo HOME-VISIBLE")
+    assert "HOME-VISIBLE" not in text(result)
+
+
+async def test_the_backend_process_environment_is_in_another_namespace(thread, monkeypatch):
+    """/proc is the container's own pid namespace, so the server's environ is not there — not even
+    under the container's PID 1, which is docker-init, not the backend."""
+    monkeypatch.setenv("OPENAI_API_KEY", SENTINEL)
+    manager, thread_id, root = thread
+    await manager.remove(thread_id)                       # restart so PID 1 sees the new environment
+    result = await run(thread, "cat /proc/1/environ | tr '\\0' '\\n'; echo ---; "
+                               "cat /proc/self/environ | tr '\\0' '\\n'")
+    assert SENTINEL not in text(result), "the server's environment is visible inside the container"
+    assert result.exit_code == 0
+
+
+# --- criterion 5: a timeout stops the tree, not just the client --------------------------------------
+
+async def test_a_timeout_stops_the_whole_command_tree(thread):
+    """The command starts a child that would outlive it; after the timeout neither may be running."""
+    manager, thread_id, root = thread
+    marker = root / "child-was-here"
+    command = (f"sh -c 'sleep 30; touch {marker}' & "
+               "echo started; sleep 30")
+    started = time.monotonic()
+    result = await run(thread, command, timeout=2)
+    assert result.timed_out is True
+    assert time.monotonic() - started < 20, "the timeout did not cut the command short"
+    await asyncio.sleep(1)
+    # The background child is gone too: if it were alive it would touch the marker.
+    assert not marker.exists(), "a background child survived the timeout"
+    ps = docker("exec", sc.container_name(thread_id), "sh", "-c",
+                "ps -eo args 2>/dev/null | grep -c '[s]leep 30' || true", check=False)
+    assert ps.stdout.strip() in ("0", ""), f"a killed command is still running: {ps.stdout!r}"
+
+
+async def test_a_cancel_stops_the_command_tree(thread):
+    manager, thread_id, root = thread
+    marker = root / "cancel-child"
+    task = asyncio.create_task(manager.run(
+        thread_id=thread_id, workspace_root=root,
+        command=f"sh -c 'sleep 30; touch {marker}' & sleep 30", timeout=60))
+    await asyncio.sleep(2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(1)
+    assert not marker.exists(), "a background child survived the cancel"
+
+
+# --- criterion 4: it fails closed --------------------------------------------------------------------
+
+async def test_a_missing_image_is_an_error_not_a_host_run(thread, monkeypatch):
+    manager, thread_id, root = thread
+    manager.config = ShellDockerConfig(image="openbot-no-such-image:does-not-exist",
+                                       uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=())
+    marker = root / "host-run"
+    result = None
+    with pytest.raises(sc.ShellContainerError):
+        result = await manager.run(thread_id=thread_id, workspace_root=root,
+                                   command=f"touch {marker}", timeout=30)
+    assert not marker.exists(), "the command fell back to the host"
+
+
+async def test_an_image_without_bash_fails_closed(thread):
+    manager, thread_id, root = thread
+    if docker("image", "inspect", "busybox:latest", check=False).returncode != 0:
+        docker("pull", "busybox:latest")
+    manager.config = ShellDockerConfig(image="busybox:latest", uid=str(os.getuid()),
+                                       gid=str(os.getgid()), hidden_files=())
+    with pytest.raises(sc.ShellContainerError, match="bash"):
+        await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=30)
+
+
+async def test_run_shell_reports_the_error_rather_than_running_on_the_host(thread, monkeypatch):
+    """The tool-level contract: a container that cannot start returns `error: ...`, never output."""
+    manager, thread_id, root = thread
+    manager.config = ShellDockerConfig(image="openbot-no-such-image:does-not-exist",
+                                       uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=())
+    ctx = RunContext("b", "bot", "Bot", thread_id, "r", root, None, shell_containers=manager)
+    rt = ToolRuntime(context=ctx, store=None, state={}, tool_call_id="c", config={},
+                     stream_writer=lambda *_: None)
+    out = await run_shell.ainvoke({"command": "echo should-not-run", "runtime": rt})
+    assert out.startswith("error:")
+    assert "should-not-run" not in out
+
+
+# --- criterion 4/5 combined: recovery ------------------------------------------------------------------
+
+async def test_a_dead_container_is_recreated_transparently(thread):
+    manager, thread_id, root = thread
+    await run(thread, "echo one")
+    docker("rm", "-f", sc.container_name(thread_id))
+    result = await run(thread, "echo two")
+    assert out(result).strip() == "two", "the thread did not recover from a dead container"
+
+
+async def test_removing_the_container_frees_the_name(thread):
+    manager, thread_id, root = thread
+    await run(thread, "true")
+    await manager.remove(thread_id)
+    inspect = docker("inspect", sc.container_name(thread_id), check=False)
+    assert inspect.returncode != 0, "the container was not removed"
+    # And the thread can start a fresh one.
+    assert out(await run(thread, "echo fresh")).strip() == "fresh"

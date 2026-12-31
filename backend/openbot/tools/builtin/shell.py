@@ -7,11 +7,34 @@ import sys
 from langchain.tools import ToolRuntime, tool
 
 from openbot.tools.builtin.git_for_windows import INSTALL_HINT, find_git_bash
+from openbot.tools.builtin.shell_container import ShellContainerError, ShellContainerManager
 from openbot.tools.builtin.workspace import cap, resolve_in_workspace
 from openbot.tools.context import RunContext
 
 # PATH for commands run as SHELL_USER: the standard one, not the server's (which points at its venv).
 SHELL_USER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+async def _run_in_container(command: str, runtime: ToolRuntime[RunContext],
+                            containers: ShellContainerManager, workdir, timeout: int) -> str:
+    """`run_shell` with OPENBOT_SHELL_DOCKER set: the command runs in the thread's container. A
+    failure to *start* it there is an error result, never a fallback to the host (design section 4)."""
+    try:
+        result = await containers.run(thread_id=runtime.context.thread_id,
+                                      workspace_root=runtime.context.workspace_root,
+                                      command=command, timeout=timeout, cwd=workdir)
+    except ShellContainerError as e:
+        return f"error: {e}"
+    if result.timed_out:
+        return f"error: command timed out after {timeout}s"
+    parts = [f"exit code: {result.exit_code}"]
+    if result.stdout:
+        parts.append("stdout:\n" + result.stdout.decode(errors="replace"))
+    if result.stderr:
+        parts.append("stderr:\n" + result.stderr.decode(errors="replace"))
+    return cap("\n".join(parts), runtime.context.shell_output_cap,
+               hint="pipe through head/tail/grep or use --name-only style flags to get less output; to read code use read_file with a line range",
+               workspace_root=runtime.context.workspace_root)
 
 
 def _as_shell_user(name: str) -> tuple[list[str], dict[str, str]]:
@@ -63,6 +86,12 @@ async def run_shell(command: str, runtime: ToolRuntime[RunContext], cwd: str | N
         workdir = resolve_in_workspace(runtime.context.workspace_root, cwd)
     except ValueError as e:
         return f"error: {e}"
+    workdir.mkdir(parents=True, exist_ok=True)
+    containers = runtime.context.shell_containers
+    if containers is not None:
+        # OPENBOT_SHELL_DOCKER: the command runs in the thread's container. Nothing below this point
+        # runs it on the host — every failure comes back as an error result.
+        return await _run_in_container(command, runtime, containers, workdir, timeout)
     if sys.platform == "win32":
         bash = find_git_bash()
         if bash is None:
@@ -84,7 +113,6 @@ async def run_shell(command: str, runtime: ToolRuntime[RunContext], cwd: str | N
             prefix, env = _as_shell_user(user)
         except KeyError:
             return f"error: SHELL_USER {user!r} does not exist on this system"
-    workdir.mkdir(parents=True, exist_ok=True)
     try:
         proc = await asyncio.create_subprocess_exec(
             *prefix, shell, "-lc", command, cwd=str(workdir), env=env,

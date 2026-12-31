@@ -1259,6 +1259,7 @@ class Runner:
                 tool_output_cap=self.s.settings.tool_output_cap,
                 shell_output_cap=self.s.settings.shell_output_cap,
                 shell_user=self.s.settings.shell_user,
+                shell_containers=self.s.shell_containers,
             )
             agent = self._build_agent(bot, system_prompt, triggers)
             # The model-call limit is the real cap; the graph's recursion limit only has to be high enough

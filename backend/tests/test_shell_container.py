@@ -1,0 +1,621 @@
+"""`run_shell` in a per-thread container, without Docker (#449).
+
+These run in the default suite: everything that would touch the daemon is behind the module-level
+seams (`_docker`, `_spawn`) or the config, so a machine with no Docker at all still exercises the
+decisions — which arguments are built, what happens when the container will not start, and that a
+timeout or a cancel stops the whole command tree rather than just the client. The checks that need a
+real daemon live in `test_shell_container_live.py` under the opt-in `docker` marker.
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+from langchain.tools import ToolRuntime
+
+import openbot.tools.builtin.shell as shell_mod
+import openbot.tools.builtin.shell_container as sc
+from openbot.config import Settings, ShellDockerConfig
+from openbot.tools.builtin.shell import run_shell
+from openbot.tools.context import RunContext
+
+
+def ctx(root: Path, **kw) -> RunContext:
+    root.mkdir(parents=True, exist_ok=True)
+    return RunContext("b", "bot", "Bot", "t-1", "r", root.resolve(), None, **kw)
+
+
+def rt(root: Path, **kw) -> ToolRuntime:
+    return ToolRuntime(context=ctx(root, **kw), store=None, state={}, tool_call_id="c",
+                       config={}, stream_writer=lambda *_: None)
+
+
+def manager(image: str = "test/image:1") -> sc.ShellContainerManager:
+    return sc.ShellContainerManager(ShellDockerConfig(image=image, uid="1000", gid="1000",
+                                                      hidden_files=()))
+
+
+class FakeProc:
+    """The bit of asyncio.subprocess.Process the manager's command path uses."""
+
+    def __init__(self, out: bytes = b"", err: bytes = b"", rc: int = 0, hang: bool = False) -> None:
+        self._out, self._err, self._rc, self._hang = out, err, rc, hang
+        self.returncode: int | None = None
+        self.killed = False
+        self.started = asyncio.Event()
+
+    async def communicate(self, _input=None):
+        self.started.set()
+        if self._hang:
+            await asyncio.Event().wait()          # never returns; the caller's timeout fires
+        self.returncode = self._rc
+        return self._out, self._err
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    async def wait(self):
+        return self.returncode
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    """Record every control command and every command client, so a test can assert on the trace."""
+    seen: dict[str, list] = {"docker": [], "spawned": []}
+    done: dict[str, sc._Done] = {}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        for key, value in done.items():
+            if args[:len(key.split())] == tuple(key.split()):
+                return value
+        if args[0] == "run":
+            return sc._Done(0, "containerid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    return seen, done
+
+
+def _is_docker(*args) -> bool:
+    return args and args[0] == "docker"
+
+
+# --- the switch itself (criterion 1) -------------------------------------------------------------------
+
+def test_shell_docker_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.shell_docker is False
+    assert settings.shell_docker_config is None
+
+
+def test_shell_docker_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", "alpine:3")
+    settings = Settings(_env_file=None)
+    config = settings.shell_docker_config
+    assert config is not None and config.image == "alpine:3"
+
+
+def test_shell_docker_off_values(monkeypatch):
+    for value in ("", "0", "false", "no", "off"):
+        monkeypatch.setenv("OPENBOT_SHELL_DOCKER", value)
+        assert Settings(_env_file=None).shell_docker is False, value
+
+
+def test_shell_docker_hidden_files_default_and_csv(monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert [Path(p).name for p in config.hidden_files] == ["secret.key", "mcp_token.key", ".env"]
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "a.key, b.key")
+    config = Settings(_env_file=None).shell_docker_config
+    assert [Path(p).name for p in config.hidden_files] == ["a.key", "b.key"]
+
+
+def test_shell_docker_is_not_runtime_editable():
+    # The settings API can only set keys in TUNABLES, so leaving it out is what stops a bot from
+    # switching the sandbox off with a PATCH /settings call.
+    from openbot.runtime.app_settings import TUNABLES
+    assert not [k for k in TUNABLES if k.startswith("shell_docker")]
+    assert set(TUNABLES).isdisjoint(Settings.model_fields.keys() - set(TUNABLES))
+
+
+# --- the container's arguments (criteria 2 and 3) ------------------------------------------------------
+
+def test_plan_mounts_the_thread_workspace_and_nothing_else(tmp_path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ()), "t-1", ws)
+    argv = plan.argv
+    assert plan.name == "openbot-shell-t-1"
+    assert argv[:4] == ["run", "-d", "--name", "openbot-shell-t-1"]
+    assert "--network" in argv and argv[argv.index("--network") + 1] == "none"
+    assert "--init" in argv
+    assert f"{ws.resolve()}:{sc.WORKSPACE}" in argv
+    assert argv[argv.index("-w") + 1] == sc.WORKSPACE
+    assert "--tmpfs" in argv and argv[argv.index("--tmpfs") + 1] == sc.STATE_DIR_IN_CONTAINER
+    # Exactly one host bind mount: the workspace. Nothing from the server's home or the state dir.
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "-v"] == [f"{ws.resolve()}:{sc.WORKSPACE}"]
+    assert "openbot.shell=1" in argv and "openbot.thread=t-1" in argv
+
+
+def test_plan_passes_no_server_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-sentinel")
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:////data/openbot.db")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ()), "t-1", ws)
+    env = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-e"]
+    assert env == ["HOME=/tmp", "USER=openbot", "LOGNAME=openbot", "LANG=C.UTF-8",
+                   f"PATH={sc.CONTAINER_PATH}"]
+    # An env var being *set in the server* must not add a flag, so the client's environ is never read.
+    assert not [e for e in env if e.startswith(("OPENAI_API_KEY=", "DATABASE_URL="))]
+
+
+def test_plan_masks_the_state_dir_and_named_files(tmp_path):
+    ws = tmp_path / "workspace"
+    (ws / ".openbot").mkdir(parents=True)
+    (ws / "secret.key").write_text("k")
+    (ws / "sub").mkdir()
+    (ws / "sub" / "mcp_token.key").write_text("k")
+    config = ShellDockerConfig("img:1", "1000", "1000",
+                               (str(ws / "secret.key"), str(ws / "sub" / "mcp_token.key"),
+                                str(tmp_path / "outside.key")))
+    plan = sc.plan_container(config, "t-1", ws)
+    masks = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v"]
+    assert f"/dev/null:{sc.WORKSPACE}/secret.key" in masks
+    assert f"/dev/null:{sc.WORKSPACE}/sub/mcp_token.key" in masks
+    # The state directory is masked wholesale by the tmpfs, so its files never need a mount of their own.
+    assert f"/dev/null:{sc.WORKSPACE}/.openbot" not in masks
+    # A file outside the mount is not reachable from the container, so there is nothing to mask.
+    assert not [m for m in masks if "outside.key" in m]
+
+
+def test_hidden_files_under_a_subdirectory_workspace_are_left_alone(tmp_path):
+    # The runner hands the *thread's* directory, which is a subdirectory of WORKSPACE_ROOT by default.
+    # secret.key sits beside the workspace then, not inside it, so the mount already excludes it.
+    root = tmp_path / "workspace"
+    (root / "thread").mkdir(parents=True)
+    (root / "secret.key").write_text("k")
+    config = ShellDockerConfig("img:1", "1000", "1000", (str(root / "secret.key"),))
+    plan = sc.plan_container(config, "t-1", root / "thread")
+    assert [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v"] == \
+        [f"{(root / 'thread').resolve()}:{sc.WORKSPACE}"]
+
+
+def test_readiness_checks_for_bash_and_setsid(tmp_path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    argv = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ()), "t-1", ws).argv
+    assert argv[-5:-3] == ["--entrypoint", "sh"]
+    assert argv[-3] == "img:1"
+    assert "command -v bash" in argv[-1] and "command -v setsid" in argv[-1]
+
+
+# --- running a command ---------------------------------------------------------------------------------
+
+async def test_run_runs_the_command_in_the_container(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    proc = FakeProc(b"hello\n", b"", 0)
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        return proc
+
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+    ws = tmp_path / "workspace"
+    mgr = manager()
+    result = await mgr.run(thread_id="t-1", workspace_root=ws, command="echo hello", timeout=5)
+    assert (result.exit_code, result.stdout, result.stderr) == (0, b"hello\n", b"")
+    argv = seen["spawned"][0]
+    assert argv[0] == "exec"
+    assert argv[argv.index("--user") + 1] == "1000:1000"
+    assert argv[argv.index("--workdir") + 1] == sc.WORKSPACE
+    # The command is the last argument, and it is run through setsid so it leads its own group.
+    assert argv[-1] == "echo hello"
+    assert "setsid" in argv and "--wait" in argv
+    # The server's own environment is never handed to the command.
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "-e"] == \
+        ["HOME=/tmp", "USER=openbot", "LOGNAME=openbot", "LANG=C.UTF-8", f"PATH={sc.CONTAINER_PATH}"]
+
+
+async def test_run_uses_the_threads_cwd_inside_the_workspace(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    (ws / "sub").mkdir(parents=True)
+    await manager().run(thread_id="t-1", workspace_root=ws, command="pwd", timeout=5,
+                        cwd=ws / "sub")
+    assert seen["spawned"][0][seen["spawned"][0].index("--workdir") + 1] == f"{sc.WORKSPACE}/sub"
+
+
+async def _ok(seen, argv):
+    seen["spawned"].append(argv)
+    return FakeProc(b"", b"", 0)
+
+
+async def test_container_is_reused_across_commands(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    for _ in range(3):
+        await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 1
+
+
+async def test_two_threads_get_two_containers(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    await mgr.run(thread_id="t-2", workspace_root=ws, command="true", timeout=5)
+    runs = [c for c in seen["docker"] if c[0] == "run"]
+    assert sorted(c[c.index("--name") + 1] for c in runs) == ["openbot-shell-t-1", "openbot-shell-t-2"]
+
+
+async def test_a_dead_container_is_recreated(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    seen["docker"].clear()                                   # the container disappears while idle
+    monkeypatch.setattr(sc, "_docker", _inspect_says_dead(seen))
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert [c[0] for c in seen["docker"] if c[0] == "run"] == ["run"]
+
+
+def _inspect_says_dead(seen):
+    """The cached container is gone (`inspect` fails); the replacement inspects as running."""
+    state = {"recreated": False}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "inspect":
+            if state["recreated"]:
+                return sc._Done(0, "true\n", "")
+            return sc._Done(1, "", "Error: No such container")
+        if args[0] == "run":
+            state["recreated"] = True
+            return sc._Done(0, "newid\n", "")
+        return sc._Done(0, "", "")
+    return fake_docker
+
+
+# --- fails closed (criterion 4) ------------------------------------------------------------------------
+
+async def test_missing_docker_binary_fails_closed(tmp_path, monkeypatch):
+    """A host with no `docker` at all is an error result, not a host run. Exercises the real
+    conversion in `_docker`, so removing it (letting FileNotFoundError escape) fails this test."""
+    async def no_binary(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_binary)
+    with pytest.raises(sc.ShellContainerError, match="docker is not available"):
+        await manager().run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+
+
+async def test_bad_image_fails_closed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(125, "", "Unable to find image 'nope:1' locally")
+        if args[0] == "inspect":
+            return sc._Done(1, "", "Error: No such container")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+
+    async def no_spawn(*args):
+        raise AssertionError("the command must not be started when the container will not start")
+    monkeypatch.setattr(sc, "_spawn", no_spawn)
+    with pytest.raises(sc.ShellContainerError, match="Unable to find image"):
+        await manager("nope:1").run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+
+
+async def test_image_that_cannot_run_our_command_fails_closed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    state = {"inspections": 0}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            state["inspections"] += 1
+            return sc._Done(0, "false\n", "")      # the readiness check exited at once
+        if args[0] == "logs":
+            return sc._Done(0, "", "openbot: this image needs bash and setsid\n")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    with pytest.raises(sc.ShellContainerError, match="needs bash and setsid"):
+        await manager("busybox").run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+    # The half-started container is not left behind, and the command never ran.
+    assert ["rm", "-f", "cid"] in [list(c) for c in seen["docker"]]
+
+
+async def test_a_path_docker_cannot_share_fails_closed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(125, "", "docker: Error response from daemon: Mounts denied: "
+                                     "The path /usr/share/doc is not shared from the host")
+        return sc._Done(1, "", "Error: No such container")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    with pytest.raises(sc.ShellContainerError, match="Mounts denied"):
+        await manager().run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+
+
+async def test_run_shell_returns_an_error_and_never_runs_on_the_host(tmp_path, monkeypatch):
+    """The whole point of the mode: a container that will not start is an error, not a fallback."""
+    host_calls = []
+    real = asyncio.create_subprocess_exec
+
+    async def spy(*args, **kwargs):
+        host_calls.append(args)
+        return await real(*args, **kwargs)
+
+    async def no_docker(*args, **kwargs):
+        raise sc.ShellContainerError("docker is not available")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    monkeypatch.setattr(sc, "_docker", no_docker)
+    r = rt(tmp_path, shell_containers=manager())
+    out = await run_shell.ainvoke({"command": "touch ran", "runtime": r})
+    assert out.startswith("error:") and "docker is not available" in out
+    assert not (tmp_path / "ran").exists()
+    assert not [c for c in host_calls if c[0] in ("bash", "sh")]
+
+
+async def test_run_shell_without_the_mode_still_runs_on_the_host(tmp_path, monkeypatch):
+    from openbot.tools.builtin.workspace import cap
+    monkeypatch.setattr(shell_mod, "cap", cap)
+    out = await run_shell.ainvoke({"command": "echo host", "runtime": rt(tmp_path)})
+    assert "exit code: 0" in out and "host" in out
+
+
+async def test_run_shell_reports_the_container_output_in_the_host_format(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        return FakeProc(b"out\n", b"err\n", 3)
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+    out = await run_shell.ainvoke({"command": "false", "runtime": rt(tmp_path, shell_containers=manager())})
+    assert out.startswith("exit code: 3")
+    assert "stdout:\nout" in out and "stderr:\nerr" in out
+
+
+# --- timeout and cancel stop the tree (criterion 5) ----------------------------------------------------
+
+async def test_timeout_kills_the_process_group_inside_the_container(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    proc = FakeProc(hang=True)
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        return proc
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+    pgid_file = ""
+
+    async def fake_docker(*args, **kwargs):
+        nonlocal pgid_file
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            pgid_file = args[3]
+            return sc._Done(0, "4321\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    # The wrapper writes its pgid into the file the exec argv names, so record that path too.
+    result = await manager().run(thread_id="t-1", workspace_root=tmp_path, command="sleep 300",
+                                 timeout=0.05)
+    assert result.timed_out is True
+    assert result.exit_code == -1
+    assert [list(c) for c in seen["docker"] if c[:2] == ("exec", "cid")] == \
+        [["exec", "cid", "cat", pgid_file],
+         ["exec", "cid", "sh", "-c", "kill -s KILL -- -4321"],
+         ["exec", "cid", "sh", "-c", "kill -s 0 -- -4321"]]
+    assert pgid_file.startswith("/tmp/openbot-exec-")
+
+
+async def test_timeout_removes_the_container_when_the_group_cannot_be_killed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _hang(seen, a))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(0, "4321\n", "")
+        if args[2:4] == ["sh", "-c"] and "kill -s KILL" in args[4]:
+            return sc._Done(1, "", "sh: kill: No such process")   # the tree is already gone
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    await manager().run(thread_id="t-1", workspace_root=tmp_path, command="sleep 300", timeout=0.05)
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+
+
+async def _hang(seen, argv):
+    seen["spawned"].append(argv)
+    return FakeProc(hang=True)
+
+
+async def test_an_unreadable_pgid_removes_the_container(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _hang(seen, a))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(1, "", "cat: /tmp/x.pgid: No such file or directory")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    await manager().run(thread_id="t-1", workspace_root=tmp_path, command="sleep 300", timeout=0.05)
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+
+
+async def test_cancel_stops_the_tree_and_propagates(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    started = asyncio.Event()
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        proc = FakeProc(hang=True)
+
+        async def communicate(_input=None):
+            started.set()
+            await asyncio.Event().wait()
+        proc.communicate = communicate
+        return proc
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(0, "4321\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+
+    task = asyncio.create_task(manager().run(thread_id="t-1", workspace_root=tmp_path,
+                                             command="sleep 300", timeout=60))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ["exec", "cid", "sh", "-c", "kill -s KILL -- -4321"] in [list(c) for c in seen["docker"]]
+
+
+async def test_run_shell_reports_a_timeout_as_an_error(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _hang(seen, a))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(0, "4321\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    out = await run_shell.ainvoke({"command": "sleep 300", "timeout": 1,
+                                   "runtime": rt(tmp_path, shell_containers=manager())})
+    assert out == "error: command timed out after 1s"
+
+
+# --- lifecycle: reclaim and thread delete --------------------------------------------------------------
+
+class FakeServices:
+    def __init__(self, services, manager_):
+        self._services = services
+        self.shell_containers = manager_
+
+    def __getattr__(self, name):
+        return getattr(self._services, name)
+
+
+async def test_reclaim_adopts_live_threads_and_removes_orphans(services, monkeypatch, calls):
+    seen, _ = calls
+    from openbot.db.models import Thread
+    async with services.session_factory() as session:
+        session.add(Thread(id="live-thread", kind="chat", title="t", default_bot_actor_id=None))
+        await session.commit()
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, "aaa|live-thread\nbbb|gone-thread\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    mgr = manager()
+    services.shell_containers = mgr
+    await sc.reclaim(services)
+    assert mgr._ids == {"live-thread": "aaa"}
+    assert ["rm", "-f", "bbb"] in [list(c) for c in seen["docker"]]
+    # The adopted container is reused, not recreated, by the thread's next command.
+    seen["docker"].clear()
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    await mgr.run(thread_id="live-thread", workspace_root=services.settings.workspace_root,
+                  command="true", timeout=5)
+    assert not [c for c in seen["docker"] if c[0] == "run"]
+
+
+async def test_reclaim_is_a_no_op_without_the_mode(services, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sc, "_docker", lambda *a, **k: calls.append(a))
+    services.shell_containers = None
+    await sc.reclaim(services)
+    await sc.remove_thread(services, "t-1")
+    assert calls == []
+
+
+async def test_deleting_a_thread_removes_its_container(services, monkeypatch, calls):
+    seen, _ = calls
+    mgr = manager()
+    services.shell_containers = mgr
+    mgr.adopt("t-1", "cid")
+    await sc.remove_thread(services, "t-1")
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+    assert mgr._ids == {}
+
+
+async def test_a_container_that_is_not_ours_is_replaced(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    state = {"inspected": False, "removed": False}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run" and not state["removed"]:
+            return sc._Done(125, "", "Conflict. The container name is already in use")
+        if args[0] == "inspect":
+            state["inspected"] = True
+            # The name-conflict probe asks for the label; the liveness probe for State.Running only.
+            if any("Labels" in a for a in args):
+                # Someone else's container has our name; the thread label does not match.
+                return sc._Done(0, "true|some-other-thread\n", "")
+            return sc._Done(0, "true\n", "")
+        if args[0] == "rm":
+            state["removed"] = True
+            return sc._Done(0, "", "")
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    running = await manager()._ensure("t-1", tmp_path)
+    assert running == "cid"
+    trace = [list(c) for c in seen["docker"]]
+    assert ["rm", "-f", "openbot-shell-t-1"] in trace
+    # The stranger was removed and then our container was started in its place.
+    assert trace.index(["rm", "-f", "openbot-shell-t-1"]) < \
+        len(trace) - 1 - trace[::-1].index([c for c in trace if c[0] == "run"][-1])
