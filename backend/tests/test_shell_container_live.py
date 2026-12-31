@@ -14,6 +14,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -34,6 +35,15 @@ SENTINEL = "sk-sentinel-in-the-server-environment"
 
 def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
+
+
+def _run_unit_startup_test() -> subprocess.CompletedProcess:
+    """Run one node of the unit suite the way CI does, from `backend/`. Sync on purpose: callers run
+    it from an async test, and the child is a separate process."""
+    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                           "tests/test_logging.py::test_startup_logs_the_container_mode"],
+                          capture_output=True, text=True, check=False,
+                          cwd=Path(__file__).resolve().parents[1])
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -464,3 +474,34 @@ async def test_an_adopted_container_that_hides_less_is_not_used_for_the_first_co
     finally:
         await fresh.remove(thread_id)
     assert (root / "secret.key").read_text() == "PROD-SECRET-KEY", "the host key file was changed"
+
+
+async def test_the_unit_suite_does_not_reclaim_the_developers_containers(thread):
+    """Runs the real unit test that turns the container mode on, with a real labelled container
+    sitting on this daemon, and asserts it is still there afterwards.
+
+    `start_background` calls `reclaim()` when the mode is on (main.py:154-158), and `reclaim` removes
+    every `openbot.shell=1` container whose thread is not in *its* database. That unit test builds an
+    app against a throwaway database, so without the stub there it deletes the containers of whoever
+    runs the suite — their machine, their running commands. Driving the unit test as a subprocess is
+    what makes this a check of that test rather than of a stub written here: pytest runs its own
+    fixtures and its own monkeypatch. Run with `-m docker`; CI deselects it."""
+    manager, thread_id, root = thread
+    name = sc.container_name(thread_id)
+    await manager.remove(thread_id)
+    # A thread this process's database has never heard of: the shape `reclaim` removes.
+    docker("run", "-d", "--name", name, "--network", "none",
+           "--label", f"{sc.CONTAINER_LABEL}=1", "--label", f"{sc.THREAD_LABEL}={thread_id}",
+           "--label", f"{sc.MASK_LABEL}=signature-of-the-thread-that-made-it",
+           "-v", f"{root}:{sc.WORKSPACE}", "-w", sc.WORKSPACE,
+           "--entrypoint", "sh", IMAGE, "-c", "exec sleep infinity")
+    try:
+        assert name in docker("ps", "-a", "--filter", f"label={sc.CONTAINER_LABEL}=1",
+                              "--format", "{{.Names}}").stdout.split(), "the setup container did not start"
+        proc = _run_unit_startup_test()
+        assert proc.returncode == 0, f"the unit test itself failed:\n{proc.stdout[-2000:]}"
+        left = docker("ps", "-a", "--filter", f"label={sc.CONTAINER_LABEL}=1",
+                      "--format", "{{.Names}}").stdout.split()
+        assert name in left, f"the unit test removed the developer's container(s); left: {left}"
+    finally:
+        docker("rm", "-f", name, check=False)
