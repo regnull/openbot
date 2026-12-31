@@ -4,6 +4,7 @@ import json
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from openbot.channels import discord, slack, telegram
 from openbot.channels.conversation import STILL_WAITING, split_text
@@ -141,6 +142,19 @@ async def test_a_failed_run_is_announced_once_when_snapshots_are_on(client, serv
     await services.runner.wait_snapshots()      # the second publish is a background task
     await asyncio.sleep(0.05)                   # the listener reads it in its own task
     assert len(sent) == 1 and "secret detail" not in sent[0]
+
+
+async def test_a_reply_is_not_lost_while_other_bots_stream(services, chat):
+    """Streaming publishes an event per token. While one send was slow they filled the queue and pushed out replies."""
+    say, sent = chat
+    await say("hi")         # opens the chat's thread
+    async with services.session_factory() as session:
+        thread = (await session.execute(select(Thread))).scalar_one()
+    await services.bus.publish("message.created", thread.id, {"sender_kind": "bot", "content": "done"})
+    for _ in range(1000):
+        await services.bus.publish("run.event", "other", {"type": "text_delta", "payload": {"delta": "x"}})
+    await asyncio.sleep(0.2)
+    assert sent == ["done"]
 
 
 async def test_a_malformed_event_does_not_stop_later_messages(client, services, scripts, chat):
