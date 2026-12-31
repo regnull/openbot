@@ -5,6 +5,9 @@ is the answer. Approvals are only announced there; giving one stays in the OpenB
 """
 from __future__ import annotations
 
+import asyncio
+
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +16,11 @@ from openbot.runtime.actors import NotWaiting
 from openbot.runtime.delivery import answer_run, post_message
 from openbot.services import Services
 
+# The bus events a chat can send something for (see outgoing_text).
+CHAT_EVENTS = frozenset({"message.created", "run.updated"})
 STILL_WAITING = "I'm still waiting for an approval in the OpenBot app. I'll read your message after that."
+RATE_LIMIT_TRIES = 5
+RATE_LIMIT_MAX_WAIT = 60.0      # seconds; replies to every chat wait in the same line
 
 
 def outgoing_text(event: dict) -> str | None:
@@ -38,6 +45,26 @@ def split_text(text: str, limit: int) -> list[str]:
         parts.append(text[:cut or limit])
         text = text[cut + 1 if cut else limit:]
     return [part for part in [*parts, text] if part.strip()]    # the chat apps refuse a blank message
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """Seconds a 429 asks to wait: a header on Slack and Discord, in the body on Telegram."""
+    try:
+        return float(response.headers.get("retry-after") or response.json()["parameters"]["retry_after"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+async def post_to_chat(url: str, **kwargs) -> httpx.Response:
+    """POST to a chat app's API. If it says the bot is sending too fast, wait as long as it asks and send again."""
+    async with httpx.AsyncClient(timeout=30) as client:
+        for _ in range(RATE_LIMIT_TRIES - 1):
+            response = await client.post(url, **kwargs)
+            wait = _retry_after(response) if response.status_code == 429 else None
+            if wait is None or wait > RATE_LIMIT_MAX_WAIT:
+                return response
+            await asyncio.sleep(wait)
+        return await client.post(url, **kwargs)
 
 
 async def receive_text(services: Services, session: AsyncSession, thread: Thread, sender: Actor, text: str) -> str | None:

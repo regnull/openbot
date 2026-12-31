@@ -52,7 +52,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openbot.channels.conversation import outgoing_text, receive_text
+from openbot.channels.conversation import CHAT_EVENTS, outgoing_text, post_to_chat, receive_text
 from openbot.db.models import Actor, ExternalProfile, Thread
 from openbot.runtime.delivery import create_thread
 from openbot.services import Services
@@ -246,17 +246,16 @@ async def send_slack_message(services: Services, channel_id: str, text: str) -> 
         return None
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{SLACK_API_BASE}/chat.postMessage",
-                json={"channel": channel_id, "text": text},
-                headers={"Authorization": f"Bearer {bot_token}"},
-            )
-            body = response.json()
-            if response.status_code == 200 and body.get("ok"):
-                return body
-            log.error("Slack API error: %s - %s", response.status_code, body.get("error", body))
-            return None
+        response = await post_to_chat(
+            f"{SLACK_API_BASE}/chat.postMessage",
+            json={"channel": channel_id, "text": text},
+            headers={"Authorization": f"Bearer {bot_token}"},
+        )
+        body = response.json()
+        if response.status_code == 200 and body.get("ok"):
+            return body
+        log.error("Slack API error: %s - %s", response.status_code, body.get("error", body))
+        return None
     except Exception:
         log.exception("Failed to send Slack message")
         return None
@@ -484,7 +483,7 @@ class SlackDeliveryListener:
     async def _loop(self) -> None:
         bus = self._services.bus
         # Subscribe to all threads (thread_id=None) so we can filter for Slack ones.
-        async with bus.subscribe(thread_id=None) as queue:
+        async with bus.subscribe(thread_id=None, events=CHAT_EVENTS) as queue:
             while self._running:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)
