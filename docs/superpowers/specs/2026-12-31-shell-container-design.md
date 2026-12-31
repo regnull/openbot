@@ -1,0 +1,155 @@
+# Run shell commands in a container per thread: design
+
+Status: design, 2026-12-31. For #448 (spike #145). Builds on
+[`2026-09-29-shell-sandbox-design.md`](2026-09-29-shell-sandbox-design.md) (#198), which put the backend
+in Docker and ran `run_shell` as a separate user — read that first, this note does not repeat it. The
+prototype is #449, network policy #450, reuse/limits #451, image and git credentials #452.
+
+## Problem
+
+After #198 a shell command runs as `shell` with a minimal environment, so it cannot read the database,
+`secret.key` or the provider keys. It is still an ordinary process on the shared kernel, in the backend's
+container: it shares the root filesystem and sees the file tools, `patch_file` and MCP servers as
+same-namespace siblings, and the note's last section calls out the shared kernel and the fact that the
+shell can reach whatever the backend reaches. A container per thread gives the command its own filesystem,
+its own process tree and (from #450) its own network, without changing the actor or tool API.
+
+## 1. Per thread, not per command
+
+One long-lived container per **thread** (`RunContext.thread_id`), reused across every command and every
+run in that thread.
+
+Per command is simpler — `docker run --rm` around each call, nothing to keep — but it throws away
+everything that makes a command useful in a thread: the clone a bot just made, the installed dependency,
+the built artifact, the shell history. A thread is already the unit the workspace (`workspace_root`,
+`working_directory`) is scoped to, and the unit the user is paying for; paying a `docker run` per call and
+losing state each time is worse than the unsandboxed process. The cost of per thread is lifecycle and
+reaping (sections 2 and 6). The container dies with the thread, not with the run.
+
+Two threads never share a container: `thread_id` is the key, so one thread cannot see another's files or
+processes.
+
+## 2. Lifecycle
+
+Created **lazily on the first command of a thread**, not at thread creation: most threads never run a
+shell command, and eagerly starting a container per thread wastes memory on every idle thread.
+
+- **Create.** On the first `run_shell`/`patch_file` for a thread with no live container: `docker run -d`
+  (name `openbot-shell-<thread_id>`, labelled), then `docker exec` the command into it. A per-thread lock
+  in the backend makes the create idempotent when two runs for the thread race.
+- **Reuse.** Later commands `docker exec` into the same container. Nothing is reloaded between commands, so
+  files a previous command left are still there.
+- **Removed.** When the thread is deleted, and by a sweeper for threads idle past a timeout (#451 covers
+  the limits). Always `docker rm -f`: the note above records that killing the `docker exec` client does not
+  stop the work inside, so stopping is `rm -f` (or a `timeout` inside the container).
+- **Cancelled run.** The run's cancel path, not the container's, kills the command: signal the exec's
+  process group inside the container, or `rm -f` the container and let it be recreated next command,
+  exactly as `_kill_group` does today (`shell.py`). The container itself survives a cancel, so the thread
+  keeps its files.
+- **Backend restart.** Containers carry labels (`openbot.shell=1`, `openbot.thread=<id>`). On startup the
+  backend **reclaims** rather than blindly reusing: it adopts containers whose thread still exists and
+  `rm -f`s the rest (orphans from a crash). That guarantees a restart cannot leave two containers for one
+  thread. If reclaim is skipped, the sweeper's idle timeout still cleans up.
+
+## 3. Workspace mount
+
+The container mounts the thread's workspace root — the same directory the file tools use
+(`RunContext.workspace_root`, i.e. `WORKSPACE_ROOT` or the thread's `working_directory`) — with
+`-v <workspace_root>:/workspace`. `cwd` stays relative to the workspace, unchanged.
+
+- **Threads with their own working directory.** `working_directory` may be absolute or `~/…`
+  (`validate_workspace_directory`) and need not sit under `WORKSPACE_ROOT`. Mount that path at
+  `/workspace`, so the command's view matches the file tools'. A path that exists on the host but not in
+  Docker's shared set is the failure below.
+- **File ownership on Linux.** A bind mount keeps host ownership, so files written by the backend
+  (`patch_file`, the file tools) and by the command are owned by different uids unless we align them. Run
+  the command as the **uid/gid the backend runs as on the host** (`--user $(id -u):$(id -g)`, or a fixed
+  `SHELL_UID`/`SHELL_GID` the entrypoint chowns to), so new files land owned by the operator. The earlier
+  note used a shared `workspace` group with setgid; passing the host ids is cleaner here. Docker Desktop
+  on macOS hides this (the VM owns everything) — Linux is where it bites.
+- **Paths Docker Desktop does not share.** Docker Desktop shares only `/Users`, `/Volumes`, `/private`,
+  `/tmp` and `/var/folders`; anything else fails with "Mounts denied". A thread whose `working_directory`
+  is outside them (e.g. `/srv/...`) cannot be containerised as-is — the earlier note records the same gap
+  for the backend. Fail the command with a clear message rather than silently running it unsandboxed.
+
+## 4. Environment and secrets
+
+The command sees **only** what the image and `docker run -e` give it: PATH, HOME, USER, LOGNAME and LANG.
+No provider key, no `OPENBOT_API_KEY`, no `SECRET_KEY`. That is the #198 rule (minimal env) carried into
+the container, and it is stronger, because the backend's `/proc/<pid>/environ` is in a different pid
+namespace.
+
+The backend does not forward its own environment. A thread that needs a variable gets it from an explicit
+allowlist (the `-e` set), never from `os.environ`. A secret a command legitimately needs (a git token,
+#452) is mounted as a file or passed per-exec, never baked into the image.
+
+## 5. Network
+
+Default **off**: `--network none`. A command that does not need the network (run a test, edit files, grep)
+should not reach the LAN, the cloud metadata service or the providers by default.
+
+Opened up per thread by a setting (the policy itself is #450):
+
+- `--network none` — loopback only, no route out.
+- `--network openbot-egress` — a user-defined network for threads that need `git push`, `gh` or package
+  installs, optionally behind an egress proxy that allowlists hosts.
+- `--network host` — **not supported**; it would put the command back beside the backend.
+
+The switch is a Settings value the tool reads, not something the command can set for itself.
+
+## 6. The backend in Docker (`compose.yaml`)
+
+The backend runs in a container (#198). To start sibling containers it needs a Docker client and an
+endpoint — normally the host socket (`/var/run/docker.sock`) bind-mounted into the backend.
+
+**Stated plainly: mounting the host socket gives the backend — and therefore any bot — control of the
+host.** Anything that can talk to `dockerd` can start a privileged container, mount `/` and read every
+secret; the sandbox then confines nothing. So this is **not supported as a default and is not shipped in
+`compose.yaml`.** Options, best first:
+
+1. **Don't run the backend in compose for this.** Run the backend on the host (as today) and only the
+   command containers in Docker. No socket inside a container; the sandbox is real. This is what the
+   prototype (#449) targets.
+2. **Rootless Docker or a dedicated remote daemon** for sandboxes, on a separate host/VM, reached over a
+   scoped endpoint. The backend never holds the host socket.
+3. **The host socket, explicitly opted in** (`OPENBOT_SHELL_DOCKER=1`), for people who understand the trade
+   and accept a weaker sandbox than the backend's own isolation — documented as "this backend can own your
+   host".
+
+## 7. Which tools are covered
+
+`run_shell` is the main one, and `patch_file` the second — it `exec`s the host `patch(1)`
+(`tools/builtin/files.py:373`). Both become `docker exec` into the thread's container. Everything else that
+starts a process is out of scope for this note and stays as it is:
+
+- **File tools** (`read_file`, `write_file`, `edit_file`, `search_code`, …): in-process, confined by
+  `resolve_in_workspace`, not a child process.
+- **MCP servers**: started once per server as a long-lived child of the backend (`mcp/manager.py`), outside
+  any thread. Confining them means one process per (server, thread) — a separate change.
+- **CLI bots** (`runtime/cli_agents/base.py`): the agent CLI runs as its own process tree, outside
+  `run_shell`. Same story — a later change.
+- `git`, `snapshot`, `search`: backend-internal children, not bot-visible commands.
+
+So this note confines the two tools a bot uses to run arbitrary commands; it is not a confinement of the
+backend itself.
+
+## 8. What is still not confined
+
+- **The kernel is shared.** A container is namespaces and cgroups, not a VM; a kernel bug is an escape.
+  gVisor or Firecracker would close that and are out of scope.
+- **The file tools, MCP servers and CLI bots still run as the backend**, in the backend's container, with
+  the backend's rights — the earlier note's gap, unchanged.
+- **The workspace bind mount is shared** with the host and the backend, so a command can write anything the
+  operator can in that directory (that is the point), including a symlink the file tools could later
+  follow.
+- **A command given the network** (#450) can reach whatever that network allows; `--network none` is the
+  only hard restriction, and even that is policy, not a wall.
+- **Resource use** (cpu, memory, disk, pids) is not bounded here; #451 covers the limits.
+- **The host Docker daemon**, if the backend is given the socket, is not confined at all (section 6).
+
+## Follow-ups
+
+- #449 — prototype: the tool layer, `docker exec`, one container per thread.
+- #450 — network policy.
+- #451 — reuse, cleanup and resource limits.
+- #452 — default image and git credentials.
