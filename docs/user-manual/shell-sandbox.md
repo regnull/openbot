@@ -1,7 +1,11 @@
 # The shell sandbox
 
-This page explains how OpenBot confines the two tools that run arbitrary commands —
-`run_shell` and `patch_file` — and what that confinement does and does not cover.
+This page explains the **opt-in container mode** for `run_shell`: how it confines a command, and
+what that confinement does and does not cover. The mode is **off by default** and turned on only
+through the environment (`OPENBOT_SHELL_DOCKER=1`, see
+[Running shell commands in a container](../../README.md#running-shell-commands-in-a-container));
+with it off, `run_shell` runs on the host as the server user. `patch_file` still runs on the host
+in either case.
 
 If a bot has `run_shell` and you have not read this page, read it now: the sandbox is real
 but partial, and [What is not confined](#what-is-not-confined) is the part that matters most.
@@ -29,7 +33,7 @@ in that thread.
 
 One container per **thread**, created on demand and kept for the thread's life:
 
-1. **Created lazily** on the first `run_shell` or `patch_file` in a thread. A thread that
+1. **Created lazily** on the first `run_shell` command in a thread. A thread that
    never runs a command never gets a container. If two runs for the thread start at once,
    only one container is created.
 2. **Reused** for every later command in that thread, and for every run. Nothing is
@@ -99,10 +103,11 @@ things stay outside it:
 - **The kernel is shared.** A container is namespaces and cgroups, not a virtual machine. A
   kernel bug is an escape route. Hardening that would take gVisor or Firecracker, which
   OpenBot does not use.
-- **The file tools, MCP servers and CLI bots still run as the backend.** Only `run_shell` and
-  `patch_file` move into the container. `read_file`, `write_file`, `search_code` and friends
-  are in-process; MCP servers and CLI-backed bots are separate processes that belong to the
-  backend, with the backend's rights. See
+- **The file tools, `patch_file`, MCP servers and CLI bots still run as the backend.** Only
+  `run_shell` commands move into the container. `read_file`, `write_file`, `search_code`,
+  `patch_file` and friends are in-process; MCP servers and CLI-backed bots are separate processes
+  that belong to the backend, with the backend's rights. (Containerising `patch_file` is a named
+  follow-up, not yet shipped.) See
   [Tools and plugins](../../README.md#tools-and-plugins) and
   [MCP servers](../../README.md#mcp-servers).
 - **The workspace mount is shared.** A command can write anything you can in the thread's
