@@ -128,6 +128,20 @@ async def test_a_failed_run_is_not_met_with_silence(client, scripts, chat):
     assert len(sent) == 1 and "secret detail" not in sent[0]
 
 
+async def test_a_failed_run_is_announced_once_when_snapshots_are_on(client, services, scripts, chat, tmp_path):
+    """With a state dir — what `./openbot --root` and the documented launchers set up — a failed run is
+    published twice: once when it fails, and again when the background snapshot attaches the diff.
+    The chat must still get one notice, not two."""
+    say, sent = chat
+    services.settings.root_directory = tmp_path / "root"    # snapshots on: the documented launcher's config
+    services.settings.workspace_root.mkdir(parents=True, exist_ok=True)
+    scripts["chief_of_staff"] = [RuntimeError("secret detail")]
+    await client.post("/api/v1/bots", json=BOT)
+    await say("book a hotel")
+    await services.runner.wait_snapshots()      # the second publish is a background task
+    await asyncio.sleep(0.05)                   # the listener reads it in its own task
+    assert len(sent) == 1 and "secret detail" not in sent[0]
+
 
 async def test_a_malformed_event_does_not_stop_later_messages(client, services, scripts, chat):
     say, sent = chat

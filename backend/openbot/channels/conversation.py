@@ -30,7 +30,10 @@ def outgoing_text(event: dict) -> str | None:
     if event.get("event") == "message.created":
         return data.get("content") if data.get("sender_kind") == "bot" else None
     if event.get("event") == "run.updated" and data.get("status") == "failed":
-        return RUN_FAILED       # not the error: the person in the chat may not be the operator
+        # A failed run is published twice when workspace snapshots are on: once by _set_status
+        # with changed_files=None, then again by _snapshot_finish once the diff is attached.
+        # Only the first is a message, or the chat would get this sentence twice.
+        return RUN_FAILED if data.get("changed_files") is None else None
     interrupt = data.get("interrupt") or {}
     if event.get("event") != "run.updated" or data.get("status") != "waiting_human" or interrupt.get("answered"):
         return None
