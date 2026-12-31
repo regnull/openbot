@@ -471,6 +471,34 @@ describe("ThreadPage window re-entry", () => {
     expect(text()).not.toContain("echo preserved");
   });
 
+  it("does not send a message without the image that was just pasted into it", async () => {
+    let decoded!: () => void;
+    vi.stubGlobal("createImageBitmap", () => new Promise((resolve) => { decoded = () => resolve({ width: 100, height: 100, close() {} }); }));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage() {} } as never);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,AAAA");
+    const posts: unknown[] = [];
+    fake.api.postMessage = ((_id: string, body: unknown) => { posts.push(body); return Promise.resolve({ message: m2, addressed: ["x"], unaddressed: false }); }) as never;
+    const enter = () => act(async () => { textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    try {
+      await mount("/threads/t1");
+      await until(() => text().includes("first reply"), "initial history");
+      await type("what is this?");
+      const paste = Object.assign(new Event("paste", { bubbles: true, cancelable: true }), {
+        clipboardData: { items: [{ kind: "file", getAsFile: () => new File(["x"], "shot.png", { type: "image/png" }) }] },
+      });
+      await act(async () => { textarea().dispatchEvent(paste); });
+      await enter();
+      expect(posts).toEqual([]);
+      await act(async () => { decoded(); });
+      await until(() => el.querySelector('img[alt="shot.png"]') !== null, "pasted image");
+      await enter();
+      expect(posts).toEqual([{ content: "what is this?", attachments: [{ url: "data:image/png;base64,AAAA", name: "shot.png" }] }]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("settles a run that finished while the page was away", async () => {
     await mount("/threads/t1");
     await until(() => text().includes("first reply") && text().includes("running"), "open run card");
