@@ -39,7 +39,10 @@ class ShellDockerConfig:
     # mask does not cover them, and the relative names in `hidden_files` only reach the workspace the
     # command sees. Masking the resolved path wherever it lands inside the mount is what keeps the
     # server's own key out of a container. Absent paths are still listed; `container_masks` masks only
-    # the ones that exist (masking an absent path makes Docker create it on the host).
+    # the ones that exist (masking an absent path makes Docker create it on the host). Because the
+    # server writes the key lazily, a file that appears after the container was made is covered by
+    # re-planning on every command and remaking the container — see
+    # `ShellContainerManager._ensure`.
     secret_files: tuple[str, ...] = ()
 
 

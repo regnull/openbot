@@ -121,10 +121,13 @@ several things stay outside it:
   (`SECRET_KEY_FILE`, and the legacy `MCP_TOKEN_KEY_FILE`) are masked the same way wherever they land
   inside it, since they sit beside the state directory rather than inside it, and
   `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` masks named files with `/dev/null` (an absolute path, or a name
-  under the thread's workspace, `WORKSPACE_ROOT`, or the server's own working directory). A key file or
-  named file is masked only if it already exists (a mask at an absent path would make Docker create it
-  on the host). Only those *configured* paths are hidden — a same-named copy elsewhere under the mount
-  is not. A mount that would expose the whole home, or that *is* the
+  under the thread's workspace, `WORKSPACE_ROOT`, or the server's own working directory — a relative
+  name is masked under each of those that exists, not just the first). A file is masked only once it
+  exists (a mask at an absent path would make Docker create it on the host), and the server writes its
+  key file lazily, so the masks are recomputed before every command and a container made before the
+  key existed is replaced rather than reused — the command never runs where a key file that exists
+  now is readable. Only those *configured* paths are hidden — a same-named copy elsewhere under the
+  mount is not. A mount that would expose the whole home, or that *is* the
   state directory, is refused instead, as is a configured name that resolves to no path at all. So the
   confinement covers the paths the mode reaches — it
   is not a filesystem jail for the whole host.

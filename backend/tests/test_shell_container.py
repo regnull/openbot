@@ -122,8 +122,8 @@ def test_shell_docker_hidden_files_default_and_csv(monkeypatch):
 
 def test_shell_docker_is_not_runtime_editable():
     # The settings API can only set keys in TUNABLES, so leaving it out is what stops a bot from
-    # switching the sandbox off with a PATCH /settings call. (The line above only rules out a
-    # name that *starts with* `shell_docker`; this one is the real guard, so it must stay.)
+    # switching the sandbox off with a PATCH /settings call. Both lines below are kept: the first
+    # rules out a future `shell_docker_*` setting by name, the second pins the exact key.
     from openbot.runtime.app_settings import TUNABLES
     assert not [k for k in TUNABLES if k.startswith("shell_docker")]
     assert "shell_docker" not in TUNABLES
@@ -289,6 +289,27 @@ def test_the_reviewers_repro_is_masked_end_to_end_through_the_real_config(tmp_pa
     masked = {plan.argv[i + 1] for i, a in enumerate(plan.argv)
               if a == "-v" and plan.argv[i + 1].startswith("/dev/null:")}
     assert {f"/dev/null:{sc.WORKSPACE}/secret.key"} <= masked
+
+
+def test_a_relative_hidden_name_masks_every_base_that_exists(tmp_path, monkeypatch):
+    # A relative name is resolved against three bases on purpose (`_placements`), and more than one of
+    # them can exist under the mount at once: the README's Docker/testing snippets run the server from
+    # `backend/`, so a `.env` at the mount root *and* one in the server's own directory both sit inside
+    # the mount. Masking only the first placement leaves the other copy readable — and `.env` holds the
+    # provider keys.
+    server_dir = tmp_path / "backend"
+    server_dir.mkdir()
+    (server_dir / ".env").write_text("OPENAI_API_KEY=sk-in-the-server-dir")
+    root = tmp_path
+    (root / ".env").write_text("OPENAI_API_KEY=sk-at-the-mount-root")
+    monkeypatch.chdir(server_dir)
+    config = ShellDockerConfig("img:1", "1000", "1000", (".env",), workspace_root=".")
+    plan = sc.plan_container(config, "t-1", root)
+    masked = {plan.argv[i + 1] for i, a in enumerate(plan.argv)
+              if a == "-v" and plan.argv[i + 1].startswith("/dev/null:")}
+    assert {f"/dev/null:{sc.WORKSPACE}/.env",
+            f"/dev/null:{sc.WORKSPACE}/backend/.env"} <= masked, \
+        "only one placement of a relative hidden name was masked"
 
 
 def test_a_mount_that_is_the_state_directory_is_refused(tmp_path):
@@ -499,6 +520,53 @@ async def test_container_is_reused_across_commands(tmp_path, monkeypatch, calls)
     for _ in range(3):
         await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
     assert len([c for c in seen["docker"] if c[0] == "run"]) == 1
+
+
+async def test_a_key_file_that_appears_later_replaces_the_container(tmp_path, monkeypatch, calls):
+    """Blocker 1's fix, without a daemon: the masks of a container are fixed when it is created, but
+    the server writes `secret.key` lazily — on the first secret it stores. A command run before the key
+    existed must therefore *not* reuse that container once the key is there, or the key is readable
+    inside a running container while the plan says it is hidden."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    key = ws / "secret.key"
+    mgr = sc.ShellContainerManager(ShellDockerConfig(image="img:1", uid="1000", gid="1000",
+                                                      hidden_files=(), secret_files=(str(key),)))
+    # First command: no key yet, so the plan has nothing to mask and the container is made that way.
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    first_argv = next(c for c in seen["docker"] if c[0] == "run")
+    assert not [a for a in first_argv if a.startswith("/dev/null:")], \
+        "a mask was created for a key file that does not exist yet (Docker would create it on the host)"
+    assert not key.exists(), "building the plan created the key file on the host"
+    # The server stores its first secret; the key file now exists inside the mount.
+    key.write_text("PROD-SECRET-KEY")
+    seen["docker"].clear()
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    runs = [c for c in seen["docker"] if c[0] == "run"]
+    assert len(runs) == 1, "the stale container was reused instead of being replaced"
+    assert f"/dev/null:{sc.WORKSPACE}/secret.key" in runs[0], "the new key file was not masked"
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]], \
+        "the container that predates the key file was not removed"
+    assert key.read_text() == "PROD-SECRET-KEY", "the real key file on the host was changed"
+
+
+async def test_a_container_whose_masks_still_match_is_reused(tmp_path, monkeypatch, calls):
+    # The other half: re-planning on every command must not make every command recreate the container.
+    # Nothing about the mount changed between these two commands, so the second reuses the first.
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "secret.key").write_text("k")
+    mgr = sc.ShellContainerManager(ShellDockerConfig(image="img:1", uid="1000", gid="1000",
+                                                      hidden_files=(),
+                                                      secret_files=(str(ws / "secret.key"),)))
+    for _ in range(3):
+        await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 1
+    assert not [c for c in seen["docker"] if c[0] == "rm" and c[1] == "-f"]
 
 
 async def test_two_threads_get_two_containers(tmp_path, monkeypatch, calls):
@@ -798,15 +866,22 @@ async def test_reclaim_adopts_live_threads_and_removes_orphans(services, monkeyp
         session.add(Thread(id="live-thread", kind="chat", title="t", default_bot_actor_id=None))
         await session.commit()
 
+    mgr = manager()
+    # What a container of this config hiding this mount records in its `MASK_LABEL` label. The fake
+    # answers the mask-label probe (`_masks_of`, which asks for that label *alone*) with exactly that,
+    # so the adoption is judged the way the real one is.
+    signature = sc.mask_signature(sc.plan_masks(mgr.config, services.settings.workspace_root))
+
     async def fake_docker(*args, **kwargs):
         seen["docker"].append(args)
         if args[0] == "ps":
             return sc._Done(0, "aaa|live-thread\nbbb|gone-thread\n", "")
         if args[0] == "inspect":
+            if any(sc.MASK_LABEL in a for a in args):
+                return sc._Done(0, f"{signature}\n", "")
             return sc._Done(0, "true\n", "")
         return sc._Done(0, "", "")
     monkeypatch.setattr(sc, "_docker", fake_docker)
-    mgr = manager()
     services.shell_containers = mgr
     await sc.reclaim(services)
     assert mgr._ids == {"live-thread": "aaa"}
@@ -817,6 +892,33 @@ async def test_reclaim_adopts_live_threads_and_removes_orphans(services, monkeyp
     await mgr.run(thread_id="live-thread", workspace_root=services.settings.workspace_root,
                   command="true", timeout=5)
     assert not [c for c in seen["docker"] if c[0] == "run"]
+
+
+async def test_reclaim_removes_a_container_that_records_no_masks(services, monkeypatch, calls):
+    """A container from before the mask record existed — or one whose label cannot be read — cannot be
+    shown to hide what the plan asks for, and what the filesystem holds may have changed while the
+    server was down (the key file, again). It is replaced rather than adopted."""
+    seen, _ = calls
+    from openbot.db.models import Thread
+    async with services.session_factory() as session:
+        session.add(Thread(id="live-thread", kind="chat", title="t", default_bot_actor_id=None))
+        await session.commit()
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, "aaa|live-thread\n", "")
+        if args[0] == "inspect":
+            if any(sc.MASK_LABEL in a for a in args):
+                return sc._Done(0, "\n", "")                # no recorded masks
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    mgr = manager()
+    services.shell_containers = mgr
+    await sc.reclaim(services)
+    assert mgr._ids == {}, "a container with no mask record was adopted instead of replaced"
+    assert ["rm", "-f", "aaa"] in [list(c) for c in seen["docker"]]
 
 
 async def test_reclaim_is_a_no_op_without_the_mode(services, monkeypatch):

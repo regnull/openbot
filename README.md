@@ -439,19 +439,27 @@ a restart are adopted if their thread still exists and removed otherwise.
   target) so that a database or `secret.key` written later cannot appear inside the running container.
   The server's own key files are masked the same way: `SECRET_KEY_FILE` (default `./secret.key`) and
   the legacy `MCP_TOKEN_KEY_FILE` are resolved and masked wherever they land inside the mount, because
-  they sit *beside* the state directory rather than inside it. A key file is only masked when it
-  already exists — masking an absent path makes Docker create a mode-000 file on the host, which would
-  break the server's own key generation — so a `secret.key` that does not exist yet is not masked, and
-  an absent one is empty anyway. What is masked is each *configured* path and each configured hidden
-  name, not every file that happens to share a name somewhere under the mount: a copy of `secret.key`
-  an operator left in some other subdirectory (say `<mount>/secrets/secret.key`) is **not** masked.
+  they sit *beside* the state directory rather than inside it. A mask is fixed when a container is
+  created, and the server writes its key file lazily — on the first secret it stores — so the masks are
+  re-computed before every command and a container that predates a key file is **replaced** rather than
+  reused: the command never runs in a container that hides less than the current plan asks for (at
+  startup this is judged from the mask record each container carries, so one made before the record
+  existed is replaced too). A key file is masked only once it exists — masking an absent path makes
+  Docker create a mode-000 file on the host, which would break the server's own key generation — and a
+  mask is never created for a path that does not exist. What is masked is each *configured* path and
+  each configured hidden name, not every file that happens to share a name somewhere under the mount:
+  a copy of `secret.key` an operator left in some other subdirectory (say `<mount>/secrets/secret.key`)
+  is **not** masked.
   `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` masks named files inside the workspace as well, by mounting
   `/dev/null` over them; an absolute path, or a name relative to the thread's workspace (the
   documented default), to `WORKSPACE_ROOT`, or to the server's own working directory where the server
-  reads `.env` from. Paths outside the mount are unreachable and need no mask. A mount that *is* the
-  server's state directory, or a mask that would have to cover the whole mount, is **refused** rather
-  than started, and so is a configured hidden name that resolves to no path at all (it would hide
-  nothing while appearing to).
+  reads `.env` from — a relative name is masked under *every* one of those bases that exists, not just
+  the first. Paths outside the mount are unreachable and need no mask. A mount that *is* the server's
+  state directory, or that the thread's own working directory resolves to, is **refused** rather than
+  started, and so is a configured hidden name that resolves to no path at all (it would hide nothing
+  while appearing to). A configured *key file* that resolves to the mount root itself is skipped
+  rather than refused, because the file is not something this mode can hide: the mount is what the
+  command runs in.
 - **The server's home.** A mount that is the home directory, or contains it (`working_directory="~"`
   is a supported value), is **refused**: the whole home — dotfiles, `~/.ssh` — would otherwise be in
   the command's reach, and no mask can cover it.

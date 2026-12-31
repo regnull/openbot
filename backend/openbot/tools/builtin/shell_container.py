@@ -24,17 +24,24 @@ What the command gets (design sections 3-5):
 What it must not reach (design section 3): the database, `secret.key` and the server's home. The home
 is absent unless the thread's own working directory *is* the home — only that directory is mounted.
 Inside the mount two things are hidden from the command: the state directory, wherever the resolved
-`OPENBOT_ROOT_DIRECTORY` puts it, and `ShellDockerConfig.hidden_files`. Both positions are
-*computed*, not assumed: the state directory is not necessarily `.openbot` at the top of the mount
-(the mount is the thread's directory, which may be any absolute or `~/` path), and a relative hidden
-name is resolved against the mounted directory rather than the server's working directory. A path
-outside the mount is unreachable and needs no mask; a mount that *is* the state directory, or that
-sits inside something the operator asked to hide, is refused rather than exposed. See
-`container_masks`.
+`OPENBOT_ROOT_DIRECTORY` puts it, and `ShellDockerConfig.hidden_files`, plus the server's own key
+files. Every position is *computed*, not assumed: the state directory is not necessarily `.openbot`
+at the top of the mount (the mount is the thread's directory, which may be any absolute or `~/`
+path), and a relative hidden name is resolved against the mounted directory rather than the server's
+working directory. A path outside the mount is unreachable and needs no mask; a mount that *is* the
+state directory, or that sits inside something the operator asked to hide, is refused rather than
+exposed. See `container_masks`.
+
+A container's masks are executed once, by `docker run`, and cannot be added to afterwards — but the
+server writes its key file *lazily*, on the first secret it stores. So the masks are re-computed
+before **every** command and the container is remade when they have moved on (its own record of what
+it hides is the `MASK_LABEL` label, read back at startup by `reclaim`); a command therefore never
+runs in a container that hides less than the plan for that command asks for.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -45,9 +52,14 @@ from openbot.config import ShellDockerConfig
 
 log = logging.getLogger(__name__)
 
-CONTAINER_LABEL = "openbot.shell"     # every container this module creates carries these two labels
+CONTAINER_LABEL = "openbot.shell"     # every container this module creates carries these labels
 THREAD_LABEL = "openbot.thread"       # ...so a restart can tell its own containers from a stranger's
 IMAGE_LABEL = "openbot.image"
+# What a container hides is fixed by `docker run`, and the server writes its key file *lazily*, so a
+# container made before the key existed hides less than the plan asks for. The digest of the masks a
+# container was created with goes on it as a label, so any later command — and `reclaim`, after a
+# restart — can tell whether its plan has moved on and the container has to be remade.
+MASK_LABEL = "openbot.shell.masks"
 NAME_PREFIX = "openbot-shell-"
 WORKSPACE = "/workspace"
 # The state directory's name (workspace.STATE_DIR) and its position in the container when no root
@@ -150,6 +162,16 @@ class ContainerMasks:
     unplaced: tuple[str, ...] = ()
 
 
+def mask_signature(masks: ContainerMasks) -> str:
+    """A short digest of what a container hides, for the label a container carries and for the
+    per-command check that it still matches the plan. Sorted, so it depends on the *set* of masks and
+    not on the order they happened to be computed in, and prefixed per kind so a directory mask and a
+    file mask of the same path are not the same digest."""
+    material = "\n".join([f"dir {p}" for p in sorted(masks.tmpfs)]
+                         + [f"file {p}" for p in sorted(masks.files)])
+    return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
 def _placements(raw: str, root: Path, config_root: Path | None,
                 server_dir: Path | None = None) -> list[Path]:
     """Every host path one configured mask could refer to. An absolute path is itself. A relative
@@ -195,7 +217,10 @@ def container_masks(config: ShellDockerConfig, workspace_root: Path) -> Containe
     character device) in the operator's working directory. The server's state directory is the one
     exception because it is the server's own path (created at startup anyway) and because masking it
     unconditionally is what keeps a `secret.key` written *after* the container was created hidden —
-    the mask is fixed when the container is made, so it cannot wait for the file to appear.
+    the mask is fixed when the container is made, so it cannot wait for the file to appear. (A key
+    file cannot be masked the same way: Docker would create it on the host. Instead the *plan* is
+    re-made before every command and the container replaced when a key file has appeared — see
+    `ShellContainerManager._ensure`.)
 
     Fails closed, rather than exposing the mount, when hiding would have to cover the whole mount:
     the thread's directory *is* the server's state directory, or *is* a configured entry. It likewise
@@ -291,7 +316,10 @@ def container_masks(config: ShellDockerConfig, workspace_root: Path) -> Containe
             if not path.exists():
                 continue            # nothing there to hide (a mask would create it in the workspace)
             add(path, container_path)
-            break
+            # No `break`: a *relative* name is resolved against three bases on purpose, and more than
+            # one of them can exist under the mount at once (a `.env` at the mount root and another in
+            # the server's own directory, the layout the README's `cd backend` snippets produce). The
+            # first match used to win, which left the second copy readable.
 
     return ContainerMasks(tuple(tmpfs), tuple(files), tuple(unplaced))
 
@@ -303,11 +331,12 @@ class ContainerPlan:
     masks: ContainerMasks    # what the plan hides inside the mount
 
 
-def plan_container(config: ShellDockerConfig, thread_id: str, workspace_root: Path) -> ContainerPlan:
-    """The `docker run` for one thread's container. Pure, so the unit tests can check the mounts and
-    the environment without a daemon (which is the point of keeping it out of the class below)."""
-    root = Path(workspace_root).resolve()
-    masks = container_masks(config, root)
+def plan_masks(config: ShellDockerConfig, workspace_root: Path) -> ContainerMasks:
+    """The masks for a mount of `workspace_root`, refusing a configured name that resolves to no host
+    path at all. A separate call from `plan_container` because the manager re-plans on *every* command
+    (what the filesystem holds changes as the server runs), and both places must make the same
+    fail-closed decision about an unusable name."""
+    masks = container_masks(config, Path(workspace_root).resolve())
     if masks.unplaced:
         # A configured name that resolves to no host path at all would hide nothing while the
         # operator believes it is masked, so the container is refused rather than started (the same
@@ -316,12 +345,27 @@ def plan_container(config: ShellDockerConfig, thread_id: str, workspace_root: Pa
         raise ShellContainerError(
             "these configured hidden files could not be resolved to a path, so the container would "
             f"not hide them: {', '.join(masks.unplaced)}")
+    return masks
+
+
+def plan_container(config: ShellDockerConfig, thread_id: str, workspace_root: Path) -> ContainerPlan:
+    """The `docker run` for one thread's container. Pure, so the unit tests can check the mounts and
+    the environment without a daemon (which is the point of keeping it out of the class below)."""
+    root = Path(workspace_root).resolve()
+    return _plan(config, thread_id, root, plan_masks(config, root))
+
+
+def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
+          masks: ContainerMasks) -> ContainerPlan:
+    """Build the arguments from masks that are already resolved, so the label a container carries and
+    the mounts it is given always describe the same plan."""
     name = container_name(thread_id)
     argv = ["run", "-d", "--name", name,
             "--init",                       # a PID 1 that reaps what killed commands leave behind
             "--network", "none",
             "--label", f"{CONTAINER_LABEL}=1", "--label", f"{THREAD_LABEL}={thread_id}",
             "--label", f"{IMAGE_LABEL}={config.image}",
+            "--label", f"{MASK_LABEL}={mask_signature(masks)}",
             "-v", f"{root}:{WORKSPACE}", "-w", WORKSPACE,
             *_env_args()]
     for path in masks.tmpfs:
@@ -352,6 +396,10 @@ class ShellContainerManager:
     def __init__(self, config: ShellDockerConfig) -> None:
         self.config = config
         self._ids: dict[str, str] = {}
+        # The mask signature each live container was created with. Kept beside the id because the
+        # container's own copy of it (the `MASK_LABEL` label) is only read back at startup, by
+        # `reclaim`; within a process this is what the per-command check compares against.
+        self._signatures: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
     def _lock(self, thread_id: str) -> asyncio.Lock:
@@ -361,13 +409,21 @@ class ShellContainerManager:
             lock = self._locks[thread_id] = asyncio.Lock()
         return lock
 
-    def adopt(self, thread_id: str, container_id: str) -> None:
+    def adopt(self, thread_id: str, container_id: str, signature: str | None = None) -> None:
+        """Take over a container that already exists under our name. `signature` is the masks it was
+        created with, as read back from its label; None means it could not be read (an older container,
+        or one whose label is missing), and the next command then remakes it rather than trusting it."""
         self._ids[thread_id] = container_id
+        if signature is None:
+            self._signatures.pop(thread_id, None)
+        else:
+            self._signatures[thread_id] = signature
 
     async def remove(self, thread_id: str) -> None:
         """Drop the thread's container: `rm -f` because stopping the client does not stop the work
         inside. The next command for the thread starts a fresh one."""
         self._ids.pop(thread_id, None)
+        self._signatures.pop(thread_id, None)
         done = await _docker("rm", "-f", container_name(thread_id))
         if done.rc != 0 and "No such container" not in done.err:
             log.warning("could not remove shell container for thread %s: %s", thread_id, _why(done))
@@ -377,27 +433,65 @@ class ShellContainerManager:
         return done.rc == 0 and done.out.strip() == "true"
 
     async def _ensure(self, thread_id: str, workspace_root: Path) -> str:
+        # Re-plan before *every* command. What has to be hidden depends on the filesystem — the server
+        # writes its key file lazily, on the first secret it stores — while the masks of a container are
+        # fixed when `docker run` executes them and cannot be added to afterwards. So a command only
+        # runs in a container whose recorded masks match the plan made for this command: a container
+        # that predates the key file is replaced rather than reused. `plan_masks` (not
+        # `container_masks`) so a name that has become unusable refuses the command here too.
+        masks = plan_masks(self.config, workspace_root)
+        signature = mask_signature(masks)
         cached = self._ids.get(thread_id)
-        if cached and await self._is_running(cached):
+        if cached is not None and self._masks_still_fit(thread_id, signature) \
+                and await self._is_running(cached):
             return cached
         async with self._lock(thread_id):
             # Re-check under the lock: another run of the same thread may have created it meanwhile.
             cached = self._ids.get(thread_id)
-            if cached and await self._is_running(cached):
-                return cached
-            container_id = await self._create(thread_id, workspace_root)
+            if cached is not None:
+                if self._masks_still_fit(thread_id, signature) and await self._is_running(cached):
+                    return cached
+                # Stale masks (a key file appeared), or the container is gone: drop it, then make the
+                # one the plan asks for.
+                await self.remove(thread_id)
+            container_id, actual = await self._create(thread_id, workspace_root, masks, signature)
             self._ids[thread_id] = container_id
+            if actual is None:
+                # An adopted container whose label could not be read: do not record a signature we
+                # cannot vouch for, so the next command remakes it from the current plan.
+                self._signatures.pop(thread_id, None)
+            else:
+                self._signatures[thread_id] = actual
             return container_id
 
-    async def _create(self, thread_id: str, workspace_root: Path) -> str:
-        plan = plan_container(self.config, thread_id, workspace_root)
+    def _masks_still_fit(self, thread_id: str, signature: str) -> bool:
+        return self._signatures.get(thread_id) == signature
+
+    @staticmethod
+    async def _masks_of(container_id: str) -> str | None:
+        """The mask signature the container itself carries, or None when it cannot be read (an older
+        container, one from before this label existed, or a name that is not a container)."""
+        done = await _docker("inspect", "-f",
+                             f'{{{{index .Config.Labels "{MASK_LABEL}"}}}}', container_id)
+        if done.rc != 0:
+            return None
+        return done.out.strip() or None
+
+    async def _create(self, thread_id: str, workspace_root: Path, masks: ContainerMasks,
+                      signature: str) -> tuple[str, str | None]:
+        # Built from the masks resolved by the caller, so the mounts and the signature label this
+        # container carries always describe the same plan (a second `container_masks` call could see a
+        # key file appear in between). Returns the container id and the signature it *actually* carries:
+        # a container adopted by name was made by an earlier process and may be older than the plan.
+        root = Path(workspace_root).resolve()
+        plan = _plan(self.config, thread_id, root, masks)
         done = await _docker(*plan.argv, timeout=CREATE_TIMEOUT)
         if done.rc != 0:
             # The name may be taken by a container an earlier process (or a crash) left behind.
             adopted, removed = await self._adopt_named(plan.name, thread_id)
             if adopted:
                 log.info("adopted existing shell container %s for thread %s", plan.name, thread_id)
-                return adopted
+                return adopted, await self._masks_of(adopted)
             if removed:
                 # Not ours and now gone: one retry, which cannot loop because the name is free.
                 done = await _docker(*plan.argv, timeout=CREATE_TIMEOUT)
@@ -411,7 +505,7 @@ class ShellContainerManager:
             raise ShellContainerError(
                 f"the shell container stopped right after it started ({self.config.image}): {_why(logs)}")
         log.info("started shell container %s (%s) for thread %s", plan.name, self.config.image, thread_id)
-        return container_id
+        return container_id, signature
 
     async def _adopt_named(self, name: str, thread_id: str) -> tuple[str | None, bool]:
         """Handle a container already called `name`. Take it over only if it is ours (its thread
@@ -504,7 +598,14 @@ class ShellContainerManager:
 async def reclaim(services) -> None:
     """Startup hook: adopt this process's containers for threads that still exist and remove the
     rest, so a restart cannot leave two containers for one thread (design section 2). Runs before
-    the actors start, so no command is in flight."""
+    the actors start, so no command is in flight.
+
+    Each adopted container is recorded together with the masks it was created with (the `MASK_LABEL`
+    label it carries) and is removed if that label cannot be read: a server that restarted has no
+    in-process record, and what the *filesystem* holds may have changed while it was down — a key file
+    written since the container was made is exactly the case this guards. A container whose label is
+    missing (from before the label existed) is likewise removed rather than adopted, since nothing
+    can show it still hides what the current plan asks for."""
     manager = getattr(services, "shell_containers", None)
     if manager is None:
         return
@@ -525,7 +626,13 @@ async def reclaim(services) -> None:
         if not container_id:
             continue
         if thread_id in live and await manager._is_running(container_id):
-            manager.adopt(thread_id, container_id)
+            signature = await manager._masks_of(container_id)
+            if signature is None:
+                log.info("replacing shell container %s for thread %s: it records no masks, so it "
+                         "cannot be shown to hide what the plan asks for", container_id, thread_id)
+                await _docker("rm", "-f", container_id)
+                continue
+            manager.adopt(thread_id, container_id, signature)
         else:
             await _docker("rm", "-f", container_id)
 

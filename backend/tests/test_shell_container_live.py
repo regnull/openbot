@@ -238,6 +238,40 @@ async def test_the_servers_own_key_file_beside_the_state_dir_is_hidden(thread, m
     assert resolve_secret_key(Settings(_env_file=None)) == "PROD-SECRET-KEY"
 
 
+async def test_a_key_file_written_after_the_container_started_is_hidden(thread, monkeypatch):
+    """The fresh-install case, against a real container, and the reason masks are re-planned per
+    command: the server writes `secret.key` lazily, on the *first* secret it stores. A container created
+    before that file existed is masked without it — the mount for a mask is fixed by `docker run` — so
+    the next command must run in a replacement, not in the container that predates the key."""
+    manager, thread_id, root = thread
+    server = root / "app"
+    server.mkdir()
+    (server / ".openbot").mkdir()
+    monkeypatch.chdir(server)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")
+    from openbot.config import Settings
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.hidden_files == ()
+    manager.config = config
+    await manager.remove(thread_id)
+
+    # No key file yet: the container is created with nothing to hide there.
+    assert not (server / "secret.key").exists()
+    first = await run(thread, "cat /workspace/app/secret.key 2>&1; echo rc=$?")
+    assert "PROD-SECRET-KEY" not in text(first), "a key file that does not exist was readable"
+    before = manager._ids[thread_id]
+
+    # The server stores its first secret; the key file appears inside the mount.
+    (server / "secret.key").write_text("PROD-SECRET-KEY")
+    second = await run(thread, "cat /workspace/app/secret.key 2>&1; echo rc=$?")
+    assert "PROD-SECRET-KEY" not in text(second), \
+        "a key file written after the container started was readable inside it"
+    assert manager._ids[thread_id] != before, \
+        "the container that predates the key file was reused instead of replaced"
+    assert (server / "secret.key").read_text() == "PROD-SECRET-KEY", "the host key file was changed"
+
+
 async def test_the_relative_default_env_is_hidden_from_the_servers_working_directory(thread, monkeypatch):
     """The other half of the reviewer's repro: the server reads `./.env` relative to its own working
     directory. When the thread's mount contains that directory, the relative default must be resolved
