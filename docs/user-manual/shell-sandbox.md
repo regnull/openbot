@@ -67,8 +67,9 @@ the file tools use. A command's working directory is relative to that mount, unc
 - **Two mounts are refused outright**, because no mask can make them safe: mounting the
   server's **home directory** (or any directory containing it — `working_directory="~"` is a
   supported value), which would expose dotfiles and `~/.ssh`, and mounting the server's own
-  **state directory**, which would expose the database and `secret.key`. Both come back as
-  `error: ...`.
+  **state directory**, which would expose the database and `secret.key`. A configured hidden
+  name that resolves to no path at all is refused too, rather than starting a container that
+  appears to hide it and does not. All of these come back as `error: ...`.
 
 ## Environment and secrets
 
@@ -124,7 +125,8 @@ several things stay outside it:
   named file is masked only if it already exists (a mask at an absent path would make Docker create it
   on the host). Only those *configured* paths are hidden — a same-named copy elsewhere under the mount
   is not. A mount that would expose the whole home, or that *is* the
-  state directory, is refused instead. So the confinement covers the paths the mode reaches — it
+  state directory, is refused instead, as is a configured name that resolves to no path at all. So the
+  confinement covers the paths the mode reaches — it
   is not a filesystem jail for the whole host.
 - **Resource use is not bounded here.** A runaway command is not capped on CPU, memory, disk
   or process count. Resource limits are a separate, still-open piece of work (#451).

@@ -142,8 +142,8 @@ class ContainerMasks:
 
     `tmpfs` directories are replaced by an empty filesystem; `files` are replaced by `/dev/null`
     (readable, empty, writes discarded, the host file untouched). `unplaced` names configured entries
-    that could not be turned into a path at all, so a caller can report them instead of pretending
-    they were masked."""
+    that could not be turned into a path at all, and `plan_container` **refuses** to build a container
+    for them rather than pretending they were masked."""
 
     tmpfs: tuple[str, ...]
     files: tuple[str, ...]
@@ -308,6 +308,14 @@ def plan_container(config: ShellDockerConfig, thread_id: str, workspace_root: Pa
     the environment without a daemon (which is the point of keeping it out of the class below)."""
     root = Path(workspace_root).resolve()
     masks = container_masks(config, root)
+    if masks.unplaced:
+        # A configured name that resolves to no host path at all would hide nothing while the
+        # operator believes it is masked, so the container is refused rather than started (the same
+        # fail-closed rule as the other refusals). A name that does resolve, but lands outside the
+        # mount, is not an error: nothing there is reachable from inside, so there is nothing to hide.
+        raise ShellContainerError(
+            "these configured hidden files could not be resolved to a path, so the container would "
+            f"not hide them: {', '.join(masks.unplaced)}")
     name = container_name(thread_id)
     argv = ["run", "-d", "--name", name,
             "--init",                       # a PID 1 that reaps what killed commands leave behind
@@ -325,9 +333,6 @@ def plan_container(config: ShellDockerConfig, thread_id: str, workspace_root: Pa
         # on the host is untouched.
         argv += ["-v", f"/dev/null:{path}"]
     argv += ["--entrypoint", "sh", config.image, "-c", READINESS]
-    if masks.unplaced:
-        log.warning("shell container for thread %s: could not place these hidden files: %s",
-                    thread_id, ", ".join(masks.unplaced))
     return ContainerPlan(name=name, argv=argv, masks=masks)
 
 

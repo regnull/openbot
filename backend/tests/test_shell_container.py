@@ -311,6 +311,41 @@ def test_an_absent_hidden_file_is_not_masked_and_not_created(tmp_path):
     assert not (ws / "absent.key").exists(), "building the plan created the file on the host"
 
 
+def test_a_hidden_name_that_resolves_to_no_path_is_refused(tmp_path):
+    # The fail-closed half of the masking rule. A configured name that cannot be turned into a host
+    # path at all would hide nothing while the operator believes the file is masked. Starting a
+    # container that quietly ignores a request to hide a secret is the bug; refusing it is loud and
+    # reversible (correct the name, or drop it).
+    #
+    # `container_masks` reaches this state only when *no* base resolves the name. An embedded NUL is
+    # the shortest real example (`Path.resolve` rejects it), which is why the config is built here
+    # directly: the `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` environment variable cannot carry a NUL, and
+    # `validation_alias` makes it the only source `Settings` accepts a name from. What is under test
+    # is `plan_container`'s refusal, not how the name got into the config.
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    with pytest.raises(sc.ShellContainerError, match="could not be resolved"):
+        sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ("bad\0name",)), "t-1", ws)
+    # And the masks really do carry the name, so the refusal is not passing by accident.
+    assert sc.container_masks(ShellDockerConfig("img:1", "1000", "1000", ("bad\0name",)), ws) == \
+        sc.ContainerMasks((), (), ("bad\0name",))
+
+
+def test_a_hidden_name_outside_the_mount_is_not_an_error(tmp_path):
+    # The other side of the same boundary, so the refusal above is not over-broad: a name that *does*
+    # resolve, but sits outside the mount, is not an error — nothing there is reachable from inside, so
+    # there is nothing to hide and the plan is built without a mask for it.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "elsewhere.key").write_text("k")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (str(outside / "elsewhere.key"),))
+    plan = sc.plan_container(config, "t-1", ws)
+    assert plan.masks == sc.ContainerMasks((), (), ())
+    assert plan.masks.unplaced == ()
+
+
 def test_the_servers_own_key_file_is_masked_where_it_lands_in_the_mount(tmp_path, monkeypatch):
     """The reviewer's repro, in the *default* layout: no root directory, so the state directory is
     `<cwd>/.openbot` (derived from the default database URL) while `secret_key_file` defaults to
