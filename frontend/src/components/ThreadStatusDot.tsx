@@ -1,4 +1,5 @@
 import type { Thread } from "../api/types";
+import { STATUS_DOT_BASE } from "../lib/statusDot";
 import { THREAD_STATUS_DOT, THREAD_STATUS_LABEL, threadStatus } from "../lib/threadStatus";
 
 /**
@@ -15,7 +16,7 @@ export default function ThreadStatusDot({ thread, className = "" }: { thread: Pi
       aria-label={label}
       title={label}
       data-status={status}
-      className={`inline-block h-2 w-2 shrink-0 rounded-full ${THREAD_STATUS_DOT[status]} ${className}`}
+      className={`inline-block ${STATUS_DOT_BASE} ${THREAD_STATUS_DOT[status]} ${className}`}
     />
   );
 }
