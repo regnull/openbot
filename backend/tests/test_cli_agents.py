@@ -800,6 +800,16 @@ async def test_memory_reflection_follows_a_cli_run_only_with_a_chat_provider(set
         assert bot_id == eng.id and messages[-1].content == "done and dusted"
 
 
+async def test_a_turn_without_text_says_so_in_the_thread(settings, fake):
+    home, exe = fake
+    settings.claude_code_path = str(exe)
+    script(home, {"lines": [init_line(), result_line("")]})
+    services, _eng, t, run = await make(settings)
+    await services.runner.execute(run.id)
+    assert (await get(services, Run, run.id)).status == "completed"
+    assert "returned an empty reply" in (await thread_messages(services, t.id))[-1].content
+
+
 # --- API -----------------------------------------------------------------------------------------------
 
 async def test_api_accepts_cli_bots_without_a_model_and_checks_their_settings(client):

@@ -129,10 +129,11 @@ async def execute_cli_turn(runner, adapter: CliAdapter, bot, thread, run, seq: i
         if await login_status(adapter, executable, env) is False:
             raise CliAgentError(f"error: {adapter.label} is not logged in. {adapter.login_hint}") from e
         raise
-    if result.text.strip():
-        async with s.session_factory() as session:
-            res = await post_message(s, session, thread_id=thread.id, sender=bot, content=result.text, hop=hop, run_id=run.id)
-        seq = await runner._record(run, seq, "message", {"message_id": res.message.id})
+    # Like Runner.execute: a run never ends with nothing in the thread.
+    reply = result.text if result.text.strip() else f"({adapter.label} returned an empty reply. Try again or rephrase.)"
+    async with s.session_factory() as session:
+        res = await post_message(s, session, thread_id=thread.id, sender=bot, content=reply, hop=hop, run_id=run.id)
+    seq = await runner._record(run, seq, "message", {"message_id": res.message.id})
     usage = result.usage
     seq = await session_totals(result.totals, seq)
     await runner._end_run(run.id, "completed", usage=usage)
