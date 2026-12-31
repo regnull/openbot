@@ -131,7 +131,11 @@ export default function ThreadPage() {
   });
   const loadOlder = useMutation({
     mutationFn: () => Api.getThread(id, state.messages[0].id),
-    onSuccess: (older) => { setState((s) => hydrate(s, older)); setHasMore(older.has_more); },
+    onSuccess: (older) => {
+      if (older.id !== id) return;     // the reader went to another thread meanwhile
+      setState((s) => hydrate(s, older));
+      setHasMore(older.has_more);
+    },
   });
   const del = useMutation({ mutationFn: () => Api.deleteThread(id), onSuccess: () => { qc.invalidateQueries({ queryKey: ["threads"] }); nav("/threads"); } });
   const updateDefault = useSaveMutation({

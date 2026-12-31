@@ -435,6 +435,23 @@ describe("ThreadPage window re-entry", () => {
     expect(order[0]).toBeLessThan(order[1]);
   });
 
+  it("does not put older messages into a thread opened while they were loading", async () => {
+    server.t2 = [msg("m9", "only in t2", "2026-01-01T00:00:09Z")];
+    let deliver = () => {};
+    fake.api.getThread = (id: string, before?: string) => {
+      if (!before) return Promise.resolve(detail(id, server[id], id === "t1")) as never;
+      return new Promise((resolve) => { deliver = () => resolve(detail(id, [msg("m0", "older in t1", "2026-01-01T00:00:00Z")])); }) as never;
+    };
+    await mount("/threads/t1");
+    await until(() => text().includes("Load older messages"), "older messages button");
+    await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "Load older messages")!.click(); });
+    await go("/threads/t2");
+    await until(() => text().includes("only in t2"), "second thread history");
+    await act(async () => { deliver(); });
+    expect(text()).toContain("title-t2");
+    expect(text()).not.toContain("older in t1");
+  });
+
   it("does not carry one thread's transcript into another", async () => {
     server.t2 = [msg("m9", "only in t2", "2026-01-01T00:00:09Z")];
     await mount("/threads/t1");
