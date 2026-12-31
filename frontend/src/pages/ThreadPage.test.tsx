@@ -307,6 +307,22 @@ describe("ThreadPage window re-entry", () => {
     expect(textarea().value).toBe("ok");
   });
 
+  it("does not send on the Enter that confirms an input method's word", async () => {
+    const posted: string[] = [];
+    fake.api.postMessage = (_id: string, body: { content: string }) => { posted.push(body.content); return Promise.resolve({ unaddressed: false }) as never; };
+    await mount("/threads/t1");
+    await until(() => text().includes("first reply"), "initial history");
+    await type("\u65e5\u672c");
+    const enter = (init: KeyboardEventInit) => act(async () => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }));
+    });
+    await enter({ isComposing: true });
+    await enter({ keyCode: 229 });      // Safari
+    expect(posted).toEqual([]);
+    await enter({});
+    expect(posted).toEqual(["\u65e5\u672c"]);
+  });
+
   it("clears a draft only after sending succeeds", async () => {
     const posted: string[] = [];
     fake.api.postMessage = (_id: string, body: { content: string }) => { posted.push(body.content); return Promise.resolve({ unaddressed: false }) as never; };
