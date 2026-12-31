@@ -628,6 +628,24 @@ async def test_search_code_uses_rg_when_available(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the fake rg is a POSIX shell script")
+async def test_search_code_shows_lines_that_are_not_utf8(tmp_path, monkeypatch):
+    """rg sends such a line as base64 `bytes` instead of `text` (output copied from ripgrep 15.1.0)."""
+    from openbot.tools.builtin.search import search_code
+
+    (tmp_path / "out.json").write_text(
+        '{"type":"match","data":{"path":{"text":"legacy.txt"},"lines":{"bytes":"bmVlZGxlIGNhZukK"},"line_number":1}}\n'
+        '{"type":"match","data":{"path":{"text":"n.txt"},"lines":{"text":"needle here\\n"},"line_number":1}}\n'
+        '{"type":"summary","data":{}}\n')
+    rg = tmp_path / "bin" / "rg"
+    rg.parent.mkdir()
+    rg.write_text(f"#!/bin/sh\ncat {tmp_path}/out.json\n")
+    rg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{rg.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    out = await search_code.ainvoke({"pattern": "needle", "runtime": rt(tmp_path)})
+    assert out.splitlines() == ["legacy.txt:1: needle caf\ufffd", "n.txt:1: needle here"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake rg is a POSIX shell script")
 async def test_search_code_falls_back_when_rg_on_path_is_not_ripgrep(tmp_path, monkeypatch):
     """A pyenv shim named `rg` for a Python version that is not installed exits 1, rg's "no matches",
     with only an error on stderr. search_code took that as no matches for every pattern, so bots fell

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import shutil
@@ -42,6 +43,13 @@ def _ran_ripgrep(stdout: str) -> bool:
         return json.loads(last).get("type") == "summary"
     except (json.JSONDecodeError, AttributeError):
         return False
+
+
+def _rg_text(field: dict) -> str:
+    """rg sends text that is not valid UTF-8 as base64 `bytes` instead of `text`."""
+    if "text" in field:
+        return field["text"]
+    return base64.b64decode(field["bytes"]).decode("utf-8", errors="replace")
 
 
 async def _search_code_rg(
@@ -104,17 +112,17 @@ async def _search_code_rg(
                 # Context lines for matches up to max_results have already been
                 # included below, so this break is clean.
                 break
-            path = data["data"]["path"]["text"]
+            path = _rg_text(data["data"]["path"])
             lineno = data["data"]["line_number"]
-            text = data["data"]["lines"]["text"].rstrip("\n")
+            text = _rg_text(data["data"]["lines"]).rstrip("\n")
             # Format: path:line: content (space after colon matches Python fallback)
             out_lines.append(f"{path}:{lineno}: {text}")
         elif tp == "context":
             # Include context lines only while we are still collecting matches
             if match_count <= max_results:
-                path = data["data"]["path"]["text"]
+                path = _rg_text(data["data"]["path"])
                 lineno = data["data"]["line_number"]
-                text = data["data"]["lines"]["text"].rstrip("\n")
+                text = _rg_text(data["data"]["lines"]).rstrip("\n")
                 out_lines.append(f"{path}:{lineno}: {text}")
         # "begin", "end", "summary" are ignored
 
