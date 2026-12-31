@@ -45,6 +45,10 @@ A good rule: flag anything destructive or outward-facing (writing files, shell c
 opening pull requests, sending messages). The seeded QA bot asks before merging for exactly
 this reason.
 
+> Shell commands (`run_shell`, `patch_file`) also have their own confinement — see
+> [The shell sandbox](shell-sandbox.md) — but approval is the only gate on *whether* a bot
+> may run them.
+
 > The approval flag only applies to OpenBot's own tools. A **CLI-backed bot** uses its
 > CLI's tools, and OpenBot's per-tool approvals do not gate them; what it may do is set by
 > its **Access** level instead. See [Bots → CLI-backed bots](bots.md#cli-backed-bots).

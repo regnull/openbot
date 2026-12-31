@@ -66,10 +66,12 @@ Two toggles sit next to the model:
   raises cost, and its fees are **not** included in the run cost OpenBot reports.
 
 > [!WARNING]
-> `run_shell` is **not sandboxed**: it runs any command as the server user, with access to
-> the whole filesystem and the server environment, including your provider API keys. Only
-> the file tools are confined to the thread's working directory. Grant `run_shell` only to
-> bots you trust with the machine, and read
+> `run_shell` and `patch_file` run in a per-thread **container** (the shell sandbox), so a
+> command does not get the server's files, its environment or your provider keys by default,
+> and it has no network unless the thread is granted one. It is not a full confinement: the
+> kernel is shared, the thread's working directory is a shared mount, and the file tools, MCP
+> servers and CLI bots still run as the server. Grant `run_shell` only to bots you trust with
+> the workspace, and read [The shell sandbox](shell-sandbox.md) and
 > [Trust model / security](../../README.md#trust-model--security) before you do.
 
 ## CLI-backed bots
