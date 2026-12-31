@@ -63,9 +63,13 @@ export function parseArgs(text: string): string[] {
   return out;
 }
 
-/** The inverse of parseArgs: arguments that contain whitespace or quotes are double-quoted. */
+/** The inverse of parseArgs: arguments that contain whitespace or quotes are quoted. There is no escape
+ * character, so a quote goes inside the other kind, and an argument with both is quoted piece by piece. */
 export const formatArgs = (args: string[]): string =>
-  args.map((a) => (/[\s"']/.test(a) || a === "" ? `"${a.replace(/"/g, '\\"')}"` : a)).join(" ");
+  args.map((a) => {
+    if (a !== "" && !/[\s"']/.test(a)) return a;
+    return a.includes('"') && !a.includes("'") ? `'${a}'` : `"${a.replaceAll('"', `"'"'"`)}"`;
+  }).join(" ");
 
 export function mcpStatusBadge(s: McpServer): { label: string; tone: McpTone } {
   switch (s.status) {
