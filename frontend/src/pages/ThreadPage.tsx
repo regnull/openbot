@@ -45,7 +45,7 @@ export default function ThreadPage() {
   useLayoutEffect(() => {
     if (!menuVisible) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { setMenuOpen(false); menuButtonRef.current?.focus(); }
+      if (event.key === "Escape") { event.preventDefault(); setMenuOpen(false); menuButtonRef.current?.focus(); }
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
@@ -145,7 +145,8 @@ export default function ThreadPage() {
       qc.invalidateQueries({ queryKey: ["threads"] });
     },
   }, "Default bot saved");
-  // Esc stops every open run in the thread, unless an open menu, list or dialog takes the key.
+  // Esc stops every open run in the thread, unless an open menu, list or dialog takes the key. A menu that
+  // closes on it is gone from the page by the time this runs, so it also has to call preventDefault.
   const openRuns = openRunIds(state).join(" ");
   const stopping = useRef(new Set<string>());
   useEffect(() => {

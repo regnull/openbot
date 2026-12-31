@@ -64,4 +64,14 @@ describe("NewThreadControl", () => {
     expect(view.locations.at(-1)).toBe("/threads");
     view.root.unmount();
   });
+
+  it("marks the Esc that closes its menu as handled, so a thread page does not stop its runs", async () => {
+    const view = renderControl();
+    await act(async () => { (view.container.querySelector('button[aria-label="New thread options"]') as HTMLButtonElement).click(); });
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { document.body.dispatchEvent(event); });
+    expect(view.container.querySelector('[role="menu"]')).toBeNull();
+    expect(event.defaultPrevented).toBe(true);
+    view.root.unmount();
+  });
 });

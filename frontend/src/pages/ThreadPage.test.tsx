@@ -569,6 +569,17 @@ describe("ThreadPage Esc stops open runs", () => {
     expect(cancelled).toEqual([]);
   });
 
+  it("marks the Esc that closes the actions menu as handled", async () => {
+    // A browser removes the menu before the listener that stops runs is called, so an open menu is not enough
+    // to hold it back. Here the menu is still in the page at that point, hence the check on the event.
+    await mount();
+    await act(async () => { el.querySelector<HTMLButtonElement>('[aria-label="Thread actions"]')!.click(); });
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { document.body.dispatchEvent(event); });
+    expect(el.querySelector('[role="menu"]')).toBeNull();
+    expect(event.defaultPrevented).toBe(true);
+  });
+
   it("closes the mention list first, then stops on the next Esc", async () => {
     await mount();
     const listOpen = () => el.querySelector('[role="listbox"]') !== null;
