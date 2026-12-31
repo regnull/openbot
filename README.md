@@ -446,8 +446,9 @@ a restart are adopted if their thread still exists and removed otherwise.
   created, and the server writes its key file lazily — on the first secret it stores — so the masks are
   re-computed before every command and a container that predates a key file is **replaced** rather than
   reused: the command never runs in a container that hides less than the current plan asks for. That is
-  judged from the mask record each container carries, so a container that records others — or none at all,
-  from before the record existed — is replaced as well, both at startup and when the name is found taken
+  judged from the mask record each container carries: a container that records none at all — from
+  before the record existed — is replaced at startup, and one that records others is replaced on its
+  next command, before that command runs. The same judgement is made when the name is found taken
   while a container is being created. A key file is masked only once it exists — masking an absent path makes
   Docker create a mode-000 file on the host, which would break the server's own key generation — and a
   mask is never created for a path that does not exist. What is masked is each *configured* path and
@@ -829,7 +830,9 @@ so it is the place to look when a bot misbehaves:
   paths the process actually resolved. Relative settings such as `WORKSPACE_ROOT=./workspace`
   depend on the directory the server was started from; `make dev` and `make run` both start it from
   the repo root, so bots see `<repo>/workspace`, not the repo itself. Clone the project you want
-  them to work on into `workspace/` or point `WORKSPACE_ROOT` elsewhere.
+  them to work on into `workspace/` or point `WORKSPACE_ROOT` elsewhere. The line ends with
+  `shell_docker=<image>` when the container mode is on and `shell_docker=off` when it is not, so the
+  log always says whether `run_shell` commands run in a container.
 - `thread <id> created: ... working_directory=... tool_root=...` -- where a new thread's file and
   shell tools are rooted.
 - `run <id> started: bot=@... thread=... working_directory=... tool_root=... model=...` followed

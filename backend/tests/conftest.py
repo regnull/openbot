@@ -7,6 +7,7 @@ from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
+from pydantic import AliasChoices
 
 from openbot.config import Settings
 from openbot.db.session import create_all, make_engine, make_session_factory
@@ -33,11 +34,34 @@ _STATIC_SETTING_VARS = (
 )
 
 
+def _field_env_names() -> set[str]:
+    """Every environment name a Settings field can be read from: the field name uppercased (how
+    pydantic-settings reads it) *and* its `validation_alias`. The alias matters — a security
+    boundary deliberately reads only its alias (`OPENBOT_SHELL_DOCKER`, never `SHELL_DOCKER`), so
+    the uppercased field name alone leaves the real variable unscrubbed and an exported
+    `OPENBOT_SHELL_DOCKER=1` leaks into the suite exactly as a `.env` line would."""
+    names: set[str] = set()
+    for name, field in Settings.model_fields.items():
+        names.add(name.upper())
+        alias = field.validation_alias
+        if isinstance(alias, AliasChoices):
+            choices = alias.choices
+        elif alias is None:
+            choices = ()
+        else:
+            choices = (alias,)
+        for choice in choices:
+            # Only string choices are environment names; AliasChoices may also carry a callable.
+            if isinstance(choice, str):
+                names.add(choice)
+    return names
+
+
 def _env_example_vars() -> tuple[str, ...]:
-    """Every Settings field (uppercased, which is how pydantic-settings reads them from the
-    environment) plus every name in .env.example, so a new setting is covered without editing the
-    static list. `.env.example` now holds only boot-time settings, so the model is the real source."""
-    names = set(_STATIC_SETTING_VARS) | {k.upper() for k in Settings.model_fields}
+    """Every Settings field (uppercased) and validation alias, plus every name in .env.example, so a
+    new setting is covered without editing the static list. `.env.example` now holds only boot-time
+    settings, so the model is the real source."""
+    names = set(_STATIC_SETTING_VARS) | _field_env_names()
     for parent in Path(__file__).resolve().parents:
         example = parent / ".env.example"
         if example.is_file():

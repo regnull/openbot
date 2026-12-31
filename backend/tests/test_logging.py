@@ -93,7 +93,12 @@ def test_explicit_log_file_wins(monkeypatch, tmp_path):
     assert s.log_file == tmp_path / "mine.log"
 
 
-async def test_startup_logs_resolved_configuration(settings, caplog):
+async def test_startup_logs_resolved_configuration(settings, caplog, monkeypatch):
+    # Pin the mode off rather than rely on the environment: `create_app` calls load_dotenv(), so a
+    # developer with OPENBOT_SHELL_DOCKER=1 exported — or in a repo-root .env, which README tells an
+    # operator to write — would otherwise flip the line this test reads, and CI (no .env) could not
+    # see it. The other direction is covered by test_startup_logs_the_container_mode below.
+    monkeypatch.setattr(settings, "shell_docker", False)
     caplog.set_level(logging.INFO, logger="openbot")
     app = create_app(settings)
     async with LifespanManager(app):
