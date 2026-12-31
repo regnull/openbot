@@ -36,24 +36,25 @@ const render = (s: ReturnType<typeof emptyThreadState>) => {
 };
 
 describe("MessageList busy indicator", () => {
-  it("shows BotBusyIndicator for a running run with no events or streaming", () => {
+  it("shows BotBusyIndicator saying running for a running run with no events or streaming", () => {
     let s = emptyThreadState("t");
     s = reduceThreadEvent(s, { event: "run.updated", thread_id: "t", data: mkRun("r1", "running") });
     const { container, cleanup } = render(s);
     try {
       expect(container.textContent).toContain("Engineer");
-      expect(container.textContent).toContain("waiting");
+      expect(container.textContent).toContain("running");
+      expect(container.textContent).not.toContain("waiting");
       expect(container.querySelector("[role='status']")).toBeTruthy();
       expect(container.querySelector(".bot-busy-dot")).toBeTruthy();
     } finally { cleanup(); }
   });
 
-  it("shows BotBusyIndicator for a queued run", () => {
+  it("says queued, not running or waiting, for a queued run", () => {
     let s = emptyThreadState("t");
     s = reduceThreadEvent(s, { event: "run.updated", thread_id: "t", data: mkRun("r1", "queued") });
     const { container, cleanup } = render(s);
     try {
-      expect(container.textContent).toContain("waiting");
+      expect(container.textContent).toContain("queued");
       expect(container.querySelector("[role='status']")).toBeTruthy();
     } finally { cleanup(); }
   });

@@ -55,8 +55,11 @@ export default function MessageList({ state, participants, onRunLoaded, iconByAc
       // Show the lightweight BotBusyIndicator when the run is still empty
       // (no tool calls, no streaming text yet). Once content arrives, the
       // full RunCard takes over so the user sees the work in progress.
+      // Its status comes from the run itself: this is the first thing a reader sees on opening a
+      // thread with an in-flight run, and the response carries the run but not its events, so a
+      // status-blind "waiting" here would mislabel a running bot until the first run.event landed.
       if (!hasContent && (r.status === "queued" || r.status === "running")) {
-        return <BotBusyIndicator key={r.id} botName={botName(r.actor_id) ?? "bot"} icon={iconByActor?.[r.actor_id]} />;
+        return <BotBusyIndicator key={r.id} botName={botName(r.actor_id) ?? "bot"} icon={iconByActor?.[r.actor_id]} status={r.status} />;
       }
       return <div key={r.id} className="message-sheet message-assistant flex gap-3"><Avatar name={botName(r.actor_id) ?? "bot"} kind="bot" icon={iconByActor?.[r.actor_id]} /><div className="min-w-0 flex-1 space-y-1"><div className="message-meta"><span className="font-medium text-fg">{botName(r.actor_id) ?? "bot"}</span><span className="text-faint">{r.interrupt?.answered ? "answered" : r.status.replace("_", " ")}</span></div><RunCard run={r} events={events} streaming={stream} />{r.status === "waiting_human" && <InterruptCard run={r} botName={botName(r.actor_id)} />}</div></div>;
     })}

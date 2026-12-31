@@ -1,9 +1,17 @@
 /**
- * Bot Busy/Waiting Indicator — "Quiet Presence"
+ * Bot Busy Indicator — "Quiet Presence"
  *
- * A dignified, minimal waiting state shown inline in the thread message list while
- * a bot is processing. Uses a single pulsing dot + status text to communicate
+ * A dignified, minimal in-progress state shown inline in the thread message list while
+ * a bot is working on the thread. Uses a single pulsing dot + status text to communicate
  * activity without demanding attention.
+ *
+ * It is shown for a run that has produced no content yet (no tool calls, no streaming
+ * text), so it is the first thing a reader sees after opening a thread with an in-flight
+ * run. That is why it must say what the run is *actually* doing: `GET /threads/{id}`
+ * returns open runs without their event transcript, so a freshly opened or switched-to
+ * thread has a live run here with no events in hand. Labelling every such run "waiting"
+ * told the reader a running bot was merely queued until the first `run.event` arrived and
+ * the RunCard took over.
  *
  * Replaces ThinkingPlaceholder for queued/running runs with no content yet.
  * Fades out smoothly when the bot finishes, and supports reduced-motion preferences.
@@ -11,7 +19,8 @@
 import { useCallback, useEffect, useImperativeHandle, useRef, useState, forwardRef } from "react";
 import Avatar from "./Avatar";
 
-type Status = "busy" | "timed_out";
+/** The run statuses this indicator renders: a run is either picked up (running) or not yet (queued). */
+type Status = "queued" | "running" | "timed_out";
 
 interface Props {
   botName: string;
@@ -26,6 +35,16 @@ export interface BotBusyIndicatorHandle {
 }
 
 /**
+ * One word per state, shared by the visible text, the screen-reader label and the hover
+ * title, so the state is never conveyed by the pulsing dot alone.
+ */
+const WORDING: Record<Status, { label: string; aria: string; title: string }> = {
+  running: { label: "running\u2026", aria: "running", title: "This bot is running now" },
+  queued: { label: "queued\u2026", aria: "queued", title: "Waiting for a run slot" },
+  timed_out: { label: "Timed out", aria: "timed out", title: "This run timed out" },
+};
+
+/**
  * BotBusyIndicator
  *
  * Renders an inline message-sheet with the bot's avatar, a pulsing dot, and
@@ -38,7 +57,7 @@ export interface BotBusyIndicatorHandle {
  * that replaces the indicator in-place).
  */
 const BotBusyIndicator = forwardRef<BotBusyIndicatorHandle, Props & { onTransitionComplete?: () => void }>(
-  function BotBusyIndicator({ botName, icon, status = "busy", onTransitionComplete }, ref) {
+  function BotBusyIndicator({ botName, icon, status = "running", onTransitionComplete }, ref) {
     const [exiting, setExiting] = useState(false);
     const [hidden, setHidden] = useState(false);
     const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -58,14 +77,14 @@ const BotBusyIndicator = forwardRef<BotBusyIndicatorHandle, Props & { onTransiti
 
     if (hidden) return null;
 
-    const label = status === "timed_out" ? "Timed out" : "waiting\u2026";
+    const wording = WORDING[status] ?? WORDING.running;
 
     return (
       <div
         className={`bot-busy-indicator message-sheet message-assistant flex items-center gap-3 ${exiting ? "bot-busy-exit" : ""}`}
         role="status"
         aria-live="polite"
-        aria-label={`${botName} is ${status === "timed_out" ? "timed out" : "waiting for response"}`}
+        aria-label={`${botName} is ${wording.aria}`}
       >
         <Avatar name={botName} kind="bot" icon={icon} />
         <div className="min-w-0 flex-1">
@@ -74,7 +93,7 @@ const BotBusyIndicator = forwardRef<BotBusyIndicatorHandle, Props & { onTransiti
             <span className="truncate text-[13px] leading-snug text-muted">
               <span className="font-medium text-fg">{botName}</span>{" "}
               <span className="text-faint">—</span>{" "}
-              <span>{label}</span>
+              <span data-run-status={status} title={wording.title}>{wording.label}</span>
             </span>
           </div>
         </div>

@@ -579,6 +579,51 @@ describe("ThreadPage window re-entry", () => {
     await until(() => text().includes("completed"), "run card settled");
     expect(text()).not.toContain("running");
   });
+
+  it("says running, not waiting, the moment a thread with an in-flight run is opened", async () => {
+    // The reported bug: the human posts a mention, the bot picks it up, and while the run works with
+    // no reply message and no tool call yet, opening the thread showed the bot "waiting". GET
+    // /threads/{id} returns the open run but NOT its event transcript, and the inline indicator was
+    // status-blind, so it read "waiting" until the first run.event made MessageList swap to RunCard.
+    server.t1 = [msg("m0", "@bot please do the thing", "2026-01-01T00:00:00Z")];
+    runStatus.r1 = "running";
+    await mount("/threads/t1");
+    await until(() => text().includes("please do the thing"), "thread loaded");
+    // No run.event was injected: this is exactly the open-mid-run window before any LLM/tool call.
+    expect(text()).toContain("running");
+    expect(text()).not.toContain("waiting");
+    const status = el.querySelector("[role='status']");
+    expect(status?.getAttribute("aria-label")).toBe("Bot is running");
+  });
+
+  it("still says running after switching away and back to the live thread", async () => {
+    server.t1 = [msg("m0", "@bot please do the thing", "2026-01-01T00:00:00Z")];
+    runStatus.r1 = "running";
+    await mount("/threads/t1");
+    await until(() => text().includes("please do the thing"), "thread loaded");
+    await go("/other");
+    await until(() => text().includes("other window"), "switched away");
+    await go("/threads/t1");
+    await until(() => text().includes("please do the thing"), "back on the thread");
+    expect(text()).toContain("running");
+    expect(text()).not.toContain("waiting");
+  });
+
+  it("does not fake running when the live-run flag has gone stale", async () => {
+    // The guard that keeps the fix honest: the label comes from the payload's run status, so once the
+    // run is genuinely finished the page must stop saying "running". A cached snapshot that still had
+    // r1 open is settled from the fresh response.
+    server.t1 = [msg("m0", "@bot please do the thing", "2026-01-01T00:00:00Z")];
+    runStatus.r1 = "running";
+    await mount("/threads/t1");
+    await until(() => text().includes("running"), "live run shown");
+    await go("/other");
+    await until(() => text().includes("other window"), "switched away");
+    runStatus.r1 = "completed";
+    await go("/threads/t1");
+    await until(() => !text().includes("running"), "stale live state dropped");
+    expect(text()).not.toContain("waiting");
+  });
 });
 
 describe("ThreadPage Esc stops open runs", () => {
