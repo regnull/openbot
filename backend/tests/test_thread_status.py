@@ -1,14 +1,16 @@
-"""The thread list's finish/running signals: `waiting` and `cron_active` on ThreadOut.
+"""The thread list's finish/running signals: `waiting`, `cron_active` and `active` on ThreadOut.
 
 The thread UI shows one dot per thread: running (a live run here), waiting (a bot here has queued,
 unpicked mail), cron active (a live scheduled message will post here), done. `active` already
-existed; these tests pin the two new booleans that GET /threads now serves, and that a terminal
-scheduled row never counts (the same liveness rule delivery uses).
+existed; these tests pin the two new booleans that GET /threads now serves, that a terminal
+scheduled row never counts (the same liveness rule delivery uses), and that GET /threads/{id}
+agrees with the list about a live run -- the thread page reads its state from that payload, so a
+detail/list disagreement would show up as a wrong dot (and a mislabelled in-progress bot) on open.
 """
 import pytest_asyncio
 from sqlalchemy import select
 
-from openbot.db.models import Actor, InboxItem, ScheduledMessage, utcnow
+from openbot.db.models import Actor, InboxItem, Run, ScheduledMessage, utcnow
 from openbot.runtime.delivery import human_actor
 
 
@@ -17,6 +19,7 @@ async def _no_actor_runs(client, services):
     """Stop the workers so a delivered mention stays `queued`: that is exactly the "waiting" state.
 
     Depends on `client`, whose lifespan starts the actor system, so this stop lands after that start.
+    (It also means a Run row added by hand is left exactly as written.)
     """
     await services.actors.stop()
 
@@ -28,6 +31,20 @@ async def _thread_with_bot(client, handle="eng"):
 
 async def _listed(client, thread_id):
     return next(t for t in (await client.get("/api/v1/threads")).json() if t["id"] == thread_id)
+
+
+async def _detail(client, thread_id):
+    return (await client.get(f"/api/v1/threads/{thread_id}")).json()
+
+
+async def _run(services, thread_id, status, handle="eng"):
+    """Add a Run row in a given status, as the worker/runner would have left it."""
+    async with services.session_factory() as s:
+        bot = (await s.execute(select(Actor).where(Actor.handle == handle))).scalar_one()
+        run = Run(actor_id=bot.id, thread_id=thread_id, status=status)
+        s.add(run)
+        await s.commit()
+        return run.id
 
 
 async def _schedule(services, thread_id, status):
@@ -148,3 +165,63 @@ async def test_waiting_clears_when_the_run_starts(client, services):
             it.status = "processing"
         await s.commit()
     assert (await _listed(client, t["id"]))["waiting"] is False
+
+
+async def test_detail_and_list_agree_while_a_run_is_live(client, services):
+    """Opening a thread mid-run must read the same live-run truth the list shows.
+
+    The bug this pins: the thread page kept saying the bot was merely waiting for the whole window
+    between opening the thread and the next run-progress event. Both endpoints derive `active` from
+    the same Run predicate; this asserts they cannot drift (and that the flag is really driven by the
+    run, so a hardcoded False would fail the True direction).
+    """
+    t = await _thread_with_bot(client)
+    await _run(services, t["id"], "running")
+    listed, detail = await _listed(client, t["id"]), await _detail(client, t["id"])
+    assert detail["active"] is True and listed["active"] is True
+    assert detail["active"] == listed["active"]
+    # A live run that has not produced a reply message is not "waiting": nothing is queued for the bot.
+    assert detail["waiting"] is False and listed["waiting"] is False
+
+
+async def test_detail_and_list_agree_once_a_live_run_is_settled(client, services):
+    """The flag is not sticky: when the run's row goes terminal both endpoints read "no live run".
+
+    This is the stale-flag case -- a page that cached the snapshot while the run was live must be
+    able to see it settle from a fresh response rather than keeping a phantom "running" for good.
+    """
+    t = await _thread_with_bot(client)
+    run_id = await _run(services, t["id"], "running")
+    assert (await _detail(client, t["id"]))["active"] is True
+    async with services.session_factory() as s:
+        run = await s.get(Run, run_id)
+        run.status, run.finished_at = "completed", utcnow()
+        await s.commit()
+    detail, listed = await _detail(client, t["id"]), await _listed(client, t["id"])
+    assert detail["active"] is False and listed["active"] is False
+    assert detail["runs"] == []      # an open run is the only kind the detail page lists
+
+
+async def test_active_is_scoped_per_thread(client, services):
+    """A live run in one thread must not light up another thread's dot (or its detail page)."""
+    a = await _thread_with_bot(client, handle="enga")
+    b = await _thread_with_bot(client, handle="engb")
+    await _run(services, a["id"], "running", handle="enga")
+    assert (await _detail(client, a["id"]))["active"] is True
+    assert (await _detail(client, b["id"]))["active"] is False
+    assert (await _listed(client, b["id"]))["active"] is False
+
+
+async def test_active_covers_waiting_human_but_not_queued(client, services):
+    """ACTIVE_RUN_STATUSES is running/waiting_human: a run parked on the human is still live here,
+    while a queued run (no worker has picked it up) is not what the dot calls running."""
+    t = await _thread_with_bot(client)
+    await _run(services, t["id"], "waiting_human")
+    assert (await _detail(client, t["id"]))["active"] is True
+    async with services.session_factory() as s:
+        run = (await s.execute(select(Run).where(Run.thread_id == t["id"]))).scalars().first()
+        run.status = "queued"
+        await s.commit()
+    assert (await _detail(client, t["id"]))["active"] is False
+    assert (await _listed(client, t["id"]))["active"] is False
+
