@@ -175,6 +175,23 @@ async def test_release_delivers_the_original_held_message_when_nothing_later_cov
     assert row.detail["held_by"] == "eng" and row.detail["target"] == "rev"
 
 
+async def test_release_does_not_wake_a_bot_that_was_disabled_meanwhile(services):
+    await services.actors.stop()
+    eng, rev = await seed(services, bot_actor("eng"), bot_actor("rev"))
+    async with services.session_factory() as s:
+        you = await human_actor(s)
+        t = await create_thread(services, s, title="t", handles=["eng", "rev"], created_by=you)
+    await hold(services, t, eng)
+    async with services.session_factory() as s:
+        for it in await items(services, eng.id, "queued"):
+            (await s.get(InboxItem, it.id)).status = "done"
+        (await s.get(Actor, rev.id)).enabled = False
+        await s.commit()
+    await BotActor(services.actors, eng.id)._release_held_handoffs(t.id)
+    assert await items(services, rev.id) == []
+    assert await activity(services, "inbox.hold_released") == []
+
+
 async def test_release_is_skipped_when_a_later_reply_already_reached_the_target(services):
     await services.actors.stop()
     eng, rev = await seed(services, bot_actor("eng"), bot_actor("rev"))

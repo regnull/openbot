@@ -24,6 +24,7 @@ from openbot.api.schemas import (
 from openbot.api.tool_validation import known_skill_names, known_tool
 from openbot.db.models import (
     ACTIVE_RUN_STATUSES,
+    ACTIVE_SCHEDULED_STATUSES,
     OPEN_RUN_STATUSES,
     Actor,
     BotProfile,
@@ -31,6 +32,7 @@ from openbot.db.models import (
     InboxItem,
     Message,
     Run,
+    ScheduledMessage,
     Thread,
 )
 from openbot.runtime import memory
@@ -164,17 +166,29 @@ async def get_bot(bot_id: str, session: AsyncSession = Depends(get_session)):
     return bot_out(actor, active=active, usage=await _usage_for(session, bot_id))
 
 
+async def _retarget_scheduled(session: AsyncSession, handle: str, new_handle: str | None) -> None:
+    """Scheduled messages name their recipients by handle, and one unknown handle fails the whole message:
+    follow a rename, and drop a deleted bot."""
+    jobs = (await session.execute(select(ScheduledMessage).where(ScheduledMessage.status.in_(ACTIVE_SCHEDULED_STATUSES)))).scalars()
+    for job in jobs:
+        if handle in job.to_handles:
+            job.to_handles = [new_handle if h == handle else h for h in job.to_handles if new_handle or h != handle]
+
+
 @router.patch("/{bot_id}", response_model=BotOut)
 async def update_bot(bot_id: str, body: BotUpdate, session: AsyncSession = Depends(get_session),
                      services: Services = Depends(get_services)):
     actor = await _get_bot_or_404(session, bot_id)
     data = body.model_dump(exclude_unset=True)
     _validate_tools(services, data.get("tool_names", actor.bot.tool_names), data.get("approval_tools", actor.bot.approval_tools),
-                    data.get("skill_names", actor.bot.skill_names))
+                    # A granted skill whose file is gone since must not block saving the rest.
+                    [s for s in data.get("skill_names") or [] if s not in actor.bot.skill_names])
     _validate_model(data.get("provider", actor.bot.provider), data.get("model", actor.bot.model),
                     data.get("model_settings", actor.bot.model_settings))
-    if "handle" in data and data["handle"] != actor.handle and await handle_taken(session, data["handle"]):
-        raise HTTPException(409, "handle already exists")
+    if "handle" in data and data["handle"] != actor.handle:
+        if await handle_taken(session, data["handle"]):
+            raise HTTPException(409, "handle already exists")
+        await _retarget_scheduled(session, actor.handle, data["handle"])
     for k, v in data.items():
         setattr(actor if k in ACTOR_FIELDS else actor.bot, k, v)
     await session.commit()
@@ -192,6 +206,7 @@ async def delete_bot(bot_id: str, session: AsyncSession = Depends(get_session),
         raise HTTPException(409, "bot has open runs")
     for thread in (await session.execute(select(Thread).where(Thread.default_bot_actor_id == bot_id))).scalars():
         thread.default_bot_actor_id = None
+    await _retarget_scheduled(session, actor.handle, None)
     await session.delete(actor)
     await session.commit()
     await services.bus.publish("bots.updated", None, {"id": bot_id, "deleted": True})
@@ -238,6 +253,8 @@ async def post_to_bot_inbox(bot_id: str, body: DirectPost, session: AsyncSession
     """Post straight into a bot's inbox. Each post gets its own hidden one-message thread, so the bot sees only
     this message plus its memories: an inbox is a queue of independent messages, not a conversation."""
     bot = await _get_bot_or_404(session, bot_id)
+    if not bot.enabled:
+        raise HTTPException(409, "bot is disabled")
     you = await human_actor(session)
     content = body.content.strip()
     title = content.splitlines()[0][:60]

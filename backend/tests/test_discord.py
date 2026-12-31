@@ -16,7 +16,9 @@ import asyncio
 import json
 
 import pytest
+import websockets
 
+from openbot.channels import discord
 from openbot.channels.discord import (
     DISCORD_DIRECT_MESSAGES_INTENT,
     DiscordDeliveryListener,
@@ -526,3 +528,27 @@ async def test_settings_api_discord_token_roundtrip(client, services):
     r2 = await client.delete("/api/v1/settings/discord_bot_token")
     assert r2.status_code == 200
     assert services.settings.discord_bot_token is None
+
+
+@pytest.mark.parametrize("answers", [True, False])
+async def test_gateway_reconnects_when_a_heartbeat_goes_unanswered(services, monkeypatch, answers):
+    """A connection that died without closing looks open; only the missing heartbeat answers show it."""
+    connections = 0
+
+    async def gateway(ws):
+        nonlocal connections
+        connections += 1
+        await ws.send(json.dumps({"op": discord.OP_HELLO, "d": {"heartbeat_interval": 100}}))
+        async for raw in ws:
+            if answers and json.loads(raw)["op"] == discord.OP_HEARTBEAT:
+                await ws.send(json.dumps({"op": discord.OP_HEARTBEAT_ACK}))
+
+    services.settings.discord_bot_token = "token"
+    monkeypatch.setattr(discord, "_RECONNECT_BACKOFF_BASE", 0.01)
+    async with websockets.serve(gateway, "127.0.0.1", 0) as server:
+        monkeypatch.setattr(discord, "DISCORD_GATEWAY_URL", f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        client = DiscordGatewayClient(services)
+        await client.start()
+        await asyncio.sleep(0.7)
+        await client.stop()
+    assert connections == 1 if answers else connections > 1

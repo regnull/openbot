@@ -180,13 +180,15 @@ function SettingsGroupCard({ group }: { group: SettingGroup }) {
   // Local edits keyed by setting; a key is present only while it differs from what the server has.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const refresh = (rows: AppSetting[]) => {
-    qc.setQueryData(["settings"], rows); setDrafts({}); setErrors({});
+  const refresh = (rows: AppSetting[], keys: string[]) => {
+    // Only what was saved or reset: other settings in this card may have edits that aren't saved yet.
+    const others = (values: Record<string, string>) => Object.fromEntries(Object.entries(values).filter(([k]) => !keys.includes(k)));
+    qc.setQueryData(["settings"], rows); setDrafts(others); setErrors(others);
     // Provider keys and embeddings change what the Providers card and the setup gate report.
     qc.invalidateQueries({ queryKey: ["providers"] }); qc.invalidateQueries({ queryKey: ["setup-status"] });
   };
-  const save = useSaveMutation({ mutationFn: (updates: Record<string, unknown>) => Api.patchSettings(updates), onSuccess: refresh }, "Settings saved");
-  const reset = useSaveMutation({ mutationFn: (key: string) => Api.resetSetting(key), onSuccess: refresh }, "Setting reset to default");
+  const save = useSaveMutation({ mutationFn: (updates: Record<string, unknown>) => Api.patchSettings(updates), onSuccess: (rows, updates) => refresh(rows, Object.keys(updates)) }, "Settings saved");
+  const reset = useSaveMutation({ mutationFn: (key: string) => Api.resetSetting(key), onSuccess: (rows, key) => refresh(rows, [key]) }, "Setting reset to default");
   const dirty = Object.keys(drafts).length > 0;
   const submit = () => {
     const updates: Record<string, unknown> = {};

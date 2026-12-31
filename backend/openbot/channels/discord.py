@@ -43,11 +43,16 @@ import logging
 import re
 from dataclasses import dataclass
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openbot.channels.conversation import outgoing_text, receive_text, split_text
+from openbot.channels.conversation import (
+    CHAT_EVENTS,
+    outgoing_text,
+    post_to_chat,
+    receive_text,
+    split_text,
+)
 from openbot.db.models import Actor, ExternalProfile, Thread
 from openbot.runtime.delivery import create_thread
 from openbot.services import Services
@@ -109,12 +114,10 @@ def parse_discord_message(data: dict) -> DiscordMessage | None:
     if not channel_id or not author_id:
         return None
 
-    is_command = content.startswith("/")
-    command = None
-    if is_command:
-        match = re.match(r"^/(\w+)(?:\s+.*)?$", content)
-        if match:
-            command = match.group(1).lower()
+    # Not every "/" starts a command: "/home/ann/project" is text.
+    match = re.match(r"/(\w+)(?=\s|$)", content)
+    is_command = match is not None
+    command = match.group(1).lower() if match else None
 
     return DiscordMessage(
         id=data.get("id"),
@@ -236,16 +239,15 @@ async def send_discord_message(services: Services, channel_id: str, text: str) -
 
     url = f"{DISCORD_API_BASE}/channels/{channel_id}/messages"
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                url,
-                json={"content": text},
-                headers={"Authorization": f"Bot {bot_token}"},
-            )
-            if response.status_code in (200, 201):
-                return response.json()
-            log.error("Discord API error: %s - %s", response.status_code, response.text)
-            return None
+        response = await post_to_chat(
+            url,
+            json={"content": text},
+            headers={"Authorization": f"Bot {bot_token}"},
+        )
+        if response.status_code in (200, 201):
+            return response.json()
+        log.error("Discord API error: %s - %s", response.status_code, response.text)
+        return None
     except Exception:
         log.exception("Failed to send Discord message")
         return None
@@ -322,6 +324,7 @@ class DiscordGatewayClient:
         self._task: asyncio.Task | None = None
         self._running = False
         self._seq: int | None = None
+        self._heartbeat_answered = True
         self._ws: object | None = None  # the active connection; set by _connect (tests patch it)
 
     async def start(self) -> None:
@@ -388,6 +391,7 @@ class DiscordGatewayClient:
             }
             await ws.send(json.dumps(identify))
 
+            self._heartbeat_answered = True
             hb = asyncio.create_task(self._heartbeat(ws, interval_ms / 1000.0))
             try:
                 async for raw in ws:
@@ -400,6 +404,11 @@ class DiscordGatewayClient:
         try:
             while True:
                 await asyncio.sleep(interval)
+                if not self._heartbeat_answered:
+                    log.warning("Discord gateway did not answer the last heartbeat; reconnecting")
+                    await ws.close(code=4000)       # Discord asks for anything but 1000 and 1001 here
+                    return
+                self._heartbeat_answered = False
                 await ws.send(json.dumps({"op": OP_HEARTBEAT, "d": self._seq}))
         except asyncio.CancelledError:
             return  # stop() ended the connection; nothing to report
@@ -412,6 +421,7 @@ class DiscordGatewayClient:
         except (ValueError, TypeError):
             return
         if frame.get("op") == OP_HEARTBEAT_ACK:
+            self._heartbeat_answered = True
             return
         if frame.get("op") != OP_DISPATCH:
             return
@@ -478,7 +488,7 @@ class DiscordDeliveryListener:
     async def _loop(self) -> None:
         bus = self._services.bus
         # Subscribe to all threads (thread_id=None) so we can filter for Discord ones.
-        async with bus.subscribe(thread_id=None) as queue:
+        async with bus.subscribe(thread_id=None, events=CHAT_EVENTS) as queue:
             while self._running:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)

@@ -433,3 +433,17 @@ def test_system_prompt_parts_keep_stable_prefix_separate():
         )
         == stable + dynamic
     )
+
+
+def test_history_always_shows_the_messages_the_run_has_to_answer():
+    """A reply longer than the whole budget pushed out the message that arrived while it was written: the run
+    it woke never saw it."""
+    ms = [
+        msg(1, "human", "You", "@eng write the report"),
+        msg(2, "human", "You", "@eng use euros"),
+        msg(3, "bot", "Eng", "x" * 4000, "eng"),
+    ]
+    for limits in ({"token_budget": 100, "max_messages": 80}, {"token_budget": 10_000, "max_messages": 1}):
+        hist, older = build_history(ms, "eng", trigger_ids={"m2"}, **limits)
+        assert "@eng use euros" in hist[0].content and "write the report" not in hist[0].content
+        assert older == 1

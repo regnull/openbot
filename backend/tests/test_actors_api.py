@@ -6,6 +6,8 @@ async def test_external_actor_crud(client):
     assert a["kind"] == "external" and a["webhook_url"] == "http://ci/hook" and "webhook_secret" not in a
     r = await client.patch(f"/api/v1/actors/{a['id']}", json={"name": "CI2", "webhook_url": None})
     assert r.json()["name"] == "CI2" and r.json()["webhook_url"] is None
+    for field in ("name", "description", "enabled"):
+        assert (await client.patch(f"/api/v1/actors/{a['id']}", json={field: None})).status_code == 422
     handles = {x["handle"] for x in (await client.get("/api/v1/actors")).json()}
     assert {"you", "ci"} <= handles
     you = next(x for x in (await client.get("/api/v1/actors")).json() if x["handle"] == "you")
