@@ -102,12 +102,10 @@ def parse_slack_event(event: dict) -> SlackEvent | None:
 
     text = html.unescape(text)      # Slack sends &, < and > as entities
 
-    is_command = text.startswith("/")
-    command = None
-    if is_command:
-        match = re.match(r"^/(\w+)(?:\s+.*)?$", text)
-        if match:
-            command = match.group(1).lower()
+    # Not every "/" starts a command: "/home/ann/project" is text.
+    match = re.match(r"/(\w+)(?=\s|$)", text)
+    is_command = match is not None
+    command = match.group(1).lower() if match else None
 
     return SlackEvent(
         event_id=event.get("event_ts") or event.get("ts"),

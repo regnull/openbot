@@ -1,4 +1,5 @@
 """Runtime settings: tunables the operator edits in the UI, layered over the environment."""
+import pytest
 from sqlalchemy import inspect
 
 from openbot.db.session import make_engine, run_migrations
@@ -159,3 +160,23 @@ async def test_telegram_token_masked_update_is_noop(client, services):
     assert r.status_code == 200
     # The real token is preserved.
     assert services.settings.telegram_bot_token == token
+
+
+@pytest.mark.parametrize(("model", "key", "value", "reopened"), [
+    ("openai:text-embedding-3-small", "openai_api_key", "sk-x", True),
+    ("ollama:nomic-embed-text", "ollama_base_url", "http://127.0.0.1:1", True),
+    ("openai:text-embedding-3-small", "xai_api_key", "x", False),
+])
+async def test_the_embedding_providers_key_turns_semantic_memory_on(client, services, monkeypatch, model, key, value, reopened):
+    """Without the key the memory store opens with no embeddings, and saving one later changed nothing until a restart."""
+    from openbot.runtime import persistence
+
+    calls = []
+
+    async def reopen(_services):
+        calls.append(1)
+
+    monkeypatch.setattr(persistence, "reopen_memory_store", reopen)
+    services.settings.embedding_model = model
+    assert (await client.patch("/api/v1/settings", json={key: value})).status_code == 200
+    assert bool(calls) is reopened

@@ -245,7 +245,9 @@ async def _setup_already_completed(services) -> bool:
 async def _after_change(services, keys: set[str]) -> None:
     """Side effects of a settings change: embeddings reopen the memory store; meeting the minimum
     configuration seeds the demo team (only once, on the first completion transition)."""
-    if keys & set(EMBEDDING_KEYS):
+    # The embedding provider's own key counts too: without it the store opened with no semantic search.
+    provider = (services.settings.embedding_model or "").partition(":")[0]
+    if keys & {*EMBEDDING_KEYS, "ollama_base_url" if provider == "ollama" else f"{provider}_api_key"}:
         from openbot.runtime.persistence import reopen_memory_store
         try:
             await reopen_memory_store(services)
