@@ -10,6 +10,7 @@ without reading anything first.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Literal
 
 from langchain.tools import ToolRuntime, tool
@@ -97,6 +98,10 @@ async def load_scratchpad(session, actor_id: str) -> str:
     return row.content if row is not None else ""
 
 
+# The calls of one turn run at the same time, and each save reads the notes before writing them back.
+_SAVE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
 @tool("scratchpad", description=SCRATCHPAD_DESCRIPTION)
 async def scratchpad(
     action: Literal["read", "write", "append", "clear"],
@@ -117,7 +122,8 @@ async def scratchpad(
         async with ctx.services.session_factory() as session:
             current = await load_scratchpad(session, ctx.actor_id)
         return current or "Scratchpad is empty."
-    async with ctx.services.session_factory() as session:
+    lock = _SAVE_LOCKS.setdefault(ctx.actor_id, asyncio.Lock())
+    async with lock, ctx.services.session_factory() as session:
         row = (
             await session.execute(
                 select(BotScratchpad).where(

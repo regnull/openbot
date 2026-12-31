@@ -18,21 +18,22 @@ export default function InboxPage() {
     return t ? threadLabel(t) : undefined;
   };
   const botName = (actorId: string) => bots.data?.find((b) => b.id === actorId)?.name;
-  const questionIds = (inbox.data ?? []).filter((i) => i.kind === "question" && i.run_id).map((i) => i.run_id as string);
+  const questions = inbox.data?.filter((i) => i.kind === "question") ?? [];
+  const asked = questions.filter((i) => i.run_id);
   // Backend down/restarting: show a friendly notice instead of the raw response body.
   const inboxUnavailable = isBackendUnavailable(inbox.error);
   const runs = useQuery({
-    queryKey: ["inbox-runs", questionIds.join(",")],
+    // Keyed by question, not by run: a run can ask again, and its next question needs a fresh copy of the run.
+    queryKey: ["inbox-runs", asked.map((i) => i.id).join(",")],
     queryFn: async (): Promise<Record<string, RunDetail>> =>
-      Object.fromEntries(await Promise.all(questionIds.map(async (id) => [id, await Api.getRun(id)] as const))),
-    enabled: questionIds.length > 0,
+      Object.fromEntries(await Promise.all(asked.map(async ({ run_id }) => [run_id!, await Api.getRun(run_id!)] as const))),
+    enabled: asked.length > 0,
   });
   // One mutation per click: its pending state keeps the buttons from firing the same acks twice.
   const ack = useMutation({
     mutationFn: (ids: string[]) => Promise.all(ids.map((id) => Api.ackItem(id))),
     onSettled: () => qc.invalidateQueries({ queryKey: ["inbox"] }),
   });
-  const questions = inbox.data?.filter((i) => i.kind === "question") ?? [];
   const byThread = new Map<string, InboxItem[]>();
   inbox.data?.filter((i) => i.kind === "message").forEach((i) => {
     const tid = i.thread_id ?? "";

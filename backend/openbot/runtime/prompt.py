@@ -102,6 +102,11 @@ _STABLE_SYSTEM_PROMPT_TEMPLATE = Template(STABLE_SYSTEM_PROMPT_FILE.read_text(en
 _DYNAMIC_SYSTEM_PROMPT_TEMPLATE = Template(DYNAMIC_SYSTEM_PROMPT_FILE.read_text(encoding="utf-8"))
 
 
+def is_stale_trigger(message: BaseMessage) -> bool:
+    """Whether build_history marked it as arriving while the bot was working on its previous reply."""
+    return bool(message.additional_kwargs.get("stale_trigger"))
+
+
 def build_history(
     messages: list[Message],
     actor_id: str,
@@ -121,10 +126,12 @@ def build_history(
     last_own = (own[-1].created_at, own[-1].id) if own else None
     picked: list[Message] = []
     used = 0
+    full = False
     for m in reversed(ordered):
         cost = estimate_tokens(m.content)
-        if picked and (len(picked) >= max_messages or used + cost > token_budget):
-            break
+        full = full or bool(picked and (len(picked) >= max_messages or used + cost > token_budget))
+        if full and m.id not in trigger_ids:    # what the run has to answer is always shown
+            continue
         picked.append(m)
         used += cost
     out: list[BaseMessage] = []
@@ -151,7 +158,7 @@ def build_history(
                 )
             )
             continue
-        tag = ""
+        tag, stale = "", False
         if m.id in trigger_ids:
             stale = last_own is not None and (m.created_at, m.id) < last_own
             tag = (
@@ -164,9 +171,12 @@ def build_history(
             tag += f" [attached {n_imgs} image{'s' if n_imgs > 1 else ''}]"
         line = f"[{m.sender_name}]{tag}: {m.content}"
         if out and isinstance(out[-1], HumanMessage):
+            stale = stale or is_stale_trigger(out[-1])
             out[-1] = HumanMessage(content=f"{out[-1].content}\n\n{line}")
         else:
             out.append(HumanMessage(content=line))
+        if stale:
+            out[-1].additional_kwargs["stale_trigger"] = True
     return out, len(ordered) - len(picked)
 
 

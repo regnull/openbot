@@ -20,6 +20,13 @@ MAX_IMAGE_CHARS = 4_700_000
 MAX_TOTAL_IMAGE_CHARS = 3 * MAX_IMAGE_CHARS
 
 
+def _reject_null(value: Any) -> Any:
+    """For a PATCH field that may be left out but has no empty state: null would be written to the row as is."""
+    if value is None:
+        raise ValueError("must not be null; leave the field out to keep its value")
+    return value
+
+
 class ActorOut(BaseModel):
     id: str
     kind: str
@@ -46,6 +53,8 @@ class ActorUpdate(BaseModel):
     enabled: bool | None = None
     webhook_url: str | None = None
     webhook_secret: str | None = None
+
+    _no_null = field_validator("name", "description", "enabled", mode="before")(_reject_null)
 
 
 def validate_model_settings(value: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -108,10 +117,12 @@ class BotUpdate(BaseModel):
     load_repository_instructions: bool | None = None
     enabled: bool | None = None
 
+    _no_null = field_validator("*", mode="before")(_reject_null)
+
     @field_validator("icon")
     @classmethod
-    def validate_icon(cls, value: str | None) -> str | None:
-        return validate_bot_icon(value) if value is not None else None
+    def validate_icon(cls, value: str) -> str:
+        return validate_bot_icon(value)
 
     @field_validator("model_settings")
     @classmethod
@@ -181,6 +192,12 @@ class ThreadOut(BaseModel):
     participants: list[ParticipantOut] = []
     # Live processing state; message recency is not activity.
     active: bool = False
+    # A bot in this thread has queued, unpicked mail, so the thread is not finished even though
+    # nothing is running here right now. This means "the bot has not been picked up yet", not why:
+    # a bot busy on another thread and a stopped actor system both read as waiting.
+    waiting: bool = False
+    # A live scheduled message will post into this thread by itself, so the thread is not finished.
+    cron_active: bool = False
 
 
 class MessageOut(BaseModel):

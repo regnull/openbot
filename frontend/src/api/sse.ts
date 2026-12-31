@@ -3,12 +3,17 @@ import { BASE, getApiKey } from "./client";
 import type { BusEvent } from "./types";
 
 const EVENTS = ["message.created", "run.updated", "run.event", "inbox.updated", "bots.updated", "waiters.updated", "thread.updated", "scheduled.updated", "todos.updated"];
+const CLOSED = 2;         // EventSource.CLOSED
+const RETRY_MS = 3_000;
 
 /**
  * Open one bus subscription. Returns the unsubscribe function.
  *
- * `onReconnect` fires on every `onopen` *after* the first one. EventSource reconnects on its own,
- * but events published while the socket was down are never replayed, so a caller holding state
+ * EventSource reconnects on its own after a dropped connection, but gives up for good on an error
+ * response, which is what a proxy in front of a restarting backend answers. This opens a new one then.
+ *
+ * `onReconnect` fires on every `onopen` *after* the first one:
+ * events published while the socket was down are never replayed, so a caller holding state
  * derived from those events has to refetch at that point or it silently drifts out of date.
  *
  * Framework-free (and with an injectable EventSource) so the first-open-is-not-a-reconnect rule is
@@ -20,15 +25,21 @@ export function subscribeBusEvents(
   onReconnect?: () => void,
   open: (u: string) => EventSource = (u) => new EventSource(u),
 ): () => void {
-  const es = open(url);
+  let es: EventSource;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   let opened = false;
-  es.onopen = () => {
-    if (opened) onReconnect?.();
-    opened = true;
-  };
   const handler = (ev: MessageEvent) => { try { onEvent(JSON.parse(ev.data)); } catch { /* ignore */ } };
-  EVENTS.forEach((n) => es.addEventListener(n, handler as EventListener));
-  return () => es.close();
+  const connect = () => {
+    es = open(url);
+    es.onopen = () => {
+      if (opened) onReconnect?.();
+      opened = true;
+    };
+    es.onerror = () => { if (es.readyState === CLOSED) retry = setTimeout(connect, RETRY_MS); };
+    EVENTS.forEach((n) => es.addEventListener(n, handler as EventListener));
+  };
+  connect();
+  return () => { clearTimeout(retry); es.close(); };
 }
 
 export function useBusEvents(

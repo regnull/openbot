@@ -8,6 +8,7 @@ import { FolderIcon } from "../components/icons";
 import { parseTs } from "../lib/time";
 import { initialPickerPath, normalizeWorkingDirectory } from "../lib/workingDirectory";
 import DirectoryPicker from "../components/DirectoryPicker";
+import ThreadStatusDot from "../components/ThreadStatusDot";
 
 export default function ThreadsPage() {
   const qc = useQueryClient();
@@ -92,7 +93,10 @@ export default function ThreadsPage() {
                 <Link to={`/threads/${t.id}`} className="flex items-center gap-3 px-3 py-2.5 transition-colors hover:bg-sunken/60">
                   <div className="flex shrink-0 -space-x-1.5">{t.participants.map((p) => <Avatar key={p.actor_id} name={p.name} kind={p.kind} small icon={p.kind === "bot" ? botIconByHandle.get(p.handle) : undefined} />)}</div>
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium">{t.title || t.participants.map((p) => p.handle).join(", ")}</div>
+                    <div className="flex items-center gap-2">
+                      <ThreadStatusDot thread={t} />
+                      <span className="truncate text-[13px] font-medium">{t.title || t.participants.map((p) => p.handle).join(", ")}</span>
+                    </div>
                     <div className="flex flex-wrap gap-x-3 text-[11px] leading-4 text-muted">
                       <span className="truncate">{t.participants.map((p) => `@${p.handle}`).join(" ")}</span>
                       <span><span className="text-faint">default </span>@{t.default_bot_handle ?? "chief_of_staff"}</span>

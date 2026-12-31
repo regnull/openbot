@@ -99,6 +99,12 @@ def test_discovery_prunes_junk_dirs(tmp_path):
     assert {s.id for s in discover_skills(tmp_path)} == {"py"}
 
 
+def test_a_skill_file_that_is_not_utf8_is_skipped(tmp_path):
+    write_skill(tmp_path, "py")
+    (tmp_path / "skills" / "legacy.md").write_bytes("café".encode("latin-1"))
+    assert [s.id for s in discover_skills(tmp_path)] == ["py"]
+
+
 def test_discovery_caps_the_number_of_skills(tmp_path):
     for i in range(MAX_SKILLS + 3):
         write_skill(tmp_path, f"s{i}")
@@ -339,7 +345,13 @@ async def test_skills_endpoint_lists_discovered_skills(settings, client):
     assert skill["id"] == "py" and "interactive rebase" in skill["description"]
 
 
-def test_a_skill_file_that_is_not_utf8_is_skipped(tmp_path):
-    write_skill(tmp_path, "py")
-    (tmp_path / "skills" / "legacy.md").write_bytes("café".encode("latin-1"))
-    assert [s.id for s in discover_skills(tmp_path)] == ["py"]
+async def test_a_bot_can_still_be_saved_after_its_skill_file_is_removed(settings, client):
+    write_skill(settings.workspace_root, "py")
+    bot = {"handle": "eng", "name": "Eng", "provider": "openai", "model": "m", "tool_names": ["load_skill"], "skill_names": ["py"]}
+    bot = (await client.post("/api/v1/bots", json=bot)).json()
+    (settings.workspace_root / "skills" / "py" / "SKILL.md").unlink()
+    # The editor sends every field back, the grant of the missing skill included.
+    r = await client.patch(f"/api/v1/bots/{bot['id']}", json={"name": "Engineer", "skill_names": ["py"]})
+    assert r.status_code == 200 and r.json()["skill_names"] == ["py"]
+    r = await client.patch(f"/api/v1/bots/{bot['id']}", json={"skill_names": ["py", "nope"]})
+    assert r.status_code == 422 and "nope" in r.text

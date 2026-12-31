@@ -323,3 +323,18 @@ async def test_the_grant_skips_actors_without_a_bot_profile(services):
     async with services.session_factory() as s:
         assert "scratchpad" in (await s.get(Actor, eng.id)).bot.tool_names
         assert await s.get(AppSetting, "_scratchpad_grant_done") is not None
+
+
+async def test_notes_appended_in_one_turn_are_all_kept(settings):
+    """A turn's tool calls run at the same time; both appends read the same pad and the last one won."""
+    from openbot.db.models import Run
+    from tests.fakes import ai, call
+    from tests.test_runner import get, make
+
+    script = [ai(tool_calls=[call("scratchpad", "w", action="write", content="base")]),
+              ai(tool_calls=[call("scratchpad", n, action="append", content=n) for n in ("first", "second", "third")]),
+              ai("done")]
+    services, eng, _t, run = await make(settings, {"eng": script})
+    await services.runner.execute(run.id)
+    assert (await get(services, Run, run.id)).status == "completed"
+    assert sorted((await saved(services, eng.id)).splitlines()) == ["base", "first", "second", "third"]

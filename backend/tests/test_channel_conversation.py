@@ -4,12 +4,14 @@ import json
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from openbot.channels import discord, slack, telegram
 from openbot.channels.conversation import STILL_WAITING, split_text
-from openbot.channels.discord import DiscordMessage
-from openbot.channels.slack import SlackEvent
-from openbot.channels.telegram import TelegramUpdate
+from openbot.channels.discord import DiscordMessage, parse_discord_message
+from openbot.channels.slack import SlackEvent, parse_slack_event
+from openbot.channels.telegram import TelegramUpdate, parse_telegram_update
+from openbot.db.models import Thread
 from tests.fakes import ai, call
 
 BOT = {"handle": "chief_of_staff", "name": "Chief", "provider": "openai", "model": "gpt-5.5"}
@@ -67,6 +69,32 @@ async def test_a_question_is_sent_and_the_next_message_answers_it(client, servic
     assert "Human answered: Paris" in str(events)
 
 
+def parsed(app, text):
+    if app == "telegram":
+        return parse_telegram_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 7}, "from": {"id": 7}, "text": text}})
+    if app == "slack":
+        return parse_slack_event({"type": "message", "channel": "D7", "user": "U7", "text": text, "ts": "1"})
+    return parse_discord_message({"id": "1", "channel_id": "7", "author": {"id": "7", "username": "ann"}, "content": text})
+
+
+@pytest.mark.parametrize("app", ["telegram", "slack", "discord"])
+@pytest.mark.parametrize("text, command", [
+    ("/new", "new"),
+    ("/New please", "new"),
+    ("/new\nplease", "new"),
+    ("/home/ann/project", None),        # an answer to "which folder?", not a command
+    ("/", None),
+    ("see /new", None),
+])
+def test_only_a_slash_and_one_word_is_a_command(app, text, command):
+    message = parsed(app, text)
+    assert (message.is_command, message.command) == (command is not None, command)
+
+
+def test_a_telegram_command_can_name_the_bot():
+    assert parsed("telegram", "/new@my_openbot").command == "new"      # what Telegram sends in a group
+
+
 async def test_an_approval_is_announced_but_only_given_in_the_app(client, services, scripts, chat):
     say, sent = chat
     services.settings.workspace_root.mkdir(parents=True, exist_ok=True)
@@ -119,6 +147,42 @@ async def test_a_question_that_could_not_be_sent_can_still_be_answered(client, s
     assert sent == ["Booked."]
 
 
+async def test_a_failed_run_is_not_met_with_silence(client, scripts, chat):
+    say, sent = chat
+    scripts["chief_of_staff"] = [RuntimeError("secret detail")]
+    await client.post("/api/v1/bots", json=BOT)
+    await say("book a hotel")
+    assert len(sent) == 1 and "secret detail" not in sent[0]
+
+
+async def test_a_failed_run_is_announced_once_when_snapshots_are_on(client, services, scripts, chat, tmp_path):
+    """With a state dir — what `./openbot --root` and the documented launchers set up — a failed run is
+    published twice: once when it fails, and again when the background snapshot attaches the diff.
+    The chat must still get one notice, not two."""
+    say, sent = chat
+    services.settings.root_directory = tmp_path / "root"    # snapshots on: the documented launcher's config
+    services.settings.workspace_root.mkdir(parents=True, exist_ok=True)
+    scripts["chief_of_staff"] = [RuntimeError("secret detail")]
+    await client.post("/api/v1/bots", json=BOT)
+    await say("book a hotel")
+    await services.runner.wait_snapshots()      # the second publish is a background task
+    await asyncio.sleep(0.05)                   # the listener reads it in its own task
+    assert len(sent) == 1 and "secret detail" not in sent[0]
+
+
+async def test_a_reply_is_not_lost_while_other_bots_stream(services, chat):
+    """Streaming publishes an event per token. While one send was slow they filled the queue and pushed out replies."""
+    say, sent = chat
+    await say("hi")         # opens the chat's thread
+    async with services.session_factory() as session:
+        thread = (await session.execute(select(Thread))).scalar_one()
+    await services.bus.publish("message.created", thread.id, {"sender_kind": "bot", "content": "done"})
+    for _ in range(1000):
+        await services.bus.publish("run.event", "other", {"type": "text_delta", "payload": {"delta": "x"}})
+    await asyncio.sleep(0.2)
+    assert sent == ["done"]
+
+
 async def test_a_malformed_event_does_not_stop_later_messages(client, services, scripts, chat):
     say, sent = chat
     scripts["chief_of_staff"] = [ai("Hello.")]
@@ -160,3 +224,71 @@ async def test_a_long_reply_arrives_whole_in_several_messages(services, monkeypa
 ])
 def test_split_text(text, parts):
     assert split_text(text, 5) == parts
+
+
+@pytest.mark.parametrize("name, field, limit", [
+    ("telegram", "text", httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 0.01}})),
+    ("discord", "content", httpx.Response(429, headers={"Retry-After": "0.01"}, json={"retry_after": 0.01})),
+    ("slack", "text", httpx.Response(429, headers={"Retry-After": "0.01"}, json={"ok": False, "error": "ratelimited"})),
+])
+async def test_a_reply_refused_for_sending_too_fast_is_sent_again(services, monkeypatch, name, field, limit):
+    received: list[str] = []
+    calls = 0
+
+    def chat_app(request):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return limit
+        received.append(json.loads(request.content)[field])
+        return httpx.Response(200, json={"ok": True})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(chat_app), **kw))
+    services.settings.telegram_bot_token = services.settings.discord_bot_token = services.settings.slack_bot_token = "token"
+    deliver = getattr({"telegram": telegram, "discord": discord, "slack": slack}[name], f"deliver_to_{name}")
+    for text in ("one", "two", "three"):
+        assert await deliver(services, "7", text)
+    assert received == ["one", "two", "three"]
+
+
+@pytest.mark.parametrize("module, listener, field", [
+    (telegram, "TelegramDeliveryListener", "text"),
+    (discord, "DiscordDeliveryListener", "content"),
+    (slack, "SlackDeliveryListener", "text"),
+])
+async def test_a_reply_that_waits_in_line_is_not_pushed_out_by_a_bot_that_is_writing(
+    services, monkeypatch, module, listener, field
+):
+    received: list[str] = []
+    refused, done = asyncio.Event(), asyncio.Event()
+
+    def chat_app(request):
+        if not refused.is_set():
+            refused.set()
+            return httpx.Response(429, headers={"Retry-After": "0.2"}, json={})
+        received.append(json.loads(request.content)[field])
+        if len(received) == 2:
+            done.set()
+        return httpx.Response(200, json={"ok": True})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(chat_app), **kw))
+    services.settings.telegram_bot_token = services.settings.discord_bot_token = services.settings.slack_bot_token = "token"
+    name = module.__name__.rsplit(".", 1)[-1]
+    async with services.session_factory() as session:
+        session.add_all([Thread(id=chat, external_ref=f"{name}:{chat}") for chat in ("7", "8")])
+        await session.commit()
+    listening = getattr(module, listener)(services)
+    await listening.start()
+    try:
+        await asyncio.sleep(0.01)       # until it has subscribed
+        await services.bus.publish("message.created", "7", {"sender_kind": "bot", "content": "one"})
+        await asyncio.wait_for(refused.wait(), 5)
+        await services.bus.publish("message.created", "8", {"sender_kind": "bot", "content": "two"})
+        for _ in range(1100):           # more than the bus keeps for a slow reader
+            await services.bus.publish("run.event", "other", {"type": "text_delta", "payload": {"delta": "word"}})
+        await asyncio.wait_for(done.wait(), 5)
+    finally:
+        await listening.stop()
+    assert received == ["one", "two"]

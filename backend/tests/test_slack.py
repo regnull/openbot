@@ -68,6 +68,10 @@ class TestParseSlackEvent:
         assert event.text == "Hello bot"
         assert event.is_command is False
 
+    def test_escaped_characters_are_decoded_once(self):
+        event = parse_slack_event(_dm_event_payload("if a &lt; b &amp;&amp; c &gt; d: write &amp;lt;"))
+        assert event.text == "if a < b && c > d: write &lt;"
+
     def test_parse_command(self):
         event = parse_slack_event(_dm_event_payload("/new"))
         assert event is not None
