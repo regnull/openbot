@@ -252,6 +252,8 @@ async def post_to_bot_inbox(bot_id: str, body: DirectPost, session: AsyncSession
     """Post straight into a bot's inbox. Each post gets its own hidden one-message thread, so the bot sees only
     this message plus its memories: an inbox is a queue of independent messages, not a conversation."""
     bot = await _get_bot_or_404(session, bot_id)
+    if not bot.enabled:
+        raise HTTPException(409, "bot is disabled")
     you = await human_actor(session)
     content = body.content.strip()
     title = content.splitlines()[0][:60]
