@@ -90,6 +90,11 @@ class TestParseTelegramUpdate:
         data = {"update_id": 1}  # No message field
         assert parse_telegram_update(data) is None
 
+    def test_an_edited_message_is_not_a_new_one(self):
+        message = {"message_id": 1, "chat": {"id": 42}, "from": {"id": 100, "first_name": "Alice"}, "text": "Hello bot"}
+        assert parse_telegram_update({"update_id": 1, "message": message}) is not None
+        assert parse_telegram_update({"update_id": 2, "edited_message": {**message, "text": "Hello, bot"}}) is None
+
     def test_parse_no_text_returns_none(self):
         data = {
             "update_id": 1,
