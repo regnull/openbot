@@ -17,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="docs/user-manual/README.md">User manual</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#demo-walkthrough">Demo</a> ·
   <a href="#concepts">Concepts</a> ·
@@ -90,6 +91,9 @@ key, or point at Ollama) and choose how memory search should work (embeddings th
 OpenAI or Ollama, or none). Both are stored encrypted in OpenBot's database and can be changed later under
 Settings; nothing goes into `.env`. When the wizard completes, OpenBot seeds the human actor `@you`
 and four demo bots: `chief_of_staff`, `engineer`, `reviewer`, `qa`.
+
+For a task-by-task walkthrough of the app — creating bots, threads and hand-offs, memory,
+scheduling, approvals, and inspecting bot work — read the **[user manual](docs/user-manual/README.md)**.
 
 ### Desktop app (Electron)
 
