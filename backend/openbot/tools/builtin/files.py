@@ -135,7 +135,9 @@ def _edit_lock(path: Path) -> asyncio.Lock:
 
 
 def _decode_escapes(text: str) -> str:
-    return bytes(text, "utf-8").decode("unicode_escape")
+    # unicode_escape reads bytes as Latin-1, so anything beyond that has to go in as an escape: UTF-8
+    # bytes came back as longer text, which decoded to longer text again, without end.
+    return text.encode("latin-1", "backslashreplace").decode("unicode_escape")
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -184,7 +186,10 @@ def _candidate_ranges(content: str, old: str) -> list[tuple[int, int, str]]:
                 if end_line > line_number and not content_lines[end_line]:
                     continue
                 block = "\n".join(content_lines[line_number : end_line + 1])
-                if _normalize_whitespace(block) == normalized_old:
+                normalized_block = _normalize_whitespace(block)
+                if len(normalized_block) > len(normalized_old):
+                    break       # more lines only make it longer
+                if normalized_block == normalized_old:
                     start = sum(len(item) + 1 for item in content_lines[:line_number])
                     found.append((start, start + len(block), "whitespace-normalized"))
         if found:

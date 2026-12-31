@@ -307,6 +307,22 @@ describe("ThreadPage window re-entry", () => {
     expect(textarea().value).toBe("ok");
   });
 
+  it("does not send on the Enter that confirms an input method's word", async () => {
+    const posted: string[] = [];
+    fake.api.postMessage = (_id: string, body: { content: string }) => { posted.push(body.content); return Promise.resolve({ unaddressed: false }) as never; };
+    await mount("/threads/t1");
+    await until(() => text().includes("first reply"), "initial history");
+    await type("\u65e5\u672c");
+    const enter = (init: KeyboardEventInit) => act(async () => {
+      textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }));
+    });
+    await enter({ isComposing: true });
+    await enter({ keyCode: 229 });      // Safari
+    expect(posted).toEqual([]);
+    await enter({});
+    expect(posted).toEqual(["\u65e5\u672c"]);
+  });
+
   it("clears a draft only after sending succeeds", async () => {
     const posted: string[] = [];
     fake.api.postMessage = (_id: string, body: { content: string }) => { posted.push(body.content); return Promise.resolve({ unaddressed: false }) as never; };
@@ -419,6 +435,23 @@ describe("ThreadPage window re-entry", () => {
     expect(order[0]).toBeLessThan(order[1]);
   });
 
+  it("does not put older messages into a thread opened while they were loading", async () => {
+    server.t2 = [msg("m9", "only in t2", "2026-01-01T00:00:09Z")];
+    let deliver = () => {};
+    fake.api.getThread = (id: string, before?: string) => {
+      if (!before) return Promise.resolve(detail(id, server[id], id === "t1")) as never;
+      return new Promise((resolve) => { deliver = () => resolve(detail(id, [msg("m0", "older in t1", "2026-01-01T00:00:00Z")])); }) as never;
+    };
+    await mount("/threads/t1");
+    await until(() => text().includes("Load older messages"), "older messages button");
+    await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "Load older messages")!.click(); });
+    await go("/threads/t2");
+    await until(() => text().includes("only in t2"), "second thread history");
+    await act(async () => { deliver(); });
+    expect(text()).toContain("title-t2");
+    expect(text()).not.toContain("older in t1");
+  });
+
   it("does not carry one thread's transcript into another", async () => {
     server.t2 = [msg("m9", "only in t2", "2026-01-01T00:00:09Z")];
     await mount("/threads/t1");
@@ -436,6 +469,101 @@ describe("ThreadPage window re-entry", () => {
     await until(() => text().includes("only in t2"), "second thread history");
     expect(text()).not.toContain("first reply");
     expect(text()).not.toContain("echo preserved");
+  });
+
+  it("does not send a message without the image that was just pasted into it", async () => {
+    let decoded!: () => void;
+    vi.stubGlobal("createImageBitmap", () => new Promise((resolve) => { decoded = () => resolve({ width: 100, height: 100, close() {} }); }));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage() {} } as never);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,AAAA");
+    const posts: unknown[] = [];
+    fake.api.postMessage = ((_id: string, body: unknown) => { posts.push(body); return Promise.resolve({ message: m2, addressed: ["x"], unaddressed: false }); }) as never;
+    const enter = () => act(async () => { textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    try {
+      await mount("/threads/t1");
+      await until(() => text().includes("first reply"), "initial history");
+      await type("what is this?");
+      const paste = Object.assign(new Event("paste", { bubbles: true, cancelable: true }), {
+        clipboardData: { items: [{ kind: "file", getAsFile: () => new File(["x"], "shot.png", { type: "image/png" }) }] },
+      });
+      await act(async () => { textarea().dispatchEvent(paste); });
+      await enter();
+      expect(posts).toEqual([]);
+      await act(async () => { decoded(); });
+      await until(() => el.querySelector('img[alt="shot.png"]') !== null, "pasted image");
+      await enter();
+      expect(posts).toEqual([{ content: "what is this?", attachments: [{ url: "data:image/png;base64,AAAA", name: "shot.png" }] }]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  describe("after a long disconnect", () => {
+    const at = (n: number) => msg(`n${n}`, `#${n}#`, new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString());
+    const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+    const shown = () => Array.from(text().matchAll(/#(\d+)#/g), (m) => Number(m[1]));
+    const older = () => [...el.querySelectorAll("button")].find((b) => b.textContent === "Load older messages");
+    const loadAll = async () => {
+      while (older()) {
+        const count = shown().length;
+        await act(async () => { older()!.click(); });
+        await until(() => shown().length > count, "older messages");
+      }
+    };
+    let hold: Promise<void> | undefined;     // delays the answer for older messages
+    const open = async (count: number) => {
+      hold = undefined;
+      server.t1 = range(1, count).map(at);
+      fake.api.getThread = (async (id: string, before?: string) => {      // pages of 50, like the server
+        const end = before ? server[id].findIndex((m) => m.id === before) : server[id].length;
+        const page = detail(id, server[id].slice(Math.max(0, end - 50), end), end > 50);
+        if (before) await hold;
+        return page;
+      }) as never;
+      await mount("/threads/t1");
+      await until(() => shown().includes(count), "initial history");
+    };
+    // `live` is published after the reconnect and before the response is in.
+    const reconnect = async (count: number, live?: number) => {
+      server.t1 = range(1, count).map(at);
+      await act(async () => {
+        sse.onReconnect!();
+        if (live) sse.onEvent!({ event: "message.created", thread_id: "t1", data: at(live) });
+      });
+      await until(() => shown().includes(count - 1), "messages after the reconnect");
+    };
+
+    it.each([["not in the response", 121], ["also in the response", 120]])("can load every missed message, with a live one %s", async (_, live) => {
+      await open(40);
+      await reconnect(120, live);
+      expect(shown()).toEqual(range(71, live));
+      await loadAll();
+      expect(shown()).toEqual(range(1, live));
+    });
+
+    it("ignores older messages that were asked for before it", async () => {
+      await open(80);
+      let release = () => {};
+      hold = new Promise((resolve) => { release = resolve; });
+      await act(async () => { older()!.click(); });
+      await reconnect(160);
+      await act(async () => { release(); });
+      await until(() => !older()?.disabled, "the late answer");
+      expect(shown()).toEqual(range(111, 160));
+      await loadAll();
+      expect(shown()).toEqual(range(1, 160));
+    });
+
+    it("marks the new messages as read when there are as many as before", async () => {
+      const ack = vi.fn(() => Promise.resolve({ acked: 0 }));
+      fake.api.ackThread = ack as never;
+      await open(80);
+      ack.mockClear();
+      await reconnect(160);
+      expect(shown()).toHaveLength(50);
+      expect(ack).toHaveBeenCalled();
+    });
   });
 
   it("settles a run that finished while the page was away", async () => {
@@ -534,6 +662,17 @@ describe("ThreadPage Esc stops open runs", () => {
     await esc();
     await until(() => el.querySelector('[role="menu"]') === null, "menu closed");
     expect(cancelled).toEqual([]);
+  });
+
+  it("marks the Esc that closes the actions menu as handled", async () => {
+    // A browser removes the menu before the listener that stops runs is called, so an open menu is not enough
+    // to hold it back. Here the menu is still in the page at that point, hence the check on the event.
+    await mount();
+    await act(async () => { el.querySelector<HTMLButtonElement>('[aria-label="Thread actions"]')!.click(); });
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    await act(async () => { document.body.dispatchEvent(event); });
+    expect(el.querySelector('[role="menu"]')).toBeNull();
+    expect(event.defaultPrevented).toBe(true);
   });
 
   it("closes the mention list first, then stops on the next Esc", async () => {

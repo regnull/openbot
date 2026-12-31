@@ -34,9 +34,11 @@ from openbot.runtime.delivery import (
     actor_by_handle,
     add_participant,
     create_thread,
+    has_active_scheduled_work,
     human_actor,
+    thread_ids_with_active_scheduled_work,
 )
-from openbot.runtime.waiters import waiters_for
+from openbot.runtime.waiters import thread_ids_with_waiters, waiters_for
 from openbot.services import Services
 
 router = APIRouter(prefix="/threads", tags=["threads"])
@@ -66,11 +68,14 @@ async def participants_for(session: AsyncSession, thread_ids: list[str]) -> dict
     return out
 
 
-async def thread_out(session: AsyncSession, thread: Thread, parts: list[ParticipantOut], default_bot_handle: str | None) -> ThreadOut:
+async def thread_out(session: AsyncSession, thread: Thread, parts: list[ParticipantOut], default_bot_handle: str | None,
+                     *, waiting: bool = False, cron_active: bool = False) -> ThreadOut:
     t = ThreadOut.model_validate(thread)
     t.default_bot_handle = default_bot_handle
     t.participants = parts
     t.active = (await session.execute(select(Run.id).where(Run.thread_id == thread.id, Run.status.in_(ACTIVE_RUN_STATUSES)).limit(1))).first() is not None
+    t.waiting = waiting
+    t.cron_active = cron_active
     return t
 
 
@@ -87,7 +92,11 @@ async def list_threads(session: AsyncSession = Depends(get_session)):
     ids = [t.id for t in threads]
     parts = await participants_for(session, ids)
     default_handles = await default_bot_handles_for(session, ids)
-    return [await thread_out(session, t, parts[t.id], default_handles[t.id]) for t in threads]
+    # Bulk, so the list costs a fixed number of queries rather than one per thread.
+    waiting = await thread_ids_with_waiters(session, ids)
+    cron_active = await thread_ids_with_active_scheduled_work(session, ids)
+    return [await thread_out(session, t, parts[t.id], default_handles[t.id],
+                             waiting=t.id in waiting, cron_active=t.id in cron_active) for t in threads]
 
 
 @router.post("", response_model=ThreadOut, status_code=201)
@@ -126,6 +135,8 @@ async def get_thread(thread_id: str, before: str | None = None, limit: int = Que
     # Waiting bots are computed from the inbox queue, not stored, so a freshly opened page is right
     # even if every waiters.updated event was published before the SSE socket existed.
     d.waiters = await waiters_for(session, thread_id)
+    d.waiting = bool(d.waiters)
+    d.cron_active = await has_active_scheduled_work(session, thread_id)
     d.todos = await todo_lists_for(session, thread_id)
     return d
 

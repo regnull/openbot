@@ -4,9 +4,10 @@ import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { Api } from "../api/client";
 import { useBusEvents } from "../api/sse";
 import { refreshBotActivity, shouldRefreshBots } from "../lib/botActivity";
-import { isThreadActive, recentThreads, threadLabel } from "../lib/recentThreads";
+import { recentThreads, threadLabel } from "../lib/recentThreads";
 import { refreshScheduledMessages } from "../lib/scheduledEvents";
 import BotActivityIndicator from "./BotActivityIndicator";
+import ThreadStatusDot from "./ThreadStatusDot";
 import BotIcon from "./BotIcon";
 import ThemeToggle from "./ThemeToggle";
 import NewThreadControl from "./NewThreadControl";
@@ -183,7 +184,7 @@ export default function Layout() {
                   {recent.visible.map((t) => (
                     <NavLink key={t.id} to={`/threads/${t.id}`} className={row} title={threadLabel(t)}>
                       <span className="min-w-0 flex-1 truncate">{threadLabel(t)}</span>
-                      <BotActivityIndicator active={isThreadActive(t)} />
+                      <ThreadStatusDot thread={t} />
                     </NavLink>
                   ))}
                   {threads.data?.length === 0 && <div className="px-2 text-xs text-faint">No threads yet</div>}

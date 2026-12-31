@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from openbot.db.models import Actor, InboxItem, Message, ScheduledMessage, utcnow
+from openbot.runtime import scheduler
 from openbot.runtime.delivery import create_thread, human_actor
 from openbot.runtime.scheduler import Scheduler, recover_processing
 
@@ -214,3 +215,58 @@ async def test_a_job_whose_thread_was_deleted_is_cancelled_not_retried(services)
     await Scheduler(services).run_due()
     job = await _get(services, job_id)
     assert job.status == "cancelled" and job.attempts == 1
+
+
+@pytest.mark.parametrize("change, recipients", [("rename", ["engineer", "qa"]), ("delete", ["qa"])])
+async def test_a_job_still_arrives_after_a_recipient_was_renamed_or_deleted(client, services, change, recipients):
+    bots = {}
+    for handle in ("eng", "qa"):
+        bot = {"handle": handle, "name": handle, "provider": "openai", "model": "gpt-5.5", "enabled": False}
+        bots[handle] = (await client.post("/api/v1/bots", json=bot)).json()["id"]
+    thread = (await client.post("/api/v1/threads", json={"handles": ["eng", "qa"]})).json()
+    async with services.session_factory() as s:
+        job = ScheduledMessage(thread_id=thread["id"], sender_actor_id=(await human_actor(s)).id, to_handles=["eng", "qa"],
+                               content="check CI", due_at=utcnow() - timedelta(seconds=1))
+        s.add(job)
+        await s.commit()
+    url = f"/api/v1/bots/{bots['eng']}"
+    r = await (client.delete(url) if change == "delete" else client.patch(url, json={"handle": "engineer"}))
+    assert r.is_success
+    await Scheduler(services).run_due()
+    async with services.session_factory() as s:
+        job = await s.get(ScheduledMessage, job.id)
+    assert (job.status, job.last_error, job.to_handles) == ("delivered", None, recipients)
+
+
+async def test_a_job_for_a_deleted_bot_goes_to_the_default_bot(client, services):
+    ids = {}
+    for handle in ("chief_of_staff", "eng"):
+        bot = {"handle": handle, "name": handle, "provider": "openai", "model": "gpt-5.5"}
+        ids[handle] = (await client.post("/api/v1/bots", json=bot)).json()["id"]
+    thread = (await client.post("/api/v1/threads", json={"handles": ["eng"]})).json()
+    async with services.session_factory() as s:
+        s.add(ScheduledMessage(thread_id=thread["id"], sender_actor_id=(await human_actor(s)).id, to_handles=["eng"],
+                               content="check CI", due_at=utcnow() - timedelta(seconds=1)))
+        await s.commit()
+    assert (await client.delete(f"/api/v1/bots/{ids['eng']}")).is_success
+    await Scheduler(services).run_due()
+    await services.actors.wait_idle()
+    assert [run["actor_id"] for run in (await client.get(f"/api/v1/runs?thread_id={thread['id']}")).json()] == [ids["chief_of_staff"]]
+
+
+async def test_a_job_that_failed_on_a_database_error_is_retried(services, monkeypatch):
+    """The failed session refused the update that puts the job back, so it stayed "processing" until a restart."""
+    job_id = await _job(services)
+    deliver = scheduler.post_message
+
+    async def fail(_services, session, **kwargs):
+        session.add(Message(thread_id="no such thread", sender_kind="human", sender_name="x", content="x"))
+        await session.flush()
+
+    monkeypatch.setattr(scheduler, "post_message", fail)
+    await Scheduler(services).run_due()
+    job = await _get(services, job_id)
+    assert job.status == "pending" and "FOREIGN KEY" in job.last_error
+    monkeypatch.setattr(scheduler, "post_message", deliver)
+    await Scheduler(services).run_due()
+    assert (await _get(services, job_id)).status == "delivered"

@@ -783,6 +783,16 @@ async def test_memory_reflection_follows_a_cli_run_only_with_a_chat_provider(set
         assert bot_id == eng.id and messages[-1].content == "done and dusted"
 
 
+async def test_a_turn_without_text_says_so_in_the_thread(settings, fake):
+    home, exe = fake
+    settings.claude_code_path = str(exe)
+    script(home, {"lines": [init_line(), result_line("")]})
+    services, _eng, t, run = await make(settings)
+    await services.runner.execute(run.id)
+    assert (await get(services, Run, run.id)).status == "completed"
+    assert "returned an empty reply" in (await thread_messages(services, t.id))[-1].content
+
+
 # --- API -----------------------------------------------------------------------------------------------
 
 async def test_api_accepts_cli_bots_without_a_model_and_checks_their_settings(client):
@@ -1027,11 +1037,41 @@ def test_opencode_an_error_event_fails_even_a_zero_exit():
         p.finish(exit_code=0, stderr="", resumed=False, baseline=None)
 
 
-async def test_a_turn_without_text_says_so_in_the_thread(settings, fake):
+async def test_a_message_that_arrived_while_the_cli_worked_reaches_the_resumed_session(settings, fake):
+    """It is older than the reply that turn posted, so it looked like something the session had seen."""
     home, exe = fake
     settings.claude_code_path = str(exe)
-    script(home, {"lines": [init_line(), result_line("")]})
-    services, _eng, t, run = await make(settings)
+    script(home, {"lines": TURN}, {"lines": [init_line(), result_line("ok")]})
+    services, eng, t, run = await make(settings)
+    record, queued = services.runner._record, []
+
+    async def record_and_post(r, seq, type_, payload):
+        if type_ == "cli_session" and not queued:
+            queued.append(await queue(services, t.id, eng.id, "use port 9999"))
+        return await record(r, seq, type_, payload)
+
+    services.runner._record = record_and_post
     await services.runner.execute(run.id)
-    assert (await get(services, Run, run.id)).status == "completed"
-    assert "returned an empty reply" in (await thread_messages(services, t.id))[-1].content
+    async with services.session_factory() as s:     # one more arrives before the bot gets to the first
+        res = await post_message(services, s, thread_id=t.id, sender=await human_actor(s), content="@eng also add docs")
+        for item in res.items:
+            item.run_id, item.status = queued[0].id, "processing"
+            s.add(item)
+        await s.commit()
+    await services.runner.execute(queued[0].id)
+    second = calls(home)[1]
+    assert "--resume" in second["argv"]
+    assert "use port 9999" in second["stdin"] and "also add docs" in second["stdin"]
+
+
+async def test_a_message_that_quotes_the_marker_is_not_sent_again(settings, fake):
+    home, exe = fake
+    settings.claude_code_path = str(exe)
+    script(home, {"lines": TURN}, {"lines": [init_line(), result_line("ok")]})
+    services, eng, t, run = await make(
+        settings, content="what does (new, arrived before your last reply; it may already be handled) mean?")
+    await services.runner.execute(run.id)
+    await services.runner.execute((await queue(services, t.id, eng.id, "add docs")).id)
+    second = calls(home)[1]
+    assert "--resume" in second["argv"]
+    assert "add docs" in second["stdin"] and "arrived before" not in second["stdin"]

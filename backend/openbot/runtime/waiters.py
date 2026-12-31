@@ -62,6 +62,23 @@ async def waiters_for(session: AsyncSession, thread_id: str) -> list[WaiterOut]:
             for actor_id, handle, name, count, _first in grouped]
 
 
+async def thread_ids_with_waiters(session: AsyncSession, thread_ids: list[str]) -> set[str]:
+    """Which of these threads have at least one bot with queued, unpicked mail.
+
+    The bulk form of the `waiters_for` predicate, for a thread list: it answers "is anyone waiting
+    here" without computing each bot's cross-thread queue position, which the list does not show.
+    """
+    if not thread_ids:
+        return set()
+    rows = (await session.execute(
+        select(InboxItem.thread_id).join(Actor, Actor.id == InboxItem.actor_id)
+        .where(InboxItem.thread_id.in_(thread_ids), InboxItem.status == "queued",
+               InboxItem.kind == "message", Actor.kind.in_(WAITER_KINDS))
+        .distinct()
+    )).scalars().all()
+    return set(rows)
+
+
 async def publish_waiters(services, session: AsyncSession, thread_id: str) -> list[WaiterOut]:
     """Compute the thread's waiter list and broadcast it.
 

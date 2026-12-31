@@ -81,8 +81,12 @@ export default function Composer({ threadId, handles, onSend, disabled, hint, au
     setSel(0);
     requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(r.caret, r.caret); });
   };
+  // Pasted images take a moment to decode. Sending waits for them, or the message would go out without them.
+  const [decoding, setDecoding] = useState(0);
   const attach = (files: File[]) => {
+    setDecoding((n) => n + 1);
     void decodeImages(files).then(({ attachments: atts, skipped: bad }) => {
+      setDecoding((n) => n - 1);
       setAttachments((imgs) => [...imgs, ...atts].slice(0, MAX_IMAGES));
       if (attachments.length + atts.length > MAX_IMAGES) setDropped(true);
       setSkipped(bad);
@@ -93,7 +97,7 @@ export default function Composer({ threadId, handles, onSend, disabled, hint, au
   // And clear only what was sent: the field stays editable while the post is pending.
   const send = async () => {
     const t = text.trim();
-    if ((!t && attachments.length === 0) || sending) return;
+    if ((!t && attachments.length === 0) || sending || decoding > 0) return;
     const sentAttachments = attachments;
     setSending(true);
     const rev = beginThreadSend(threadId);
@@ -118,7 +122,7 @@ export default function Composer({ threadId, handles, onSend, disabled, hint, au
     }
     setSending(false);
   };
-  const canSend = !disabled && !sending && (!!text.trim() || attachments.length > 0);
+  const canSend = !disabled && !sending && decoding === 0 && (!!text.trim() || attachments.length > 0);
   return (
     <div className="relative">
       {options.length > 0 && (
@@ -178,6 +182,9 @@ export default function Composer({ threadId, handles, onSend, disabled, hint, au
               attach(files);
             }}
             onKeyDown={(e) => {
+              // Enter that picks a word in an input method (Japanese, Chinese, ...). Safari ends the
+              // composition before this event, and only keyCode 229 still tells.
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (options.length) {
                 if (e.key === "ArrowDown") { e.preventDefault(); setSel((s) => (s + 1) % options.length); return; }
                 if (e.key === "ArrowUp") { e.preventDefault(); setSel((s) => (s - 1 + options.length) % options.length); return; }
