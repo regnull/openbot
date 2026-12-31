@@ -388,6 +388,16 @@ async def test_run_shell_kills_process_group_on_cancellation(tmp_path):
     assert not alive(child_pid)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends the job object")
+async def test_run_shell_timeout_kills_what_an_exited_shell_left_running(tmp_path):
+    """`cmd &` lets the shell exit while cmd keeps its output open: the timeout found no shell to look the
+    group up by, and left cmd running."""
+    out = await run_shell.ainvoke({"command": "(sleep 2; touch late) &", "timeout": 1, "runtime": rt(tmp_path)})
+    assert "timed out" in out
+    await asyncio.sleep(1.5)
+    assert not (tmp_path / "late").exists()
+
+
 def test_selectable_names():
     assert [t.name for t in SELECTABLE_TOOLS] == [
         "run_shell",
