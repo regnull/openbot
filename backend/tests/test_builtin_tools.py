@@ -649,3 +649,18 @@ async def test_find_files_handles_root_level_skip_dir_names(tmp_path):
     assert "src/work.py" in out
     # The file named ".git" should appear because it's a file, not a directory
     assert ".git" in out
+
+
+@pytest.mark.parametrize("old", ["café", "€", "日本", r"a\tcafé"])
+async def test_edit_file_reports_a_miss_for_text_beyond_ascii(tmp_path, old):
+    """Decoding escapes turned such text into something longer each time, and the matcher tried again with that."""
+    (tmp_path / "notes.py").write_text("return total\n")
+    out = await edit_file.ainvoke({"path": "notes.py", "old_string": old, "new_string": "new", "runtime": rt(tmp_path)})
+    assert "old_string was not found" in out
+
+
+async def test_edit_file_decodes_escapes_next_to_text_beyond_ascii(tmp_path):
+    (tmp_path / "notes.py").write_text("a\tcafé €\n", encoding="utf-8")
+    out = await edit_file.ainvoke({"path": "notes.py", "old_string": r"a\tcafé €", "new_string": "b", "runtime": rt(tmp_path)})
+    assert "escape-normalized" in out
+    assert (tmp_path / "notes.py").read_text(encoding="utf-8") == "b\n"

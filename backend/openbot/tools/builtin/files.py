@@ -135,7 +135,9 @@ def _edit_lock(path: Path) -> asyncio.Lock:
 
 
 def _decode_escapes(text: str) -> str:
-    return bytes(text, "utf-8").decode("unicode_escape")
+    # unicode_escape reads bytes as Latin-1, so anything beyond that has to go in as an escape: UTF-8
+    # bytes came back as longer text, which decoded to longer text again, without end.
+    return text.encode("latin-1", "backslashreplace").decode("unicode_escape")
 
 
 def _normalize_whitespace(text: str) -> str:
