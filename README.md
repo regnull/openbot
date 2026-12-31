@@ -415,7 +415,10 @@ OPENBOT_SHELL_DOCKER_HIDDEN_FILES=secret.key,.env # extra workspace files to mas
 
 The tool's arguments, result format and output cap are the same as on the host, so nothing on the
 model side changes. One long-lived container is created per **thread** on its first command and
-reused — a clone or an installed dependency from one command is still there for the next. Idle
+reused — a clone or an installed dependency from one command is still there for the next. The one
+exception is a mask: masks are fixed when a container is created, so if a file the plan hides appears
+in the workspace afterwards (the server writing `secret.key`, or a bot writing a `.env`), the next
+command runs in a replacement and anything the old container held in `/tmp` is gone with it. Idle
 threads never start one, the container for a deleted thread is removed, and containers left behind by
 a restart are adopted if their thread still exists and removed otherwise.
 
@@ -442,9 +445,10 @@ a restart are adopted if their thread still exists and removed otherwise.
   they sit *beside* the state directory rather than inside it. A mask is fixed when a container is
   created, and the server writes its key file lazily — on the first secret it stores — so the masks are
   re-computed before every command and a container that predates a key file is **replaced** rather than
-  reused: the command never runs in a container that hides less than the current plan asks for (at
-  startup this is judged from the mask record each container carries, so one made before the record
-  existed is replaced too). A key file is masked only once it exists — masking an absent path makes
+  reused: the command never runs in a container that hides less than the current plan asks for. That is
+  judged from the mask record each container carries, so a container that records others — or none at all,
+  from before the record existed — is replaced as well, both at startup and when the name is found taken
+  while a container is being created. A key file is masked only once it exists — masking an absent path makes
   Docker create a mode-000 file on the host, which would break the server's own key generation — and a
   mask is never created for a path that does not exist. What is masked is each *configured* path and
   each configured hidden name, not every file that happens to share a name somewhere under the mount:

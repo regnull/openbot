@@ -399,3 +399,68 @@ async def test_removing_the_container_frees_the_name(thread):
     assert inspect.returncode != 0, "the container was not removed"
     # And the thread can start a fresh one.
     assert out(await run(thread, "echo fresh")).strip() == "fresh"
+
+
+# --- blockers from review round 2, against the real daemon --------------------------------------------
+
+async def test_every_placement_of_a_relative_name_is_masked_even_below_a_tmpfs(thread):
+    """Blocker A on a real container. A relative name is resolved against several bases, and the first
+    placement can already be covered by a tmpfs (the conventional `<mount>/.openbot`, masked because a
+    state directory is there) while a later one — the server's own directory, `<mount>/backend/.openbot`
+    in the layout the README's `cd backend` snippets produce — is not covered at all. Abandoning the
+    name's remaining placements on the first covered one leaves that copy readable inside the
+    container: this is the reviewer's repro, with the sentinel it named."""
+    manager, thread_id, root = thread
+    deep = root / "backend" / ".openbot"
+    deep.mkdir(parents=True)
+    (deep / "secret.key").write_text("SECOND-INSTANCE-KEY")
+    (root / ".openbot").mkdir()
+    (root / ".openbot" / "secret.key").write_text("FIRST-INSTANCE-KEY")
+    monkeypatch_cwd = os.getcwd()
+    try:
+        os.chdir(root / "backend")           # the server's own working directory is inside the mount
+        manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                           hidden_files=(".openbot",))
+        await manager.remove(thread_id)
+        result = await run(thread, "cat /workspace/backend/.openbot/secret.key 2>&1; echo rc=$?")
+    finally:
+        os.chdir(monkeypatch_cwd)
+    assert "SECOND-INSTANCE-KEY" not in text(result), \
+        "a placement covered by a tmpfs abandoned the name's other placements"
+    assert (deep / "secret.key").read_text() == "SECOND-INSTANCE-KEY", "the host file was changed"
+
+
+async def test_an_adopted_container_that_hides_less_is_not_used_for_the_first_command(thread):
+    """Blocker B on a real container. A leftover container carrying a stale mask record (an earlier
+    process, or a crash between `docker run` and the startup `reclaim`) is adopted when the name is
+    taken — and the manager holds no in-process record for it, so its *own* record is what decides.
+    A fresh manager must compare that record with this command's plan before running in it, or the
+    first command runs in a container that hides less than the plan asks for (here: nothing at all)
+    while the key it names is sitting in the workspace."""
+    manager, thread_id, root = thread
+    (root / "secret.key").write_text("PROD-SECRET-KEY")
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(), secret_files=(str(root / "secret.key"),))
+    await manager.remove(thread_id)
+    # A container of *our* thread, running, recording masks that are not this plan's — made by hand so
+    # its record is genuinely stale rather than produced by the code under test.
+    name = sc.container_name(thread_id)
+    docker("run", "-d", "--name", name, "--network", "none",
+           "--label", f"{sc.CONTAINER_LABEL}=1", "--label", f"{sc.THREAD_LABEL}={thread_id}",
+           "--label", f"{sc.MASK_LABEL}=stale-signature-from-an-earlier-process",
+           "-v", f"{root}:{sc.WORKSPACE}", "-w", sc.WORKSPACE,
+           "--entrypoint", "sh", IMAGE, "-c", "exec sleep infinity")
+    fresh = sc.ShellContainerManager(manager.config)          # no in-process record for the thread
+    assert fresh._signatures == {}
+    result = await fresh.run(thread_id=thread_id, workspace_root=root,
+                             command="cat /workspace/secret.key 2>&1; echo rc=$?", timeout=60)
+    try:
+        assert "PROD-SECRET-KEY" not in text(result), \
+            "the first command ran in the adopted container, which hides less than the plan"
+        assert fresh._ids[thread_id] != name, "the stale container was reused"
+        assert docker("inspect", "-f", f'{{{{index .Config.Labels "{sc.MASK_LABEL}"}}}}',
+                      fresh._ids[thread_id]).stdout.strip() == \
+            sc.mask_signature(sc.plan_masks(fresh.config, root)), "the replacement records other masks"
+    finally:
+        await fresh.remove(thread_id)
+    assert (root / "secret.key").read_text() == "PROD-SECRET-KEY", "the host key file was changed"

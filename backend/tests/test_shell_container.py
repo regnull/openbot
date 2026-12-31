@@ -148,6 +148,12 @@ def test_plan_mounts_the_thread_workspace_and_nothing_else(tmp_path):
     # Exactly one host bind mount: the workspace. Nothing from the server's home or the state dir.
     assert [argv[i + 1] for i, a in enumerate(argv) if a == "-v"] == [f"{ws.resolve()}:{sc.WORKSPACE}"]
     assert "openbot.shell=1" in argv and "openbot.thread=t-1" in argv
+    # The mask record goes on the container. It is load-bearing, not decoration: `reclaim` (after a
+    # restart) and the per-command re-check both judge a container by this label, so a `docker run`
+    # without it leaves a container nothing can vouch for. Its *value* is the digest of the plan built
+    # here — a container whose mounts and record disagreed could not be trusted either way.
+    assert argv[argv.index(f"{sc.MASK_LABEL}={sc.mask_signature(plan.masks)}")] == \
+        f"{sc.MASK_LABEL}={sc.mask_signature(plan.masks)}", "the mask record was not passed to docker run"
 
 
 def test_plan_passes_no_server_environment(tmp_path, monkeypatch):
@@ -310,6 +316,29 @@ def test_a_relative_hidden_name_masks_every_base_that_exists(tmp_path, monkeypat
     assert {f"/dev/null:{sc.WORKSPACE}/.env",
             f"/dev/null:{sc.WORKSPACE}/backend/.env"} <= masked, \
         "only one placement of a relative hidden name was masked"
+
+
+def test_a_placement_covered_by_a_tmpfs_does_not_abandon_the_name(tmp_path, monkeypatch):
+    # `covered()` is a fact about *one placement*, not about the configured name. A relative name has
+    # several placements and the first can already sit under a tmpfs — the conventional `<mount>/.openbot`
+    # is masked whenever a state directory is there — while a later placement (the server's own
+    # directory, `<mount>/backend/.openbot` in the layout the README's `cd backend` snippets produce) is
+    # not covered at all. Abandoning the name's remaining placements on the first covered one leaves the
+    # copy the name was configured to hide readable inside the container.
+    root = tmp_path / "workspace"
+    backend = root / "backend"
+    deep = backend / ".openbot"
+    deep.mkdir(parents=True)
+    (deep / "secret.key").write_text("SECOND-INSTANCE-KEY")
+    (root / ".openbot").mkdir()
+    (root / ".openbot" / "secret.key").write_text("FIRST")
+    monkeypatch.chdir(backend)
+    config = ShellDockerConfig("img:1", "1000", "1000", (".openbot",))
+    plan = sc.plan_container(config, "t-1", root)
+    assert f"{sc.WORKSPACE}/.openbot" in plan.masks.tmpfs        # the conventional state directory
+    assert f"{sc.WORKSPACE}/backend/.openbot" in plan.masks.tmpfs, \
+        "a placement already covered by a tmpfs abandoned the name's other placements"
+    assert plan.masks.unplaced == ()
 
 
 def test_a_mount_that_is_the_state_directory_is_refused(tmp_path):
@@ -970,3 +999,74 @@ async def test_a_container_that_is_not_ours_is_replaced(tmp_path, monkeypatch, c
     # The stranger was removed and then our container was started in its place.
     assert trace.index(["rm", "-f", "openbot-shell-t-1"]) < \
         len(trace) - 1 - trace[::-1].index([c for c in trace if c[0] == "run"][-1])
+
+
+def _adopting_fake(seen, recorded: str):
+    """A `_docker` where the first `docker run` loses the name to a leftover container of *our* thread
+    (so it is adopted), the container records `recorded` in its mask label, and the run after a
+    removal succeeds. `calls`' own fake handles the rest.
+
+    Modelled on the real path: `_create` sees `run` fail, `_adopt_named` inspects the name and finds
+    our own thread label with the container running, and `_masks_of` reads the label back."""
+    state = {"run": 0}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            state["run"] += 1
+            if state["run"] == 1:
+                return sc._Done(125, "", "Conflict. The container name is already in use")
+            return sc._Done(0, "remade\n", "")
+        if args[0] == "inspect":
+            if any(sc.MASK_LABEL in a for a in args):
+                return sc._Done(0, f"{recorded}\n", "") if recorded else sc._Done(0, "\n", "")
+            if any("Labels" in a for a in args):
+                return sc._Done(0, "true|t-1\n", "")       # our own thread: adopt, do not remove here
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    return fake_docker
+
+
+async def test_an_adopted_container_with_stale_masks_is_remade_before_the_first_command(
+        tmp_path, monkeypatch, calls):
+    """Blocker B, without a daemon. A container left behind by an earlier process (or one a crash left
+    between `docker run` and the startup `reclaim`) is adopted when the name is taken — but the manager
+    holds no record for it, so the in-process check cannot judge it. Its *own* mask record must be
+    compared with this command's plan before it is used: it may have been made before a key file
+    existed, and then this first command would run where the plan says the key is hidden while the key
+    is there. `reclaim` already refuses to adopt on the strength of an unreadable record; the first
+    command must not be a weaker judge than startup."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_docker", _adopting_fake(seen, recorded="stale-signature"))
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = manager()
+    assert mgr._signatures == {}, "a fresh manager must hold no record for this thread"
+    container_id = await mgr._ensure("t-1", ws)
+    assert container_id != "openbot-shell-t-1", \
+        "the first command ran in the stale container that was adopted by name"
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]], \
+        "the adopted container that records other masks was not removed"
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 2, \
+        "the container was not made again from this command's plan"
+    # And the record kept is the plan the replacement was really made from, not the stale one.
+    assert mgr._signatures["t-1"] == sc.mask_signature(sc.plan_masks(mgr.config, ws))
+
+
+async def test_an_adopted_container_that_records_no_masks_is_remade_before_the_first_command(
+        tmp_path, monkeypatch, calls):
+    """The label-less case: an unreadable record cannot be shown to hide what the plan asks for, which
+    is exactly why `reclaim` removes such a container instead of adopting it. Trusting it here for the
+    first command would make the driver stricter at startup than during a run."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_docker", _adopting_fake(seen, recorded=""))
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = manager()
+    container_id = await mgr._ensure("t-1", ws)
+    assert container_id != "openbot-shell-t-1", \
+        "the first command ran in a container that records no masks at all"
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+    assert mgr._signatures["t-1"] == sc.mask_signature(sc.plan_masks(mgr.config, ws))

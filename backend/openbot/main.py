@@ -118,11 +118,12 @@ def _log_startup(settings: Settings, services: Services) -> None:
     thing to check when a bot reports files that "do not exist"."""
     dotenv = find_dotenv(usecwd=True)
     log.info("startup: cwd=%s dotenv=%s workspace_root=%s (WORKSPACE_ROOT=%s) tools_dir=%s database_url=%s "
-             "bot_model=%s frontend_dist=%s log_file=%s log_level=%s tools=%d",
+             "bot_model=%s frontend_dist=%s log_file=%s log_level=%s tools=%d shell_docker=%s",
              os.getcwd(), dotenv or "<none>", Path(settings.workspace_root).resolve(), settings.workspace_root,
              Path(settings.tools_dir).resolve(), settings.database_url, settings.bot_model or settings.openrouter_model or "<default>",
              settings.frontend_dist, Path(settings.log_file).resolve(), settings.log_level,
-             len(services.registry.specs()) if services.registry is not None else 0)
+             len(services.registry.specs()) if services.registry is not None else 0,
+             settings.shell_docker_image if services.shell_containers is not None else "off")
 
 
 async def close_services(services: Services) -> None:

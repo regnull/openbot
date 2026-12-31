@@ -5,7 +5,9 @@ what that confinement does and does not cover. The mode is **off by default** an
 through the environment (`OPENBOT_SHELL_DOCKER=1`, see
 [Running shell commands in a container](../../README.md#running-shell-commands-in-a-container));
 with it off, `run_shell` runs on the host as the server user. `patch_file` still runs on the host
-in either case.
+in either case. The startup log line says which of the two is in force — `shell_docker=off`, or
+`shell_docker=<image>` when the mode is on — so an operator can tell from the log rather than by
+running a command and reading where it landed.
 
 If a bot has `run_shell` and you have not read this page, read it now: the sandbox is real
 but partial, and [What is not confined](#what-is-not-confined) is the part that matters most.
@@ -37,7 +39,9 @@ One container per **thread**, created on demand and kept for the thread's life:
    never runs a command never gets a container. If two runs for the thread start at once,
    only one container is created.
 2. **Reused** for every later command in that thread, and for every run. Nothing is
-   reloaded between commands, so files an earlier command left behind are still there.
+   reloaded between commands, so files an earlier command left behind are still there — unless a
+   file the plan hides appears in the workspace afterwards, which replaces the container (and
+   loses whatever was in `/tmp`) rather than leaving that file readable.
 3. **Removed** when the thread is deleted, or when a backend restart finds its thread gone
    from the database. There is no idle sweeper yet — a container lives until its thread is
    deleted or the backend restarts. Two threads never share a container, so one thread cannot
@@ -126,7 +130,9 @@ several things stay outside it:
   exists (a mask at an absent path would make Docker create it on the host), and the server writes its
   key file lazily, so the masks are recomputed before every command and a container made before the
   key existed is replaced rather than reused — the command never runs where a key file that exists
-  now is readable. Only those *configured* paths are hidden — a same-named copy elsewhere under the
+  now is readable. This is judged by the mask record each container carries, so a container that
+  records other masks, or none at all, is replaced too — at startup, and when the container's name is
+  found taken while one is being created. Only those *configured* paths are hidden — a same-named copy elsewhere under the
   mount is not. A mount that would expose the whole home, or that *is* the
   state directory, is refused instead, as is a configured name that resolves to no path at all. So the
   confinement covers the paths the mode reaches — it

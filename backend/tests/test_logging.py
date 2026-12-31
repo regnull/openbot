@@ -104,3 +104,18 @@ async def test_startup_logs_resolved_configuration(settings, caplog):
     assert f"workspace_root={settings.workspace_root.resolve()}" in line
     assert f"tools_dir={settings.tools_dir.resolve()}" in line
     assert "cwd=" in line and "database_url=" in line and "log_file=" in line
+    # Whether the container mode is in force is the one answer the log must not leave to inference:
+    # an operator debugging "where did this command run" needs it, and the tool result does not say.
+    assert "shell_docker=off" in line
+
+
+async def test_startup_logs_the_container_mode(settings, caplog, monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setattr(settings, "shell_docker", True)
+    monkeypatch.setattr(settings, "shell_docker_image", "python:3.14-bookworm")
+    caplog.set_level(logging.INFO, logger="openbot")
+    app = create_app(settings)
+    async with LifespanManager(app):
+        pass
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("startup:"))
+    assert "shell_docker=python:3.14-bookworm" in line, "the log did not say the sandbox was on"

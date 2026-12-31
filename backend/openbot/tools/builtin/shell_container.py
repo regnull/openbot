@@ -312,7 +312,9 @@ def container_masks(config: ShellDockerConfig, workspace_root: Path) -> Containe
             if container_path is None:
                 continue            # outside the mount: not reachable from the container anyway
             if covered(container_path):
-                break               # already hidden wholesale by a tmpfs above it
+                continue            # *this* placement is hidden by a tmpfs above it, not the name:
+                                    # a relative name has several placements and the others still
+                                    # need their own mask (a `.openbot` below a masked one, say)
             if not path.exists():
                 continue            # nothing there to hide (a mask would create it in the workspace)
             add(path, container_path)
@@ -454,14 +456,30 @@ class ShellContainerManager:
                 # Stale masks (a key file appeared), or the container is gone: drop it, then make the
                 # one the plan asks for.
                 await self.remove(thread_id)
-            container_id, actual = await self._create(thread_id, workspace_root, masks, signature)
-            self._ids[thread_id] = container_id
-            if actual is None:
-                # An adopted container whose label could not be read: do not record a signature we
-                # cannot vouch for, so the next command remakes it from the current plan.
-                self._signatures.pop(thread_id, None)
+            # An *adopted* container is the one case the in-process check above cannot catch: the name
+            # was taken when `docker run` ran (a leftover from an earlier process, or one a crash left
+            # between `docker run` and the startup `reclaim`), so the manager holds no record for the
+            # thread and `_create` hands back what the container itself records. That record is compared
+            # with this command's plan here: a container that hides less (a key file written since it
+            # was made) — or one that cannot be shown to hide what the plan asks for at all, because it
+            # records nothing readable — is dropped and made again rather than reused for this command.
+            # The same rule `reclaim` applies at startup. Bounded, so a container that somehow cannot be
+            # replaced fails the command closed instead of looping.
+            for _ in range(2):
+                container_id, actual = await self._create(thread_id, workspace_root, masks, signature)
+                if actual == signature:
+                    break
+                log.info("remaking shell container for thread %s: it records %s, but this command's "
+                         "plan asks for %s", thread_id, actual or "no masks at all", signature)
+                await self.remove(thread_id)
             else:
-                self._signatures[thread_id] = actual
+                raise ShellContainerError(
+                    f"could not start a shell container for thread {thread_id} that hides what this "
+                    "command's plan asks for: the container under that name keeps recording others")
+            self._ids[thread_id] = container_id
+            # `actual == signature` on every path out of the loop, so what is recorded here is the plan
+            # this container really was made from — never a stale or unreadable one.
+            self._signatures[thread_id] = actual
             return container_id
 
     def _masks_still_fit(self, thread_id: str, signature: str) -> bool:
