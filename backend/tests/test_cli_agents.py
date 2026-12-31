@@ -668,6 +668,23 @@ async def test_an_error_result_fails_the_run_and_keeps_its_usage(settings, fake)
     assert (run.prompt_tokens, run.completion_tokens, run.model_calls) == (105, 7, 1)
 
 
+async def test_a_turn_after_a_stopped_one_is_charged_only_its_own_usage(settings, fake):
+    """Claude reports the whole session's usage. A stopped turn forgot what had been counted before it."""
+    home, exe = fake
+    settings.claude_code_path = str(exe)
+    script(home, {"lines": [init_line(), json.dumps(REAL_FRESH)]}, {"lines": [init_line()], "hang": True},
+           {"lines": [init_line(), json.dumps(REAL_SECOND)]})
+    services, eng, t, run = await make(settings, model_settings={"timeout_seconds": 3})
+    runs = [run]
+    await services.runner.execute(run.id)
+    for text in ("again", "and again"):
+        runs.append(await queue(services, t.id, eng.id, text))
+        await services.runner.execute(runs[-1].id)
+    first, stopped, third = [await get(services, Run, r.id) for r in runs]
+    assert [r.status for r in (first, stopped, third)] == ["completed", "failed", "completed"]
+    assert first.cost_usd + third.cost_usd == pytest.approx(0.0754729)      # what the session cost in all
+
+
 async def test_a_crash_without_result_reports_stderr(settings, fake):
     home, exe = fake
     settings.claude_code_path = str(exe)

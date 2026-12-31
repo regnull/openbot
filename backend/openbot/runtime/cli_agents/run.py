@@ -95,8 +95,10 @@ async def execute_cli_turn(runner, adapter: CliAdapter, bot, thread, run, seq: i
                                   content=activity.preview(content))
         elif kind == "session":
             session_id = payload
+            # A turn that is stopped never reports totals, so the session's last known ones carry over.
+            known = previous.get("totals") if resume and previous["session_id"] == payload else None
             seq = await runner._record(run, seq, "cli_session", {"agent": adapter.provider, "session_id": payload,
-                                                                 "cwd": cwd})
+                                                                 "cwd": cwd, **({"totals": known} if known else {})})
         elif kind == "init":
             await activity.record(s, "run.cli_session", thread_id=run.thread_id, actor_id=run.actor_id, run_id=run.id,
                                   summary=f"{adapter.binary} started", agent=adapter.provider, cwd=cwd,
