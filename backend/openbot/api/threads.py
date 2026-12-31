@@ -188,6 +188,9 @@ async def delete_thread(thread_id: str, session: AsyncSession = Depends(get_sess
     await session.commit()
     stopped = (await services.actors.close_thread(thread_id) if services.actors
                else {"cancelled_runs": 0, "cancelled_items": 0, "cancelled_jobs": 0})
+    # A deleted thread's shell container goes with it (OPENBOT_SHELL_DOCKER only; a no-op otherwise).
+    from openbot.tools.builtin.shell_container import remove_thread
+    await remove_thread(services, thread_id)
     await activity.record(services, "thread.deleted", session=session, level="warning", thread_id=thread_id,
                           summary=f"thread {thread.title!r} deleted (soft); {stopped['cancelled_runs']} run(s) cancelled",
                           **stopped)

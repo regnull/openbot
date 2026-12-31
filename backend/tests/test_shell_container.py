@@ -1,0 +1,1072 @@
+"""`run_shell` in a per-thread container, without Docker (#449).
+
+These run in the default suite: everything that would touch the daemon is behind the module-level
+seams (`_docker`, `_spawn`) or the config, so a machine with no Docker at all still exercises the
+decisions — which arguments are built, what happens when the container will not start, and that a
+timeout or a cancel stops the whole command tree rather than just the client. The checks that need a
+real daemon live in `test_shell_container_live.py` under the opt-in `docker` marker.
+"""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+from langchain.tools import ToolRuntime
+
+import openbot.tools.builtin.shell as shell_mod
+import openbot.tools.builtin.shell_container as sc
+from openbot.config import Settings, ShellDockerConfig
+from openbot.tools.builtin.shell import run_shell
+from openbot.tools.context import RunContext
+
+
+def ctx(root: Path, **kw) -> RunContext:
+    root.mkdir(parents=True, exist_ok=True)
+    return RunContext("b", "bot", "Bot", "t-1", "r", root.resolve(), None, **kw)
+
+
+def rt(root: Path, **kw) -> ToolRuntime:
+    return ToolRuntime(context=ctx(root, **kw), store=None, state={}, tool_call_id="c",
+                       config={}, stream_writer=lambda *_: None)
+
+
+def manager(image: str = "test/image:1") -> sc.ShellContainerManager:
+    return sc.ShellContainerManager(ShellDockerConfig(image=image, uid="1000", gid="1000",
+                                                      hidden_files=()))
+
+
+class FakeProc:
+    """The bit of asyncio.subprocess.Process the manager's command path uses."""
+
+    def __init__(self, out: bytes = b"", err: bytes = b"", rc: int = 0, hang: bool = False) -> None:
+        self._out, self._err, self._rc, self._hang = out, err, rc, hang
+        self.returncode: int | None = None
+        self.killed = False
+        self.started = asyncio.Event()
+
+    async def communicate(self, _input=None):
+        self.started.set()
+        if self._hang:
+            await asyncio.Event().wait()          # never returns; the caller's timeout fires
+        self.returncode = self._rc
+        return self._out, self._err
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    async def wait(self):
+        return self.returncode
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    """Record every control command and every command client, so a test can assert on the trace."""
+    seen: dict[str, list] = {"docker": [], "spawned": []}
+    done: dict[str, sc._Done] = {}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        for key, value in done.items():
+            if args[:len(key.split())] == tuple(key.split()):
+                return value
+        if args[0] == "run":
+            return sc._Done(0, "containerid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    return seen, done
+
+
+def _is_docker(*args) -> bool:
+    return args and args[0] == "docker"
+
+
+# --- the switch itself (criterion 1) -------------------------------------------------------------------
+
+def test_shell_docker_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.shell_docker is False
+    assert settings.shell_docker_config is None
+
+
+def test_shell_docker_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", "alpine:3")
+    settings = Settings(_env_file=None)
+    config = settings.shell_docker_config
+    assert config is not None and config.image == "alpine:3"
+
+
+def test_shell_docker_off_values(monkeypatch):
+    for value in ("", "0", "false", "no", "off"):
+        monkeypatch.setenv("OPENBOT_SHELL_DOCKER", value)
+        assert Settings(_env_file=None).shell_docker is False, value
+
+
+def test_shell_docker_hidden_files_default_and_csv(monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert [Path(p).name for p in config.hidden_files] == ["secret.key", "mcp_token.key", ".env"]
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "a.key, b.key")
+    config = Settings(_env_file=None).shell_docker_config
+    assert [Path(p).name for p in config.hidden_files] == ["a.key", "b.key"]
+
+
+def test_shell_docker_is_not_runtime_editable():
+    # The settings API can only set keys in TUNABLES, so leaving it out is what stops a bot from
+    # switching the sandbox off with a PATCH /settings call. Both lines below are kept: the first
+    # rules out a future `shell_docker_*` setting by name, the second pins the exact key.
+    from openbot.runtime.app_settings import TUNABLES
+    assert not [k for k in TUNABLES if k.startswith("shell_docker")]
+    assert "shell_docker" not in TUNABLES
+
+
+# --- the container's arguments (criteria 2 and 3) ------------------------------------------------------
+
+def test_plan_mounts_the_thread_workspace_and_nothing_else(tmp_path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ()), "t-1", ws)
+    argv = plan.argv
+    assert plan.name == "openbot-shell-t-1"
+    assert argv[:4] == ["run", "-d", "--name", "openbot-shell-t-1"]
+    assert "--network" in argv and argv[argv.index("--network") + 1] == "none"
+    assert "--init" in argv
+    assert f"{ws.resolve()}:{sc.WORKSPACE}" in argv
+    assert argv[argv.index("-w") + 1] == sc.WORKSPACE
+    # Nothing else is mounted: no state directory exists here yet, so there is no mask. (A mask at an
+    # absent path would make Docker create it on the host, in the operator's working directory.)
+    assert "--tmpfs" not in argv
+    # Exactly one host bind mount: the workspace. Nothing from the server's home or the state dir.
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "-v"] == [f"{ws.resolve()}:{sc.WORKSPACE}"]
+    assert "openbot.shell=1" in argv and "openbot.thread=t-1" in argv
+    # The mask record goes on the container. It is load-bearing, not decoration: `reclaim` (after a
+    # restart) and the per-command re-check both judge a container by this label, so a `docker run`
+    # without it leaves a container nothing can vouch for. Its *value* is the digest of the plan built
+    # here — a container whose mounts and record disagreed could not be trusted either way.
+    assert argv[argv.index(f"{sc.MASK_LABEL}={sc.mask_signature(plan.masks)}")] == \
+        f"{sc.MASK_LABEL}={sc.mask_signature(plan.masks)}", "the mask record was not passed to docker run"
+
+
+def test_plan_passes_no_server_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-sentinel")
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:////data/openbot.db")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ()), "t-1", ws)
+    env = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-e"]
+    assert env == ["HOME=/tmp", "USER=openbot", "LOGNAME=openbot", "LANG=C.UTF-8",
+                   f"PATH={sc.CONTAINER_PATH}"]
+    # An env var being *set in the server* must not add a flag, so the client's environ is never read.
+    assert not [e for e in env if e.startswith(("OPENAI_API_KEY=", "DATABASE_URL="))]
+
+
+def test_plan_masks_the_state_dir_and_named_files(tmp_path):
+    ws = tmp_path / "workspace"
+    (ws / ".openbot").mkdir(parents=True)
+    (ws / "secret.key").write_text("k")
+    (ws / "sub").mkdir()
+    (ws / "sub" / "mcp_token.key").write_text("k")
+    config = ShellDockerConfig("img:1", "1000", "1000",
+                               (str(ws / "secret.key"), str(ws / "sub" / "mcp_token.key"),
+                                str(tmp_path / "outside.key")))
+    plan = sc.plan_container(config, "t-1", ws)
+    masks = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v"]
+    assert f"/dev/null:{sc.WORKSPACE}/secret.key" in masks
+    assert f"/dev/null:{sc.WORKSPACE}/sub/mcp_token.key" in masks
+    # The state directory is masked wholesale by the tmpfs, so its files never need a mount of their own.
+    assert f"/dev/null:{sc.WORKSPACE}/.openbot" not in masks
+    # A file outside the mount is not reachable from the container, so there is nothing to mask.
+    assert not [m for m in masks if "outside.key" in m]
+
+
+def test_hidden_files_under_a_subdirectory_workspace_are_left_alone(tmp_path):
+    # The runner hands the *thread's* directory, which is a subdirectory of WORKSPACE_ROOT by default.
+    # secret.key sits beside the workspace then, not inside it, so the mount already excludes it.
+    root = tmp_path / "workspace"
+    (root / "thread").mkdir(parents=True)
+    (root / "secret.key").write_text("k")
+    config = ShellDockerConfig("img:1", "1000", "1000", (str(root / "secret.key"),))
+    plan = sc.plan_container(config, "t-1", root / "thread")
+    assert [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v"] == \
+        [f"{(root / 'thread').resolve()}:{sc.WORKSPACE}"]
+
+
+def test_the_state_dir_is_masked_wherever_it_resolves_inside_the_mount(tmp_path):
+    # A thread's working_directory may be *any* absolute path, so the state directory can sit deep
+    # inside the mount (here `<app>` is a child of the mount) rather than at `/workspace/.openbot`.
+    # The mask follows the resolved position instead of assuming the top of the mount.
+    root = tmp_path / "workspace"
+    state = root / "app" / ".openbot"
+    state.mkdir(parents=True)
+    (state / "secret.key").write_text("SECRET")
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(state))
+    plan = sc.plan_container(config, "t-1", root)
+    assert f"{sc.WORKSPACE}/app/.openbot" in plan.masks.tmpfs
+    assert plan.masks.files == ()
+    assert "--tmpfs" in plan.argv
+
+
+def test_the_state_dir_is_masked_even_before_it_exists(tmp_path):
+    # The mask is fixed when the container is created, so it cannot wait for the database (or a
+    # secret.key written later) to appear: this server's own state directory is masked whether or not
+    # it is there yet, and is masked as a directory rather than as an empty file.
+    root = tmp_path / "workspace"
+    root.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(root / ".openbot"))
+    plan = sc.plan_container(config, "t-1", root)
+    assert f"{sc.WORKSPACE}/.openbot" in plan.masks.tmpfs
+    assert not (root / ".openbot").exists(), "building the plan created the state directory on the host"
+
+
+def test_a_relative_hidden_name_is_resolved_against_the_mount(tmp_path, monkeypatch):
+    # The documented defaults are relative names. Resolving them against the server's working
+    # directory (or against the configured WORKSPACE_ROOT only) can point at a path the mount does not
+    # have, and then the name vanishes without a word. Names are resolved against the mount first, so
+    # `secret.key` still hides the file the command can actually see.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret.key").write_text("DECOY")
+    monkeypatch.chdir(elsewhere)
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "secret.key").write_text("SECRET")
+    config = ShellDockerConfig("img:1", "1000", "1000", ("secret.key",), workspace_root=".")
+    plan = sc.plan_container(config, "t-1", root)
+    masked = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v" and "dev/null" in plan.argv[i + 1]]
+    assert f"/dev/null:{sc.WORKSPACE}/secret.key" in masked, "a relative hidden name was dropped"
+    assert plan.masks.unplaced == ()
+
+
+def test_a_mount_that_is_the_server_home_is_refused():
+    # `working_directory="~"` is accepted by validate_workspace_directory, and mounting the whole home
+    # would put dotfiles and ~/.ssh in the command's reach. That is refused rather than exposed.
+    config = ShellDockerConfig("img:1", "1000", "1000", ())
+    with pytest.raises(sc.ShellContainerError, match="home directory"):
+        sc.plan_container(config, "t-1", Path.home())
+    # A directory *inside* the home is fine: only the whole home (or an ancestor of it) is refused.
+    inside = Path.home() / "openbot-shell-mount-probe"
+    try:
+        inside.mkdir(exist_ok=True)
+        assert sc.plan_container(config, "t-1", inside).name == "openbot-shell-t-1"
+    finally:
+        inside.rmdir()
+
+
+def test_a_mount_above_the_server_home_is_refused():
+    # A thread rooted at an ancestor of `~` (say `/Users`, or `/` itself) also exposes the whole home.
+    config = ShellDockerConfig("img:1", "1000", "1000", ())
+    home = Path.home().resolve()
+    assert home.parents, "this test needs the home directory to have a parent"
+    with pytest.raises(sc.ShellContainerError, match="home directory"):
+        sc.plan_container(config, "t-1", home.parents[0])
+
+
+def test_the_reviewers_repro_is_masked_end_to_end_through_the_real_config(tmp_path, monkeypatch):
+    """The reviewer's repro: `OPENBOT_ROOT_DIRECTORY=<app>` and a thread whose working_directory is
+    `<app>`'s **parent**, so the state dir lands at `/workspace/<app>/.openbot` and the old fixed
+    top-of-mount mask missed it. `PROD-SECRET-KEY` was readable. Built from `Settings` — the real
+    config path — not a hand-fed `ShellDockerConfig`, so the wiring in `shell_docker_config` is
+    covered too."""
+    app = tmp_path / "app"
+    state = app / ".openbot"
+    state.mkdir(parents=True)
+    (state / "secret.key").write_text("PROD-SECRET-KEY")
+    (tmp_path / "secret.key").write_text("PROD-SECRET-KEY")
+    monkeypatch.setenv("OPENBOT_ROOT_DIRECTORY", str(app))
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    # The thread's directory is the app's parent, i.e. the whole mount.
+    plan = sc.plan_container(config, "t-1", tmp_path)
+    assert f"{sc.WORKSPACE}/app/.openbot" in plan.masks.tmpfs, \
+        "the resolved state directory was not masked where it actually lands"
+    assert plan.masks.unplaced == (), "the default hidden names could not be placed"
+    # And the relative defaults resolve to the workspace the command can see.
+    masked = {plan.argv[i + 1] for i, a in enumerate(plan.argv)
+              if a == "-v" and plan.argv[i + 1].startswith("/dev/null:")}
+    assert {f"/dev/null:{sc.WORKSPACE}/secret.key"} <= masked
+
+
+def test_a_relative_hidden_name_masks_every_base_that_exists(tmp_path, monkeypatch):
+    # A relative name is resolved against three bases on purpose (`_placements`), and more than one of
+    # them can exist under the mount at once: the README's Docker/testing snippets run the server from
+    # `backend/`, so a `.env` at the mount root *and* one in the server's own directory both sit inside
+    # the mount. Masking only the first placement leaves the other copy readable — and `.env` holds the
+    # provider keys.
+    server_dir = tmp_path / "backend"
+    server_dir.mkdir()
+    (server_dir / ".env").write_text("OPENAI_API_KEY=sk-in-the-server-dir")
+    root = tmp_path
+    (root / ".env").write_text("OPENAI_API_KEY=sk-at-the-mount-root")
+    monkeypatch.chdir(server_dir)
+    config = ShellDockerConfig("img:1", "1000", "1000", (".env",), workspace_root=".")
+    plan = sc.plan_container(config, "t-1", root)
+    masked = {plan.argv[i + 1] for i, a in enumerate(plan.argv)
+              if a == "-v" and plan.argv[i + 1].startswith("/dev/null:")}
+    assert {f"/dev/null:{sc.WORKSPACE}/.env",
+            f"/dev/null:{sc.WORKSPACE}/backend/.env"} <= masked, \
+        "only one placement of a relative hidden name was masked"
+
+
+def test_a_placement_covered_by_a_tmpfs_does_not_abandon_the_name(tmp_path, monkeypatch):
+    # `covered()` is a fact about *one placement*, not about the configured name. A relative name has
+    # several placements and the first can already sit under a tmpfs — the conventional `<mount>/.openbot`
+    # is masked whenever a state directory is there — while a later placement (the server's own
+    # directory, `<mount>/backend/.openbot` in the layout the README's `cd backend` snippets produce) is
+    # not covered at all. Abandoning the name's remaining placements on the first covered one leaves the
+    # copy the name was configured to hide readable inside the container.
+    root = tmp_path / "workspace"
+    backend = root / "backend"
+    deep = backend / ".openbot"
+    deep.mkdir(parents=True)
+    (deep / "secret.key").write_text("SECOND-INSTANCE-KEY")
+    (root / ".openbot").mkdir()
+    (root / ".openbot" / "secret.key").write_text("FIRST")
+    monkeypatch.chdir(backend)
+    config = ShellDockerConfig("img:1", "1000", "1000", (".openbot",))
+    plan = sc.plan_container(config, "t-1", root)
+    assert f"{sc.WORKSPACE}/.openbot" in plan.masks.tmpfs        # the conventional state directory
+    assert f"{sc.WORKSPACE}/backend/.openbot" in plan.masks.tmpfs, \
+        "a placement already covered by a tmpfs abandoned the name's other placements"
+    assert plan.masks.unplaced == ()
+
+
+def test_a_mount_that_is_the_state_directory_is_refused(tmp_path):
+    # If the thread's own working directory *is* the state directory, masking it wholesale would
+    # leave nothing to run the command in, and masking part of it would leak the rest. Fail closed.
+    root = tmp_path / "workspace"
+    root.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(root))
+    with pytest.raises(sc.ShellContainerError, match="state directory"):
+        sc.plan_container(config, "t-1", root)
+
+
+def test_an_absent_hidden_file_is_not_masked_and_not_created(tmp_path):
+    # A mask at an absent path makes Docker *create* it on the host (a mode-000 file, parents and
+    # all), leaving a stray file in the operator's workspace. Nothing there means nothing to hide.
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ("absent.key",)), "t-1", ws)
+    assert plan.masks == sc.ContainerMasks((), (), ())
+    assert not (ws / "absent.key").exists(), "building the plan created the file on the host"
+
+
+def test_a_hidden_name_that_resolves_to_no_path_is_refused(tmp_path):
+    # The fail-closed half of the masking rule. A configured name that cannot be turned into a host
+    # path at all would hide nothing while the operator believes the file is masked. Starting a
+    # container that quietly ignores a request to hide a secret is the bug; refusing it is loud and
+    # reversible (correct the name, or drop it).
+    #
+    # `container_masks` reaches this state only when *no* base resolves the name. An embedded NUL is
+    # the shortest real example (`Path.resolve` rejects it), which is why the config is built here
+    # directly: the `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` environment variable cannot carry a NUL, and
+    # `validation_alias` makes it the only source `Settings` accepts a name from. What is under test
+    # is `plan_container`'s refusal, not how the name got into the config.
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    with pytest.raises(sc.ShellContainerError, match="could not be resolved"):
+        sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ("bad\0name",)), "t-1", ws)
+    # And the masks really do carry the name, so the refusal is not passing by accident.
+    assert sc.container_masks(ShellDockerConfig("img:1", "1000", "1000", ("bad\0name",)), ws) == \
+        sc.ContainerMasks((), (), ("bad\0name",))
+
+
+def test_a_hidden_name_outside_the_mount_is_not_an_error(tmp_path):
+    # The other side of the same boundary, so the refusal above is not over-broad: a name that *does*
+    # resolve, but sits outside the mount, is not an error — nothing there is reachable from inside, so
+    # there is nothing to hide and the plan is built without a mask for it.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "elsewhere.key").write_text("k")
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (str(outside / "elsewhere.key"),))
+    plan = sc.plan_container(config, "t-1", ws)
+    assert plan.masks == sc.ContainerMasks((), (), ())
+    assert plan.masks.unplaced == ()
+
+
+def test_the_servers_own_key_file_is_masked_where_it_lands_in_the_mount(tmp_path, monkeypatch):
+    """The reviewer's repro, in the *default* layout: no root directory, so the state directory is
+    `<cwd>/.openbot` (derived from the default database URL) while `secret_key_file` defaults to
+    `<cwd>/secret.key` — beside it, not inside it. A thread whose working directory is `<cwd>` then
+    has the key inside the mount, where the state-directory tmpfs does not cover it.
+
+    `hidden_files` is cleared here on purpose: the default hidden names would cover `secret.key`
+    anyway, which hid the defect. The server's own key must be masked as a property of the *server*,
+    not of how the operator configured a workspace-mask list — otherwise customising (or clearing)
+    `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` silently exposes it. Driven through `Settings`, so the
+    `shell_docker_config` wiring is covered too, not just a hand-fed dataclass."""
+    server = tmp_path / "myproject"
+    server.mkdir()
+    (server / ".openbot").mkdir()
+    (server / "secret.key").write_text("PROD-SECRET-KEY")
+    monkeypatch.chdir(server)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.hidden_files == ()
+    plan = sc.plan_container(config, "t-1", server)
+    assert f"{sc.WORKSPACE}/secret.key" in plan.masks.files, \
+        "the server's own key file was not masked beside the state directory"
+    assert plan.masks.tmpfs == (f"{sc.WORKSPACE}/.openbot",)
+
+
+def test_an_absent_secret_key_file_is_not_masked(tmp_path):
+    # Same rule as any other mask: masking a path that does not exist would make Docker create it on
+    # the host, which would also stop the server from ever generating its key there.
+    server = tmp_path / "myproject"
+    server.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (),
+                               secret_files=(str(server / "secret.key"),))
+    plan = sc.plan_container(config, "t-1", server)
+    assert plan.masks == sc.ContainerMasks((), (), ())
+    assert not (server / "secret.key").exists(), "building the plan created the key on the host"
+
+
+def test_an_absolute_secret_key_file_nested_in_the_mount_is_masked(tmp_path, monkeypatch):
+    """The reviewer's exact blocker-1 shape: `SECRET_KEY_FILE` set to an *absolute* path one level
+    down inside the mount (`<mount>/keys/fernet.key`), which no relative hidden name can reach. The
+    key is the server's own, resolved by the server, so it must be masked regardless of what
+    `hidden_files` happens to list."""
+    mount = tmp_path / "mount"
+    proj = mount / "myproject"
+    (proj / "keys").mkdir(parents=True)
+    (proj / ".openbot").mkdir()
+    key = proj / "keys" / "fernet.key"
+    key.write_text("PROD-FERNET-KEY")
+    monkeypatch.chdir(proj)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")   # nothing else may account for it
+    monkeypatch.setenv("SECRET_KEY_FILE", str(key))
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert str(key.resolve()) in [str(Path(p).resolve()) for p in config.secret_files], \
+        "the absolute SECRET_KEY_FILE was not resolved into secret_files"
+    plan = sc.plan_container(config, "t-1", mount)
+    assert f"{sc.WORKSPACE}/myproject/keys/fernet.key" in plan.masks.files, \
+        "a nested absolute key file was readable inside the container"
+    assert f"/dev/null:{sc.WORKSPACE}/myproject/keys/fernet.key" in plan.argv, "no file mask was planned"
+
+
+def test_a_secret_file_already_hidden_by_the_state_dir_is_not_masked_twice(tmp_path):
+    # With a root directory the key lives *inside* the state directory, which the tmpfs already
+    # replaces wholesale; a second file mount there would be redundant (and is not emitted).
+    root = tmp_path / "workspace"
+    state = root / ".openbot"
+    state.mkdir(parents=True)
+    key = state / "secret.key"
+    key.write_text("K")
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(state),
+                               secret_files=(str(key),))
+    plan = sc.plan_container(config, "t-1", root)
+    assert plan.masks.tmpfs == (f"{sc.WORKSPACE}/.openbot",)
+    assert plan.masks.files == ()
+
+
+def test_a_relative_hidden_name_is_resolved_against_the_servers_working_directory(tmp_path, monkeypatch):
+    # The reviewer's `~/src` mount over a backend in `~/src/myproject`: the server reads `.env` from
+    # its own working directory, which is *inside* the mount, so the relative default must be looked
+    # for there too — resolving only against the mount root and WORKSPACE_ROOT missed it.
+    app = tmp_path / "src" / "myproject"
+    app.mkdir(parents=True)
+    (app / ".env").write_text("OPENAI_API_KEY=sk-live")
+    monkeypatch.chdir(app)
+    mount = tmp_path / "src"
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", (".env",)), "t-1", mount)
+    assert f"{sc.WORKSPACE}/myproject/.env" in plan.masks.files, \
+        "a relative hidden name was not resolved against the server's working directory"
+    assert f"/dev/null:{sc.WORKSPACE}/myproject/.env" in plan.argv, "no file mask was planned"
+    assert plan.masks.unplaced == ()
+
+
+def test_readiness_checks_for_bash_and_setsid(tmp_path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    argv = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ()), "t-1", ws).argv
+    assert argv[-5:-3] == ["--entrypoint", "sh"]
+    assert argv[-3] == "img:1"
+    assert "command -v bash" in argv[-1] and "command -v setsid" in argv[-1]
+
+
+# --- running a command ---------------------------------------------------------------------------------
+
+async def test_run_runs_the_command_in_the_container(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    proc = FakeProc(b"hello\n", b"", 0)
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        return proc
+
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+    ws = tmp_path / "workspace"
+    mgr = manager()
+    result = await mgr.run(thread_id="t-1", workspace_root=ws, command="echo hello", timeout=5)
+    assert (result.exit_code, result.stdout, result.stderr) == (0, b"hello\n", b"")
+    argv = seen["spawned"][0]
+    assert argv[0] == "exec"
+    assert argv[argv.index("--user") + 1] == "1000:1000"
+    assert argv[argv.index("--workdir") + 1] == sc.WORKSPACE
+    # The command is the last argument, and it is run through setsid so it leads its own group.
+    assert argv[-1] == "echo hello"
+    assert "setsid" in argv and "--wait" in argv
+    # The server's own environment is never handed to the command.
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "-e"] == \
+        ["HOME=/tmp", "USER=openbot", "LOGNAME=openbot", "LANG=C.UTF-8", f"PATH={sc.CONTAINER_PATH}"]
+
+
+async def test_run_uses_the_threads_cwd_inside_the_workspace(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    (ws / "sub").mkdir(parents=True)
+    await manager().run(thread_id="t-1", workspace_root=ws, command="pwd", timeout=5,
+                        cwd=ws / "sub")
+    assert seen["spawned"][0][seen["spawned"][0].index("--workdir") + 1] == f"{sc.WORKSPACE}/sub"
+
+
+async def _ok(seen, argv):
+    seen["spawned"].append(argv)
+    return FakeProc(b"", b"", 0)
+
+
+async def test_container_is_reused_across_commands(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    for _ in range(3):
+        await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 1
+
+
+async def test_a_key_file_that_appears_later_replaces_the_container(tmp_path, monkeypatch, calls):
+    """Blocker 1's fix, without a daemon: the masks of a container are fixed when it is created, but
+    the server writes `secret.key` lazily — on the first secret it stores. A command run before the key
+    existed must therefore *not* reuse that container once the key is there, or the key is readable
+    inside a running container while the plan says it is hidden."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    key = ws / "secret.key"
+    mgr = sc.ShellContainerManager(ShellDockerConfig(image="img:1", uid="1000", gid="1000",
+                                                      hidden_files=(), secret_files=(str(key),)))
+    # First command: no key yet, so the plan has nothing to mask and the container is made that way.
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    first_argv = next(c for c in seen["docker"] if c[0] == "run")
+    assert not [a for a in first_argv if a.startswith("/dev/null:")], \
+        "a mask was created for a key file that does not exist yet (Docker would create it on the host)"
+    assert not key.exists(), "building the plan created the key file on the host"
+    # The server stores its first secret; the key file now exists inside the mount.
+    key.write_text("PROD-SECRET-KEY")
+    seen["docker"].clear()
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    runs = [c for c in seen["docker"] if c[0] == "run"]
+    assert len(runs) == 1, "the stale container was reused instead of being replaced"
+    assert f"/dev/null:{sc.WORKSPACE}/secret.key" in runs[0], "the new key file was not masked"
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]], \
+        "the container that predates the key file was not removed"
+    assert key.read_text() == "PROD-SECRET-KEY", "the real key file on the host was changed"
+
+
+async def test_a_container_whose_masks_still_match_is_reused(tmp_path, monkeypatch, calls):
+    # The other half: re-planning on every command must not make every command recreate the container.
+    # Nothing about the mount changed between these two commands, so the second reuses the first.
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "secret.key").write_text("k")
+    mgr = sc.ShellContainerManager(ShellDockerConfig(image="img:1", uid="1000", gid="1000",
+                                                      hidden_files=(),
+                                                      secret_files=(str(ws / "secret.key"),)))
+    for _ in range(3):
+        await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 1
+    assert not [c for c in seen["docker"] if c[0] == "rm" and c[1] == "-f"]
+
+
+async def test_two_threads_get_two_containers(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    await mgr.run(thread_id="t-2", workspace_root=ws, command="true", timeout=5)
+    runs = [c for c in seen["docker"] if c[0] == "run"]
+    assert sorted(c[c.index("--name") + 1] for c in runs) == ["openbot-shell-t-1", "openbot-shell-t-2"]
+
+
+async def test_a_dead_container_is_recreated(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    seen["docker"].clear()                                   # the container disappears while idle
+    monkeypatch.setattr(sc, "_docker", _inspect_says_dead(seen))
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert [c[0] for c in seen["docker"] if c[0] == "run"] == ["run"]
+
+
+def _inspect_says_dead(seen):
+    """The cached container is gone (`inspect` fails); the replacement inspects as running."""
+    state = {"recreated": False}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "inspect":
+            if state["recreated"]:
+                return sc._Done(0, "true\n", "")
+            return sc._Done(1, "", "Error: No such container")
+        if args[0] == "run":
+            state["recreated"] = True
+            return sc._Done(0, "newid\n", "")
+        return sc._Done(0, "", "")
+    return fake_docker
+
+
+# --- fails closed (criterion 4) ------------------------------------------------------------------------
+
+async def test_missing_docker_binary_fails_closed(tmp_path, monkeypatch):
+    """A host with no `docker` at all is an error result, not a host run. Exercises the real
+    conversion in `_docker`, so removing it (letting FileNotFoundError escape) fails this test."""
+    async def no_binary(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_binary)
+    with pytest.raises(sc.ShellContainerError, match="docker is not available"):
+        await manager().run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+
+
+async def test_bad_image_fails_closed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(125, "", "Unable to find image 'nope:1' locally")
+        if args[0] == "inspect":
+            return sc._Done(1, "", "Error: No such container")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+
+    async def no_spawn(*args):
+        raise AssertionError("the command must not be started when the container will not start")
+    monkeypatch.setattr(sc, "_spawn", no_spawn)
+    with pytest.raises(sc.ShellContainerError, match="Unable to find image"):
+        await manager("nope:1").run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+
+
+async def test_image_that_cannot_run_our_command_fails_closed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    state = {"inspections": 0}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            state["inspections"] += 1
+            return sc._Done(0, "false\n", "")      # the readiness check exited at once
+        if args[0] == "logs":
+            return sc._Done(0, "", "openbot: this image needs bash and setsid\n")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    with pytest.raises(sc.ShellContainerError, match="needs bash and setsid"):
+        await manager("busybox").run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+    # The half-started container is not left behind, and the command never ran.
+    assert ["rm", "-f", "cid"] in [list(c) for c in seen["docker"]]
+
+
+async def test_a_path_docker_cannot_share_fails_closed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(125, "", "docker: Error response from daemon: Mounts denied: "
+                                     "The path /usr/share/doc is not shared from the host")
+        return sc._Done(1, "", "Error: No such container")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    with pytest.raises(sc.ShellContainerError, match="Mounts denied"):
+        await manager().run(thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+
+
+async def test_run_shell_returns_an_error_and_never_runs_on_the_host(tmp_path, monkeypatch):
+    """The whole point of the mode: a container that will not start is an error, not a fallback."""
+    host_calls = []
+    real = asyncio.create_subprocess_exec
+
+    async def spy(*args, **kwargs):
+        host_calls.append(args)
+        return await real(*args, **kwargs)
+
+    async def no_docker(*args, **kwargs):
+        raise sc.ShellContainerError("docker is not available")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
+    monkeypatch.setattr(sc, "_docker", no_docker)
+    r = rt(tmp_path, shell_containers=manager())
+    out = await run_shell.ainvoke({"command": "touch ran", "runtime": r})
+    assert out.startswith("error:") and "docker is not available" in out
+    assert not (tmp_path / "ran").exists()
+    assert not [c for c in host_calls if c[0] in ("bash", "sh")]
+
+
+async def test_run_shell_without_the_mode_still_runs_on_the_host(tmp_path, monkeypatch):
+    from openbot.tools.builtin.workspace import cap
+    monkeypatch.setattr(shell_mod, "cap", cap)
+    out = await run_shell.ainvoke({"command": "echo host", "runtime": rt(tmp_path)})
+    assert "exit code: 0" in out and "host" in out
+
+
+async def test_run_shell_reports_the_container_output_in_the_host_format(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        return FakeProc(b"out\n", b"err\n", 3)
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+    out = await run_shell.ainvoke({"command": "false", "runtime": rt(tmp_path, shell_containers=manager())})
+    assert out.startswith("exit code: 3")
+    assert "stdout:\nout" in out and "stderr:\nerr" in out
+
+
+# --- timeout and cancel stop the tree (criterion 5) ----------------------------------------------------
+
+async def test_timeout_kills_the_process_group_inside_the_container(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    proc = FakeProc(hang=True)
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        return proc
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+    pgid_file = ""
+
+    async def fake_docker(*args, **kwargs):
+        nonlocal pgid_file
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            pgid_file = args[3]
+            return sc._Done(0, "4321\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    # The wrapper writes its pgid into the file the exec argv names, so record that path too.
+    result = await manager().run(thread_id="t-1", workspace_root=tmp_path, command="sleep 300",
+                                 timeout=0.05)
+    assert result.timed_out is True
+    assert result.exit_code == -1
+    assert [list(c) for c in seen["docker"] if c[:2] == ("exec", "cid")] == \
+        [["exec", "cid", "cat", pgid_file],
+         ["exec", "cid", "sh", "-c", "kill -s KILL -- -4321"],
+         ["exec", "cid", "sh", "-c", "kill -s 0 -- -4321"]]
+    assert pgid_file.startswith("/tmp/openbot-exec-")
+
+
+async def test_timeout_removes_the_container_when_the_group_cannot_be_killed(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _hang(seen, a))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(0, "4321\n", "")
+        if args[2:4] == ["sh", "-c"] and "kill -s KILL" in args[4]:
+            return sc._Done(1, "", "sh: kill: No such process")   # the tree is already gone
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    await manager().run(thread_id="t-1", workspace_root=tmp_path, command="sleep 300", timeout=0.05)
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+
+
+async def _hang(seen, argv):
+    seen["spawned"].append(argv)
+    return FakeProc(hang=True)
+
+
+async def test_an_unreadable_pgid_removes_the_container(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _hang(seen, a))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(1, "", "cat: /tmp/x.pgid: No such file or directory")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    await manager().run(thread_id="t-1", workspace_root=tmp_path, command="sleep 300", timeout=0.05)
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+
+
+async def test_cancel_stops_the_tree_and_propagates(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    started = asyncio.Event()
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        proc = FakeProc(hang=True)
+
+        async def communicate(_input=None):
+            started.set()
+            await asyncio.Event().wait()
+        proc.communicate = communicate
+        return proc
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(0, "4321\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+
+    task = asyncio.create_task(manager().run(thread_id="t-1", workspace_root=tmp_path,
+                                             command="sleep 300", timeout=60))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ["exec", "cid", "sh", "-c", "kill -s KILL -- -4321"] in [list(c) for c in seen["docker"]]
+
+
+async def test_run_shell_reports_a_timeout_as_an_error(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _hang(seen, a))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("exec", "cid") and args[2] == "cat":
+            return sc._Done(0, "4321\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    out = await run_shell.ainvoke({"command": "sleep 300", "timeout": 1,
+                                   "runtime": rt(tmp_path, shell_containers=manager())})
+    assert out == "error: command timed out after 1s"
+
+
+# --- lifecycle: reclaim and thread delete --------------------------------------------------------------
+
+class FakeServices:
+    def __init__(self, services, manager_):
+        self._services = services
+        self.shell_containers = manager_
+
+    def __getattr__(self, name):
+        return getattr(self._services, name)
+
+
+async def test_reclaim_adopts_live_threads_and_removes_orphans(services, monkeypatch, calls):
+    seen, _ = calls
+    from openbot.db.models import Thread
+    async with services.session_factory() as session:
+        session.add(Thread(id="live-thread", kind="chat", title="t", default_bot_actor_id=None))
+        await session.commit()
+
+    mgr = manager()
+    # What a container of this config hiding this mount records in its `MASK_LABEL` label. The fake
+    # answers the mask-label probe (`_masks_of`, which asks for that label *alone*) with exactly that,
+    # so the adoption is judged the way the real one is.
+    signature = sc.mask_signature(sc.plan_masks(mgr.config, services.settings.workspace_root))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, "aaa|live-thread\nbbb|gone-thread\n", "")
+        if args[0] == "inspect":
+            if any(sc.MASK_LABEL in a for a in args):
+                return sc._Done(0, f"{signature}\n", "")
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    services.shell_containers = mgr
+    await sc.reclaim(services)
+    assert mgr._ids == {"live-thread": "aaa"}
+    assert ["rm", "-f", "bbb"] in [list(c) for c in seen["docker"]]
+    # The adopted container is reused, not recreated, by the thread's next command.
+    seen["docker"].clear()
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    await mgr.run(thread_id="live-thread", workspace_root=services.settings.workspace_root,
+                  command="true", timeout=5)
+    assert not [c for c in seen["docker"] if c[0] == "run"]
+
+
+async def test_reclaim_removes_a_container_that_records_no_masks(services, monkeypatch, calls):
+    """A container from before the mask record existed — or one whose label cannot be read — cannot be
+    shown to hide what the plan asks for, and what the filesystem holds may have changed while the
+    server was down (the key file, again). It is replaced rather than adopted."""
+    seen, _ = calls
+    from openbot.db.models import Thread
+    async with services.session_factory() as session:
+        session.add(Thread(id="live-thread", kind="chat", title="t", default_bot_actor_id=None))
+        await session.commit()
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, "aaa|live-thread\n", "")
+        if args[0] == "inspect":
+            if any(sc.MASK_LABEL in a for a in args):
+                return sc._Done(0, "\n", "")                # no recorded masks
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    mgr = manager()
+    services.shell_containers = mgr
+    await sc.reclaim(services)
+    assert mgr._ids == {}, "a container with no mask record was adopted instead of replaced"
+    assert ["rm", "-f", "aaa"] in [list(c) for c in seen["docker"]]
+
+
+async def test_reclaim_is_a_no_op_without_the_mode(services, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sc, "_docker", lambda *a, **k: calls.append(a))
+    services.shell_containers = None
+    await sc.reclaim(services)
+    await sc.remove_thread(services, "t-1")
+    assert calls == []
+
+
+async def test_deleting_a_thread_removes_its_container(services, monkeypatch, calls):
+    seen, _ = calls
+    mgr = manager()
+    services.shell_containers = mgr
+    mgr.adopt("t-1", "cid")
+    await sc.remove_thread(services, "t-1")
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+    assert mgr._ids == {}
+
+
+async def test_a_container_that_is_not_ours_is_replaced(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    state = {"inspected": False, "removed": False}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run" and not state["removed"]:
+            return sc._Done(125, "", "Conflict. The container name is already in use")
+        if args[0] == "inspect":
+            state["inspected"] = True
+            # The name-conflict probe asks for the label; the liveness probe for State.Running only.
+            if any("Labels" in a for a in args):
+                # Someone else's container has our name; the thread label does not match.
+                return sc._Done(0, "true|some-other-thread\n", "")
+            return sc._Done(0, "true\n", "")
+        if args[0] == "rm":
+            state["removed"] = True
+            return sc._Done(0, "", "")
+        if args[0] == "run":
+            return sc._Done(0, "cid\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    running = await manager()._ensure("t-1", tmp_path)
+    assert running == "cid"
+    trace = [list(c) for c in seen["docker"]]
+    assert ["rm", "-f", "openbot-shell-t-1"] in trace
+    # The stranger was removed and then our container was started in its place.
+    assert trace.index(["rm", "-f", "openbot-shell-t-1"]) < \
+        len(trace) - 1 - trace[::-1].index([c for c in trace if c[0] == "run"][-1])
+
+
+def _adopting_fake(seen, recorded: str):
+    """A `_docker` where the first `docker run` loses the name to a leftover container of *our* thread
+    (so it is adopted), the container records `recorded` in its mask label, and the run after a
+    removal succeeds. `calls`' own fake handles the rest.
+
+    Modelled on the real path: `_create` sees `run` fail, `_adopt_named` inspects the name and finds
+    our own thread label with the container running, and `_masks_of` reads the label back."""
+    state = {"run": 0}
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            state["run"] += 1
+            if state["run"] == 1:
+                return sc._Done(125, "", "Conflict. The container name is already in use")
+            return sc._Done(0, "remade\n", "")
+        if args[0] == "inspect":
+            if any(sc.MASK_LABEL in a for a in args):
+                return sc._Done(0, f"{recorded}\n", "") if recorded else sc._Done(0, "\n", "")
+            if any("Labels" in a for a in args):
+                return sc._Done(0, "true|t-1\n", "")       # our own thread: adopt, do not remove here
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    return fake_docker
+
+
+async def test_an_adopted_container_with_stale_masks_is_remade_before_the_first_command(
+        tmp_path, monkeypatch, calls):
+    """Blocker B, without a daemon. A container left behind by an earlier process (or one a crash left
+    between `docker run` and the startup `reclaim`) is adopted when the name is taken — but the manager
+    holds no record for it, so the in-process check cannot judge it. Its *own* mask record must be
+    compared with this command's plan before it is used: it may have been made before a key file
+    existed, and then this first command would run where the plan says the key is hidden while the key
+    is there. `reclaim` already refuses to adopt on the strength of an unreadable record; the first
+    command must not be a weaker judge than startup."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_docker", _adopting_fake(seen, recorded="stale-signature"))
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = manager()
+    assert mgr._signatures == {}, "a fresh manager must hold no record for this thread"
+    container_id = await mgr._ensure("t-1", ws)
+    assert container_id != "openbot-shell-t-1", \
+        "the first command ran in the stale container that was adopted by name"
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]], \
+        "the adopted container that records other masks was not removed"
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 2, \
+        "the container was not made again from this command's plan"
+    # And the record kept is the plan the replacement was really made from, not the stale one.
+    assert mgr._signatures["t-1"] == sc.mask_signature(sc.plan_masks(mgr.config, ws))
+
+
+async def test_an_adopted_container_that_records_no_masks_is_remade_before_the_first_command(
+        tmp_path, monkeypatch, calls):
+    """The label-less case: an unreadable record cannot be shown to hide what the plan asks for, which
+    is exactly why `reclaim` removes such a container instead of adopting it. Trusting it here for the
+    first command would make the driver stricter at startup than during a run."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_docker", _adopting_fake(seen, recorded=""))
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = manager()
+    container_id = await mgr._ensure("t-1", ws)
+    assert container_id != "openbot-shell-t-1", \
+        "the first command ran in a container that records no masks at all"
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+    assert mgr._signatures["t-1"] == sc.mask_signature(sc.plan_masks(mgr.config, ws))

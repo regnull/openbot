@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from asgi_lifespan import LifespanManager
 
+import openbot.tools.builtin.shell_container as sc
 from openbot.config import Settings
 from openbot.logsetup import configure_logging
 from openbot.main import create_app
@@ -93,7 +94,12 @@ def test_explicit_log_file_wins(monkeypatch, tmp_path):
     assert s.log_file == tmp_path / "mine.log"
 
 
-async def test_startup_logs_resolved_configuration(settings, caplog):
+async def test_startup_logs_resolved_configuration(settings, caplog, monkeypatch):
+    # Pin the mode off rather than rely on the environment: `create_app` calls load_dotenv(), so a
+    # developer with OPENBOT_SHELL_DOCKER=1 exported — or in a repo-root .env, which README tells an
+    # operator to write — would otherwise flip the line this test reads, and CI (no .env) could not
+    # see it. The other direction is covered by test_startup_logs_the_container_mode below.
+    monkeypatch.setattr(settings, "shell_docker", False)
     caplog.set_level(logging.INFO, logger="openbot")
     app = create_app(settings)
     async with LifespanManager(app):
@@ -104,3 +110,39 @@ async def test_startup_logs_resolved_configuration(settings, caplog):
     assert f"workspace_root={settings.workspace_root.resolve()}" in line
     assert f"tools_dir={settings.tools_dir.resolve()}" in line
     assert "cwd=" in line and "database_url=" in line and "log_file=" in line
+    # Whether the container mode is in force is the one answer the log must not leave to inference:
+    # an operator debugging "where did this command run" needs it, and the tool result does not say.
+    assert "shell_docker=off" in line
+
+
+async def test_startup_logs_the_container_mode(settings, caplog, monkeypatch):
+    """The mode is on, so the log must say which image. `build_services` then really builds a
+    `ShellContainerManager` and `start_background` really calls `reclaim()` (main.py:154-158) — which
+    queries the daemon and `rm -f`s every `openbot.shell=1` container whose thread is not in this
+    test's throwaway database. That is the machine of whoever is validating this PR: Docker up, the
+    mode on, possibly a command running under test. The unit suite must not reach the real daemon, so
+    `reclaim` is stubbed; the `_docker` tripwire is the guard on that stub, and it holds in CI (no
+    daemon needed) — drop the stub and the real `reclaim` calls `_docker`, which raises. Without the
+    tripwire this test would pass anyway on a machine without Docker, since an unreachable daemon is
+    only a warning. What `reclaim` does to containers is covered by test_shell_container.py's reclaim
+    tests and by test_shell_container_live.py."""
+    reclaimed: list[object] = []
+
+    async def no_reclaim(services):  # records instead of reaching the developer's daemon
+        reclaimed.append(services)
+
+    async def no_docker(*args, **kwargs):  # the stub above must mean no control command at all
+        raise AssertionError(f"the unit suite reached the real Docker daemon: docker {args[0]}")
+
+    monkeypatch.setattr(sc, "reclaim", no_reclaim)
+    monkeypatch.setattr(sc, "_docker", no_docker)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setattr(settings, "shell_docker", True)
+    monkeypatch.setattr(settings, "shell_docker_image", "python:3.14-bookworm")
+    caplog.set_level(logging.INFO, logger="openbot")
+    app = create_app(settings)
+    async with LifespanManager(app):
+        pass
+    assert reclaimed, "the startup hook was not called, so the stub proves nothing"
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("startup:"))
+    assert "shell_docker=python:3.14-bookworm" in line, "the log did not say the sandbox was on"

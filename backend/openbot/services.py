@@ -29,6 +29,9 @@ class Services:
     secrets: Any = None        # runtime.secrets.SecretBox for secrets stored in the database
     langgraph_stack: Any = None  # AsyncExitStack holding the checkpointer/store; replaced when embeddings change
     env_defaults: dict = field(default_factory=dict)  # tunables' values before stored overrides (see runtime/app_settings.py)
+    # One Docker container per thread for run_shell, when OPENBOT_SHELL_DOCKER is set
+    # (tools/builtin/shell_container.py). None means run_shell runs on the host.
+    shell_containers: Any = None
     _owned_resources: list = field(default_factory=list)
     _telegram_listener: Any = None  # TelegramDeliveryListener (started in start_background)
     _telegram_poller: Any = None  # TelegramLongPoller (started in start_background for long-polling mode)

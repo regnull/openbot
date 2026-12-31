@@ -1,4 +1,6 @@
+import os
 import re
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
@@ -9,6 +11,51 @@ from sqlalchemy.engine import make_url
 
 # PUBLIC_URL's local default; a value equal to it is treated as unset (see the validators below).
 LOCAL_PUBLIC_URL = "http://127.0.0.1:8000"
+# The image a thread's shell container runs in. The full Python image (not -slim) has bash, setsid,
+# git, curl and patch, which is what bots run commands against; see the README section.
+DEFAULT_SHELL_DOCKER_IMAGE = "python:3.14-bookworm"
+
+
+@dataclass(frozen=True)
+class ShellDockerConfig:
+    """Everything `tools/builtin/shell_container.py` needs, resolved from Settings. Only built when
+    the mode is on (`Settings.shell_docker_config` returns None otherwise)."""
+
+    image: str
+    uid: str                      # the uid commands run as inside the container
+    gid: str
+    hidden_files: tuple[str, ...]  # files to mask, as configured (absolute or relative names)
+    # The directory a relative hidden name is documented to be relative to (WORKSPACE_ROOT). The
+    # container mounts the *thread's* directory instead, which may be any absolute or `~/` path, so a
+    # relative name is masked under either base — see `container_masks`.
+    workspace_root: str | None = None
+    # Where this server keeps its state (the database, secret.key), resolved — not assumed to be
+    # `<workspace>/.openbot`, because the mount is the thread's directory and `OPENBOT_ROOT_DIRECTORY`
+    # may put the state anywhere. None when there is no local state to locate.
+    state_dir: str | None = None
+    # The encryption key files this server itself reads its key from (`secret_key_file`, and the older
+    # `mcp_token_key_file`), resolved to absolute paths. They default to `./secret.key` and
+    # `./mcp_token.key` — i.e. *beside* the state directory, not inside it — so the state-directory
+    # mask does not cover them, and the relative names in `hidden_files` only reach the workspace the
+    # command sees. Masking the resolved path wherever it lands inside the mount is what keeps the
+    # server's own key out of a container. Absent paths are still listed; `container_masks` masks only
+    # the ones that exist (masking an absent path makes Docker create it on the host). Because the
+    # server writes the key lazily, a file that appears after the container was made is covered by
+    # re-planning on every command and remaking the container — see
+    # `ShellContainerManager._ensure`.
+    secret_files: tuple[str, ...] = ()
+
+
+def _default_uid() -> str:
+    # os.getuid/os.getgid are POSIX only. On Windows there is no id to pass, so commands run as the
+    # image's default user; the workspace mount is the only thing shared in either case.
+    return str(os.getuid()) if hasattr(os, "getuid") else "0"
+
+
+def _default_gid() -> str:
+    return str(os.getgid()) if hasattr(os, "getgid") else "0"
+
+
 # Shared regex for validating Telegram Bot API tokens (format: <bot_id>:<token>).
 TELEGRAM_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{30,}$")
 
@@ -137,6 +184,101 @@ class Settings(BaseSettings):
     # keys, database and secret.key stay out of the shell's reach. Env only on purpose, so a bot
     # can't switch it off through the settings API.
     shell_user: str | None = None
+
+    # Run run_shell commands in a Docker container per thread instead of on the host (#449; design
+    # note docs/superpowers/specs/2026-12-31-shell-container-design.md). Off unless this is set, and
+    # env only for the same reason as shell_user: it is a security boundary, so the settings API
+    # must not be able to turn it off. The image, the uid commands run as and the files to mask are
+    # the companion variables below.
+    shell_docker: bool = Field(default=False, validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER"))
+    shell_docker_image: str = Field(default=DEFAULT_SHELL_DOCKER_IMAGE,
+                                    validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_IMAGE"))
+    shell_docker_uid: str | None = Field(default=None,
+                                          validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_UID"))
+    shell_docker_gid: str | None = Field(default=None,
+                                         validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_GID"))
+    # Files inside the workspace to make unreadable from the container, in addition to the
+    # automatically masked state directory. Absolute paths, or paths relative to WORKSPACE_ROOT.
+    # The defaults cover the files this repository keeps next to the workspace when WORKSPACE_ROOT
+    # is the checkout itself.
+    shell_docker_hidden_files: Annotated[list[str], NoDecode] = Field(
+        default=["secret.key", "mcp_token.key", ".env"],
+        validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_HIDDEN_FILES"))
+
+    @property
+    def shell_docker_config(self) -> ShellDockerConfig | None:
+        """The resolved container settings, or None when the mode is off (the caller then leaves
+        run_shell on the host, or, with shell_user, on setpriv)."""
+        if not self.shell_docker:
+            return None
+        return ShellDockerConfig(image=self.shell_docker_image,
+                                 uid=self.shell_docker_uid or _default_uid(),
+                                 gid=self.shell_docker_gid or _default_gid(),
+                                 hidden_files=tuple(raw.strip() for raw in self.shell_docker_hidden_files
+                                                    if raw.strip()),
+                                 workspace_root=str(Path(self.workspace_root).expanduser().resolve()),
+                                 state_dir=self._resolved_state_dir(),
+                                 secret_files=self._resolved_secret_files())
+
+    def _resolved_state_dir(self) -> str | None:
+        """This server's state directory as an absolute path, for the shell container to mask. With a
+        root directory that is `<root>/.openbot`; otherwise it is wherever a file database puts its
+        files (the default `./.openbot/openbot.db`). None when there is no local state to point at
+        (an external database and no root directory) — the container then masks only the
+        conventional `<workspace>/.openbot`."""
+        state = self.state_dir
+        if state is None and self.database_url.startswith("sqlite"):
+            database = make_url(self.database_url).database
+            if database and database != ":memory:":
+                state = Path(database).parent
+        if state is None:
+            return None
+        return str(Path(state).expanduser().resolve())
+
+    def _resolved_secret_files(self) -> tuple[str, ...]:
+        """The key files this server reads its own key from, as absolute paths. Both default to a
+        relative `./…`, i.e. relative to the server's working directory — which is *also* where the
+        default database's state directory lands, but the key file itself sits beside that directory,
+        not inside it. Resolved here so the container can mask it wherever the mount happens to be."""
+        candidates = (self.secret_key_file, self.mcp_token_key_file)
+        resolved: list[str] = []
+        for raw in candidates:
+            if not str(raw or ""):
+                continue
+            path = Path(raw).expanduser()
+            try:
+                path = path.resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if str(path) not in resolved:
+                resolved.append(str(path))
+        return tuple(resolved)
+
+    @field_validator("shell_docker", mode="before")
+    @classmethod
+    def _empty_shell_docker_means_off(cls, v):
+        if v == "":
+            return False
+        if isinstance(v, str) and v.strip().lower() in ("0", "false", "no", "off"):
+            return False
+        return v
+
+    @field_validator("shell_docker_image", mode="before")
+    @classmethod
+    def _empty_shell_docker_image_means_default(cls, v):
+        return cls.model_fields["shell_docker_image"].default if v == "" else v
+
+    @field_validator("shell_docker_uid", "shell_docker_gid", mode="before")
+    @classmethod
+    def _empty_shell_docker_id_means_default(cls, v):
+        return None if v == "" else v
+
+    @field_validator("shell_docker_hidden_files", mode="before")
+    @classmethod
+    def _split_shell_docker_hidden_files(cls, v):
+        if isinstance(v, str):
+            return [p.strip() for p in v.split(",") if p.strip()]
+        return v
 
     @model_validator(mode="after")
     def _local_public_url_follows_listen_port(self):

@@ -27,7 +27,7 @@ merging. You are `@you`, the human operator.
 | 4 | [Memory and the scratchpad](memory-and-scratchpad.md) | What a bot remembers across threads, and the notepad it keeps for itself. |
 | 5 | [Scheduled messages](scheduling.md) | Have a message delivered later, by the UI, by an API call, or by a bot. |
 | 6 | [Approvals and questions](approvals.md) | Answer a bot that is waiting for you, and approve or reject a tool call. |
-| 7 | [The shell sandbox](shell-sandbox.md) | What confines `run_shell` and `patch_file`, and what still is not confined. |
+| 7 | [The shell sandbox](shell-sandbox.md) | The opt-in container mode for `run_shell`, what it does not cover, and why `patch_file` still runs on the host. |
 | 8 | [Inspecting bot work](observing-work.md) | See what a bot did, what it cost, and why a thread is not moving. |
 
 ## Where the rest lives

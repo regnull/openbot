@@ -66,11 +66,16 @@ Two toggles sit next to the model:
   raises cost, and its fees are **not** included in the run cost OpenBot reports.
 
 > [!WARNING]
-> `run_shell` and `patch_file` run in a per-thread **container** (the shell sandbox), so a
-> command does not get the server's files, its environment or your provider keys by default,
-> and it has no network unless the thread is granted one. It is not a full confinement: the
-> kernel is shared, the thread's working directory is a shared mount, and the file tools, MCP
-> servers and CLI bots still run as the server. Grant `run_shell` only to bots you trust with
+> `run_shell` runs whatever command a bot asks for. **By default it runs on the host as the
+> server user**, with the server's privileges: the whole filesystem, the server environment and
+> your provider API keys — unless `SHELL_USER` is set, which runs it as that user with a minimal
+> environment (this is what `compose.yaml` does). The alternative is an **opt-in container mode**
+> (`OPENBOT_SHELL_DOCKER=1`, environment only): each command then runs in a per-thread
+> **container** with its own filesystem and process tree, only a minimal environment, and no
+> network at all (`--network none`; nothing in this version can open it — see
+> [the shell sandbox](shell-sandbox.md#network)). Either way it is not a full confinement: the kernel
+> is shared, the thread's working directory is a shared mount, and the file tools, `patch_file`,
+> MCP servers and CLI bots still run as the server. Grant `run_shell` only to bots you trust with
 > the workspace, and read [The shell sandbox](shell-sandbox.md) and
 > [Trust model / security](../../README.md#trust-model--security) before you do.
 

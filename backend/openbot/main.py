@@ -96,6 +96,12 @@ async def build_services(settings: Settings) -> Services:
     services.small_model_factory = lambda actor: small_chat_model(actor.bot, settings)
     services.reflector = MemoryReflector(services, settings.memory_reflection_delay)
     services.runner = Runner(services)
+    # OPENBOT_SHELL_DOCKER: one container per thread for run_shell. Nothing is started here; the
+    # first command creates its thread's container, and start_background reclaims orphans.
+    shell_docker = settings.shell_docker_config
+    if shell_docker is not None:
+        from openbot.tools.builtin.shell_container import ShellContainerManager
+        services.shell_containers = ShellContainerManager(shell_docker)
     services.http_client = httpx.AsyncClient(timeout=15)
     services.model_catalog = ModelCatalog(services.session_factory, services.http_client)
     services.actors = ActorSystem(services, settings.max_concurrent_runs)
@@ -112,11 +118,12 @@ def _log_startup(settings: Settings, services: Services) -> None:
     thing to check when a bot reports files that "do not exist"."""
     dotenv = find_dotenv(usecwd=True)
     log.info("startup: cwd=%s dotenv=%s workspace_root=%s (WORKSPACE_ROOT=%s) tools_dir=%s database_url=%s "
-             "bot_model=%s frontend_dist=%s log_file=%s log_level=%s tools=%d",
+             "bot_model=%s frontend_dist=%s log_file=%s log_level=%s tools=%d shell_docker=%s",
              os.getcwd(), dotenv or "<none>", Path(settings.workspace_root).resolve(), settings.workspace_root,
              Path(settings.tools_dir).resolve(), settings.database_url, settings.bot_model or settings.openrouter_model or "<default>",
              settings.frontend_dist, Path(settings.log_file).resolve(), settings.log_level,
-             len(services.registry.specs()) if services.registry is not None else 0)
+             len(services.registry.specs()) if services.registry is not None else 0,
+             settings.shell_docker_image if services.shell_containers is not None else "off")
 
 
 async def close_services(services: Services) -> None:
@@ -144,6 +151,11 @@ async def start_background(services: Services) -> None:
         # Before the actors: a run that starts during boot should find the MCP tools already registered.
         await services.mcp.start()
     await activity.prune(services, services.settings.activity_log_retention_days)
+    if services.shell_containers is not None:
+        # Adopt this server's containers for threads that still exist and remove the rest, before any
+        # run can start a second one for the same thread.
+        from openbot.tools.builtin.shell_container import reclaim
+        await reclaim(services)
     if services.actors is not None:
         await services.actors.start()
     if services.scheduler is not None:
