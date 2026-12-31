@@ -423,20 +423,34 @@ a restart are adopted if their thread still exists and removed otherwise.
 
 - **The filesystem.** Only the thread's working directory is mounted, at `/workspace`, which is also
   the command's working directory. There is no chroot, but nothing else from the host is there: not
-  the server's home, not the database, not `secret.key`. The backend's own `/proc` is in another pid
+  the server's home, not the database, and the server's `secret.key` is masked where it resolves inside
+  the mount (see below). The backend's own `/proc` is in another pid
   namespace, so its environment is not readable either.
 - **The environment.** The command gets the image's own environment plus a small allowlist (`PATH`,
   `HOME`, `USER`, `LOGNAME`, `LANG`). The server's environment — provider keys, `SECRET_KEY`,
   `OPENBOT_API_KEY` — is never forwarded. Use an image that does not bake secrets into `ENV`.
-- **The database and `secret.key`, wherever they are.** A thread's working directory may be any
+- **The database and the server's own key files, wherever they land in the mount.** A thread's
+  working directory may be any
   absolute or `~/` path, so the server's state directory is *not* assumed to be `<workspace>/.openbot`:
   the state directory's resolved position is masked wherever it lands inside the mount, and the
   conventional `<workspace>/.openbot` (another instance rooted here) is masked too. Both are replaced
-  by an empty tmpfs — the real directory and the real files on the host are untouched.
+  by an empty tmpfs — the real directory and the real files on the host are untouched, and a state
+  directory that does not exist yet is created empty by the mask (Docker's own behaviour for a tmpfs
+  target) so that a database or `secret.key` written later cannot appear inside the running container.
+  The server's own key files are masked the same way: `SECRET_KEY_FILE` (default `./secret.key`) and
+  the legacy `MCP_TOKEN_KEY_FILE` are resolved and masked wherever they land inside the mount, because
+  they sit *beside* the state directory rather than inside it. A key file is only masked when it
+  already exists — masking an absent path makes Docker create a mode-000 file on the host, which would
+  break the server's own key generation — so a `secret.key` that does not exist yet is not masked, and
+  an absent one is empty anyway. What is masked is each *configured* path and each configured hidden
+  name, not every file that happens to share a name somewhere under the mount: a copy of `secret.key`
+  an operator left in some other subdirectory (say `<mount>/secrets/secret.key`) is **not** masked.
   `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` masks named files inside the workspace as well, by mounting
   `/dev/null` over them; an absolute path, or a name relative to the thread's workspace (the
-  documented default) or to `WORKSPACE_ROOT`. A mount that *is* the server's state directory,
-  or a mask that would have to cover the whole mount, is **refused** rather than started.
+  documented default), to `WORKSPACE_ROOT`, or to the server's own working directory where the server
+  reads `.env` from. Paths outside the mount are unreachable and need no mask. A mount that *is* the
+  server's state directory, or a mask that would have to cover the whole mount, is **refused** rather
+  than started.
 - **The server's home.** A mount that is the home directory, or contains it (`working_directory="~"`
   is a supported value), is **refused**: the whole home — dotfiles, `~/.ssh` — would otherwise be in
   the command's reach, and no mask can cover it.
@@ -468,7 +482,9 @@ Still shared or unaddressed:
   host control and is **not** supported here.
 - **Resources.** No CPU/memory/pid limits or idle reaping yet — that is issue #451.
 - **The file tools, `patch_file` and MCP servers.** They still run in the backend process with the
-  backend's access. Only `run_shell` commands are containerised.
+  backend's access. Only `run_shell` commands are containerised; containerising `patch_file`
+  (design note section 7) is a follow-up
+  ([#456](https://github.com/regnull/openbot/issues/456)), not yet shipped.
 - **The workspace itself.** Host and container share the mount, so a command can change files the
   file tools (and other threads on the same workspace) see.
 - **Network policy beyond "none".** There is no allowlist or proxy; enabling any network is a
@@ -732,7 +748,7 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `OPENBOT_SHELL_DOCKER` | `false` | Run `run_shell` commands in a per-thread Docker container instead of on the host. Environment only — the settings API cannot change it. See [Running shell commands in a container](#running-shell-commands-in-a-container). |
 | `OPENBOT_SHELL_DOCKER_IMAGE` | `python:3.14-bookworm` | Image for those containers; needs `bash` and `setsid`. |
 | `OPENBOT_SHELL_DOCKER_UID`, `OPENBOT_SHELL_DOCKER_GID` | the server's | User/group the container runs the command as, so files it writes into the shared workspace keep the operator's ownership. |
-| `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` | `secret.key,mcp_token.key,.env` | Comma-separated workspace files to mask inside the container (mounted from `/dev/null`). The workspace's `.openbot` state directory is always masked. |
+| `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` | `secret.key,mcp_token.key,.env` | Comma-separated workspace files to mask inside the container (mounted from `/dev/null`; an existing path only). The server's state directory and its own key files (`SECRET_KEY_FILE`, `MCP_TOKEN_KEY_FILE`) are masked automatically when they land inside the mount. |
 | `TOOLS_DIR` | `./tools` | Directory of plugin tool modules, loaded at startup. |
 | `CLAUDE_CODE_PATH` | *(unset)* | The `claude` executable for bots on the `claude-code` provider. Unset: looked up on `PATH` and in its usual install locations. |
 | `HERMES_PATH` | *(unset)* | The `hermes` executable for bots on the `hermes` provider. Unset: looked up on `PATH` and in its usual install locations. |

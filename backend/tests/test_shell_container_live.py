@@ -208,6 +208,57 @@ async def test_a_named_hidden_file_in_the_workspace_is_empty(thread):
     assert (root / "secret.key").read_text() == "SECRET", "the real file on the host was changed"
 
 
+async def test_the_servers_own_key_file_beside_the_state_dir_is_hidden(thread, monkeypatch):
+    """The reviewer's repro against a real container, in the default layout: the state directory is
+    masked, but `secret.key` defaults to `<cwd>/secret.key` — beside it — and a mount that contains
+    the server's working directory would otherwise expose it. Driven through `Settings`, so the
+    config wiring is exercised, not a hand-fed dataclass."""
+    manager, thread_id, root = thread
+    server = root / "app"
+    server.mkdir()
+    (server / ".openbot").mkdir()
+    (server / "secret.key").write_text("PROD-SECRET-KEY")
+    monkeypatch.chdir(server)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    # Cleared on purpose: the default hidden names would cover `secret.key` anyway, so the server's
+    # own key would appear protected by the *operator's* list rather than by the server itself.
+    # Clearing it proves the key is masked because it is the server's, not because it is named.
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")
+    from openbot.config import Settings
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.hidden_files == ()
+    manager.config = config
+    await manager.remove(thread_id)
+    result = await run(thread, "cat /workspace/app/secret.key 2>&1; echo ---; ls -a /workspace/app")
+    assert "PROD-SECRET-KEY" not in text(result), "the server's own key file was readable"
+    assert (server / "secret.key").read_text() == "PROD-SECRET-KEY", "the host key file was changed"
+    # Masking is a mount over the file, not a deletion: the mask exists for the command, and the
+    # server's own read of the key still sees the real value.
+    from openbot.runtime.secrets import resolve_secret_key
+    assert resolve_secret_key(Settings(_env_file=None)) == "PROD-SECRET-KEY"
+
+
+async def test_the_relative_default_env_is_hidden_from_the_servers_working_directory(thread, monkeypatch):
+    """The other half of the reviewer's repro: the server reads `./.env` relative to its own working
+    directory. When the thread's mount contains that directory, the relative default must be resolved
+    there too, or `.env` exposes the provider keys. Default hidden names, as shipped."""
+    manager, thread_id, root = thread
+    server = root / "app"
+    server.mkdir()
+    (server / ".env").write_text("OPENAI_API_KEY=sk-live-in-the-env-file")
+    monkeypatch.chdir(server)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", raising=False)
+    from openbot.config import Settings
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and ".env" in [Path(p).name for p in config.hidden_files]
+    manager.config = config
+    await manager.remove(thread_id)
+    result = await run(thread, "cat /workspace/app/.env 2>&1 || true")
+    assert "sk-live-in-the-env-file" not in text(result), "the server's .env was readable"
+    assert (server / ".env").read_text() == "OPENAI_API_KEY=sk-live-in-the-env-file", "the host .env changed"
+
+
 async def test_the_server_home_is_not_mounted(thread):
     home = Path.home()
     result = await run(thread, f"test -e {home} && echo HOME-VISIBLE")

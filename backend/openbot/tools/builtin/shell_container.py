@@ -150,17 +150,27 @@ class ContainerMasks:
     unplaced: tuple[str, ...] = ()
 
 
-def _placements(raw: str, root: Path, config_root: Path | None) -> list[Path]:
+def _placements(raw: str, root: Path, config_root: Path | None,
+                server_dir: Path | None = None) -> list[Path]:
     """Every host path one configured mask could refer to. An absolute path is itself. A relative
-    name is tried under the mount first — "mask this name wherever the command can see it" — and then
-    under WORKSPACE_ROOT, which the docs say such a name is relative to. (Resolving against the
-    *server's working directory* instead is how a name used to point at a path the mount did not have
-    and then vanish without a word.)"""
+    name is tried under the mount first — "mask this name wherever the command can see it" — then
+    under `WORKSPACE_ROOT`, which the docs say such a name is relative to, and finally under the
+    server's own working directory, which is where the server *itself* reads the same name from
+    (`.env`, the default `secret.key`). (Resolving against the server's working directory *alone* is
+    how a name used to point at a path the mount did not have and then vanish without a word; as one
+    base among three it only ever hides more, since a path outside the mount is discarded anyway.)"""
     entry = Path(raw).expanduser()
     if entry.is_absolute():
         return [_resolve(entry)]
-    bases = [root] if config_root is None else [root, config_root]
-    return [_resolve(base / entry) for base in bases]
+    bases = [root, config_root, server_dir]
+    seen: list[Path] = []
+    for base in bases:
+        if base is None:
+            continue
+        candidate = _resolve(base / entry)
+        if candidate is not None and candidate not in seen:
+            seen.append(candidate)
+    return seen
 
 
 def _resolve(path: Path) -> Path | None:
@@ -233,6 +243,22 @@ def container_masks(config: ShellDockerConfig, workspace_root: Path) -> Containe
     if state is not None and state_in_container is not None:
         add(state, state_in_container, as_dir=True if not state.exists() else None)
 
+    # This server's own key files (`secret_key_file`, and the legacy `mcp_token_key_file`), wherever
+    # they resolve inside the mount. They are **not** inside the state directory: they default to
+    # `./secret.key` and `./mcp_token.key`, beside it. Only a path that already exists is masked —
+    # a mask at an absent path makes Docker *create* it on the host (a mode-000 file, and any missing
+    # parents), which would leave a stray file in the operator's directory and stop the server from
+    # ever generating its key there. An existing key file is masked as a file (via `/dev/null`), never
+    # as a directory mount, so the real key on the host is untouched and unreadable from inside.
+    for raw in config.secret_files:
+        secret = _resolve(Path(raw))
+        container_path = inside(secret)
+        if container_path is None or covered(container_path):
+            continue                    # outside the mount: unreachable; covered: already hidden
+        if not secret.exists():
+            continue                    # nothing there to hide (and a mask would create it)
+        add(secret, container_path)
+
     # The conventional state directory of a workspace that is also a root directory: masked only if
     # it is really there, so an unrelated workspace is not given a stray `.openbot` directory.
     conventional = root / STATE_DIR_NAME
@@ -242,8 +268,11 @@ def container_masks(config: ShellDockerConfig, workspace_root: Path) -> Containe
         add(conventional, conventional_in_container)
 
     config_root = _resolve(Path(config.workspace_root)) if config.workspace_root else None
+    # The server reads relative paths (`.env`, the default `secret.key`) from its own working
+    # directory, so a relative hidden name means that path too when the mount contains it.
+    server_dir = _resolve(Path.cwd())
     for raw in config.hidden_files:
-        placements = _placements(raw, root, config_root)
+        placements = _placements(raw, root, config_root, server_dir)
         if not any(place is not None for place in placements):
             unplaced.append(raw)
             continue

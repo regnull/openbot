@@ -109,15 +109,21 @@ several things stay outside it:
   `run_shell` commands move into the container. `read_file`, `write_file`, `search_code`,
   `patch_file` and friends are in-process; MCP servers and CLI-backed bots are separate processes
   that belong to the backend, with the backend's rights. (Containerising `patch_file` is a named
-  follow-up, not yet shipped.) See
+  follow-up ([#456](https://github.com/regnull/openbot/issues/456)), not yet shipped.) See
   [Tools and plugins](../../README.md#tools-and-plugins) and
   [MCP servers](../../README.md#mcp-servers).
 - **The workspace mount is shared.** A command can write anything you can in the thread's
   working directory (that is the point), and it can leave a symlink that a file tool later
   follows.
-- **The database and `secret.key` are hidden by masks, not by the mount.** The state directory
-  is masked (tmpfs) wherever it resolves inside the mount, and `OPENBOT_SHELL_DOCKER_HIDDEN_FILES`
-  masks named files with `/dev/null`. A mount that would expose the whole home, or that *is* the
+- **The database and the server's key files are hidden by masks, not by the mount.** The state
+  directory is masked (tmpfs) wherever it resolves inside the mount; the server's own key files
+  (`SECRET_KEY_FILE`, and the legacy `MCP_TOKEN_KEY_FILE`) are masked the same way wherever they land
+  inside it, since they sit beside the state directory rather than inside it, and
+  `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` masks named files with `/dev/null` (an absolute path, or a name
+  under the thread's workspace, `WORKSPACE_ROOT`, or the server's own working directory). A key file or
+  named file is masked only if it already exists (a mask at an absent path would make Docker create it
+  on the host). Only those *configured* paths are hidden — a same-named copy elsewhere under the mount
+  is not. A mount that would expose the whole home, or that *is* the
   state directory, is refused instead. So the confinement covers the paths the mode reaches — it
   is not a filesystem jail for the whole host.
 - **Resource use is not bounded here.** A runaway command is not capped on CPU, memory, disk

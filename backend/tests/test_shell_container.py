@@ -122,7 +122,8 @@ def test_shell_docker_hidden_files_default_and_csv(monkeypatch):
 
 def test_shell_docker_is_not_runtime_editable():
     # The settings API can only set keys in TUNABLES, so leaving it out is what stops a bot from
-    # switching the sandbox off with a PATCH /settings call.
+    # switching the sandbox off with a PATCH /settings call. (The line above only rules out a
+    # name that *starts with* `shell_docker`; this one is the real guard, so it must stay.)
     from openbot.runtime.app_settings import TUNABLES
     assert not [k for k in TUNABLES if k.startswith("shell_docker")]
     assert "shell_docker" not in TUNABLES
@@ -288,6 +289,120 @@ def test_the_reviewers_repro_is_masked_end_to_end_through_the_real_config(tmp_pa
     masked = {plan.argv[i + 1] for i, a in enumerate(plan.argv)
               if a == "-v" and plan.argv[i + 1].startswith("/dev/null:")}
     assert {f"/dev/null:{sc.WORKSPACE}/secret.key"} <= masked
+
+
+def test_a_mount_that_is_the_state_directory_is_refused(tmp_path):
+    # If the thread's own working directory *is* the state directory, masking it wholesale would
+    # leave nothing to run the command in, and masking part of it would leak the rest. Fail closed.
+    root = tmp_path / "workspace"
+    root.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(root))
+    with pytest.raises(sc.ShellContainerError, match="state directory"):
+        sc.plan_container(config, "t-1", root)
+
+
+def test_an_absent_hidden_file_is_not_masked_and_not_created(tmp_path):
+    # A mask at an absent path makes Docker *create* it on the host (a mode-000 file, parents and
+    # all), leaving a stray file in the operator's workspace. Nothing there means nothing to hide.
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ("absent.key",)), "t-1", ws)
+    assert plan.masks == sc.ContainerMasks((), (), ())
+    assert not (ws / "absent.key").exists(), "building the plan created the file on the host"
+
+
+def test_the_servers_own_key_file_is_masked_where_it_lands_in_the_mount(tmp_path, monkeypatch):
+    """The reviewer's repro, in the *default* layout: no root directory, so the state directory is
+    `<cwd>/.openbot` (derived from the default database URL) while `secret_key_file` defaults to
+    `<cwd>/secret.key` — beside it, not inside it. A thread whose working directory is `<cwd>` then
+    has the key inside the mount, where the state-directory tmpfs does not cover it.
+
+    `hidden_files` is cleared here on purpose: the default hidden names would cover `secret.key`
+    anyway, which hid the defect. The server's own key must be masked as a property of the *server*,
+    not of how the operator configured a workspace-mask list — otherwise customising (or clearing)
+    `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` silently exposes it. Driven through `Settings`, so the
+    `shell_docker_config` wiring is covered too, not just a hand-fed dataclass."""
+    server = tmp_path / "myproject"
+    server.mkdir()
+    (server / ".openbot").mkdir()
+    (server / "secret.key").write_text("PROD-SECRET-KEY")
+    monkeypatch.chdir(server)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.hidden_files == ()
+    plan = sc.plan_container(config, "t-1", server)
+    assert f"{sc.WORKSPACE}/secret.key" in plan.masks.files, \
+        "the server's own key file was not masked beside the state directory"
+    assert plan.masks.tmpfs == (f"{sc.WORKSPACE}/.openbot",)
+
+
+def test_an_absent_secret_key_file_is_not_masked(tmp_path):
+    # Same rule as any other mask: masking a path that does not exist would make Docker create it on
+    # the host, which would also stop the server from ever generating its key there.
+    server = tmp_path / "myproject"
+    server.mkdir()
+    config = ShellDockerConfig("img:1", "1000", "1000", (),
+                               secret_files=(str(server / "secret.key"),))
+    plan = sc.plan_container(config, "t-1", server)
+    assert plan.masks == sc.ContainerMasks((), (), ())
+    assert not (server / "secret.key").exists(), "building the plan created the key on the host"
+
+
+def test_an_absolute_secret_key_file_nested_in_the_mount_is_masked(tmp_path, monkeypatch):
+    """The reviewer's exact blocker-1 shape: `SECRET_KEY_FILE` set to an *absolute* path one level
+    down inside the mount (`<mount>/keys/fernet.key`), which no relative hidden name can reach. The
+    key is the server's own, resolved by the server, so it must be masked regardless of what
+    `hidden_files` happens to list."""
+    mount = tmp_path / "mount"
+    proj = mount / "myproject"
+    (proj / "keys").mkdir(parents=True)
+    (proj / ".openbot").mkdir()
+    key = proj / "keys" / "fernet.key"
+    key.write_text("PROD-FERNET-KEY")
+    monkeypatch.chdir(proj)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")   # nothing else may account for it
+    monkeypatch.setenv("SECRET_KEY_FILE", str(key))
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert str(key.resolve()) in [str(Path(p).resolve()) for p in config.secret_files], \
+        "the absolute SECRET_KEY_FILE was not resolved into secret_files"
+    plan = sc.plan_container(config, "t-1", mount)
+    assert f"{sc.WORKSPACE}/myproject/keys/fernet.key" in plan.masks.files, \
+        "a nested absolute key file was readable inside the container"
+    assert f"/dev/null:{sc.WORKSPACE}/myproject/keys/fernet.key" in plan.argv, "no file mask was planned"
+
+
+def test_a_secret_file_already_hidden_by_the_state_dir_is_not_masked_twice(tmp_path):
+    # With a root directory the key lives *inside* the state directory, which the tmpfs already
+    # replaces wholesale; a second file mount there would be redundant (and is not emitted).
+    root = tmp_path / "workspace"
+    state = root / ".openbot"
+    state.mkdir(parents=True)
+    key = state / "secret.key"
+    key.write_text("K")
+    config = ShellDockerConfig("img:1", "1000", "1000", (), state_dir=str(state),
+                               secret_files=(str(key),))
+    plan = sc.plan_container(config, "t-1", root)
+    assert plan.masks.tmpfs == (f"{sc.WORKSPACE}/.openbot",)
+    assert plan.masks.files == ()
+
+
+def test_a_relative_hidden_name_is_resolved_against_the_servers_working_directory(tmp_path, monkeypatch):
+    # The reviewer's `~/src` mount over a backend in `~/src/myproject`: the server reads `.env` from
+    # its own working directory, which is *inside* the mount, so the relative default must be looked
+    # for there too — resolving only against the mount root and WORKSPACE_ROOT missed it.
+    app = tmp_path / "src" / "myproject"
+    app.mkdir(parents=True)
+    (app / ".env").write_text("OPENAI_API_KEY=sk-live")
+    monkeypatch.chdir(app)
+    mount = tmp_path / "src"
+    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", (".env",)), "t-1", mount)
+    assert f"{sc.WORKSPACE}/myproject/.env" in plan.masks.files, \
+        "a relative hidden name was not resolved against the server's working directory"
+    assert f"/dev/null:{sc.WORKSPACE}/myproject/.env" in plan.argv, "no file mask was planned"
+    assert plan.masks.unplaced == ()
 
 
 def test_readiness_checks_for_bash_and_setsid(tmp_path):

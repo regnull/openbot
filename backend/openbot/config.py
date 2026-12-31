@@ -33,6 +33,14 @@ class ShellDockerConfig:
     # `<workspace>/.openbot`, because the mount is the thread's directory and `OPENBOT_ROOT_DIRECTORY`
     # may put the state anywhere. None when there is no local state to locate.
     state_dir: str | None = None
+    # The encryption key files this server itself reads its key from (`secret_key_file`, and the older
+    # `mcp_token_key_file`), resolved to absolute paths. They default to `./secret.key` and
+    # `./mcp_token.key` — i.e. *beside* the state directory, not inside it — so the state-directory
+    # mask does not cover them, and the relative names in `hidden_files` only reach the workspace the
+    # command sees. Masking the resolved path wherever it lands inside the mount is what keeps the
+    # server's own key out of a container. Absent paths are still listed; `container_masks` masks only
+    # the ones that exist (masking an absent path makes Docker create it on the host).
+    secret_files: tuple[str, ...] = ()
 
 
 def _default_uid() -> str:
@@ -206,7 +214,8 @@ class Settings(BaseSettings):
                                  hidden_files=tuple(raw.strip() for raw in self.shell_docker_hidden_files
                                                     if raw.strip()),
                                  workspace_root=str(Path(self.workspace_root).expanduser().resolve()),
-                                 state_dir=self._resolved_state_dir())
+                                 state_dir=self._resolved_state_dir(),
+                                 secret_files=self._resolved_secret_files())
 
     def _resolved_state_dir(self) -> str | None:
         """This server's state directory as an absolute path, for the shell container to mask. With a
@@ -222,6 +231,25 @@ class Settings(BaseSettings):
         if state is None:
             return None
         return str(Path(state).expanduser().resolve())
+
+    def _resolved_secret_files(self) -> tuple[str, ...]:
+        """The key files this server reads its own key from, as absolute paths. Both default to a
+        relative `./…`, i.e. relative to the server's working directory — which is *also* where the
+        default database's state directory lands, but the key file itself sits beside that directory,
+        not inside it. Resolved here so the container can mask it wherever the mount happens to be."""
+        candidates = (self.secret_key_file, self.mcp_token_key_file)
+        resolved: list[str] = []
+        for raw in candidates:
+            if not str(raw or ""):
+                continue
+            path = Path(raw).expanduser()
+            try:
+                path = path.resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if str(path) not in resolved:
+                resolved.append(str(path))
+        return tuple(resolved)
 
     @field_validator("shell_docker", mode="before")
     @classmethod
