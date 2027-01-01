@@ -43,6 +43,20 @@ server writes its key file *lazily*, on the first secret it stores. So the masks
 before **every** command and the container is remade when they have moved on (its own record of what
 it hides is the `MASK_LABEL` label, read back at startup by `reclaim`); a command therefore never
 runs in a container that hides less than the plan for that command asks for.
+
+`docker run` is also where the container's **resource limits** (#451) are fixed — CPU, memory and
+process count — together with the user its commands run as and the Linux capabilities it is allowed.
+They are part of the recorded plan for the same reason the network is: a container's cgroup limits are
+as immutable as its mounts, so changing one has to remake the container rather than leave a command
+running under limits the operator has since moved. The limits are always on (the defaults are shipped
+in `openbot.config`) and hitting one is reported to the bot as its own kind of failure — a limit hit,
+with the limit named — so a command killed for exceeding a ceiling is not mistaken for one that
+crashed or was killed by a person (`ShellResult.limit`, `_limit_note`).
+
+Two more pieces of the container's life (#451) live in this module: it is removed **when its thread
+has been idle too long** (`ShellContainerManager.sweep`, driven by the sweeper `start_sweeper`
+installs on the app's lifespan), and the startup sweep is scoped to **this server's own** containers
+(`OWNER_LABEL`), so two OpenBot servers sharing a Docker daemon never reap each other's work.
 """
 from __future__ import annotations
 
@@ -84,6 +98,26 @@ WORKSPACE = "/workspace"
 STATE_DIR_NAME = ".openbot"
 STATE_DIR_IN_CONTAINER = f"{WORKSPACE}/{STATE_DIR_NAME}"
 HOME_IN_CONTAINER = "/tmp"
+# Which server a container belongs to (#451, criterion 3). On a shared daemon a startup sweep must
+# tell its own containers from another OpenBot server's, or the busy server reaps the quiet one's
+# work. The value is `Settings.shell_docker_owner`: a digest of the state directory and database that
+# identify the server. A container with no owner label, or one this server's label does not match, is
+# **left alone** — an unreadable record is a container nothing can vouch for, and removing something
+# that might be another server's is the failure this label exists to prevent.
+OWNER_LABEL = "openbot.shell.owner"
+# The limits the container's cgroup carries (#451). Written into the container as `docker run`
+# arguments and, separately, read from inside it at this cgroup v2 path — which is how a command that
+# was stopped by a limit says *which* limit stopped it rather than only that it died. See `_limit_note`.
+# Not a configurable path: the layout is the kernel's, and a container without the file simply gets no
+# note. (The pids counter at `/sys/fs/cgroup/pids.events` is deliberately *not* read: a container at
+# its process limit cannot fork `cat` to read it, so it is unreadable exactly when it would be useful.)
+MEMORY_EVENTS = "/sys/fs/cgroup/memory.events"
+# The idle sweeper's cadence (#451, criterion 2): how often `sweep` runs, and the floor on how long a
+# container can be kept past its timeout. A sweep is a dict iteration over the live threads plus a
+# `docker rm` per idle one — no daemon traffic when nothing is due — so the interval only trades a
+# little latency in reaping against needless wakeups. Small enough that "900s idle" reaps at ~900s and
+# not at 1800s.
+SWEEP_INTERVAL = 60.0
 # The name the egress proxy answers to on the egress network. A fixed alias is enough because the proxy
 # is per *network*, not per thread. Every egress-mode thread's container is on that network as well, so
 # the alias is what distinguishes the proxy's address from a sibling thread's.
@@ -130,6 +164,12 @@ class ShellResult:
     # it (#450): what the egress proxy refused while the command ran. Kept separate from stderr so the
     # caller can report it as the sandbox's explanation without pretending the command printed it.
     blocked: bytes = b""
+    # A note appended to the result when a resource *limit* rather than the command stopped it
+    # (#451, criterion 5): which limit, and what to do about it. Also separate from stderr, and for
+    # the same reason — a command killed by the kernel's OOM killer never gets to print anything, so a
+    # bot comparing `exit code: 137` with an empty stderr has nothing to go on. Empty when no limit
+    # was hit, so a genuine `kill -9` (also 137) is not made to look like one.
+    limit: bytes = b""
 
 
 async def _docker(*args: str, timeout: float = CONTROL_TIMEOUT, input: bytes | None = None) -> _Done:
@@ -166,6 +206,85 @@ def _env_args() -> list[str]:
             "-e", "LANG=C.UTF-8", "-e", f"PATH={CONTAINER_PATH}"]
 
 
+def _isolation_args(config: ShellDockerConfig) -> list[str]:
+    """The `docker run` arguments that take a container's privileges away (#451, criterion 6).
+
+    Three things, and each one is a different axis:
+
+    * **`--user <uid>:<gid>`** — what the container's *own* processes are, not just what a command
+      runs as. `docker exec --user` (see `run`) already ran each command as the host uid, which is
+      what aligns file ownership with the bind mount; without a `--user` at creation the container's
+      PID 1 was still root. That only mattered in theory — nothing untrusted runs as PID 1 — but a
+      root process in the container can still write the container's filesystem, escalate through a
+      setuid binary, and, with a capability it does not need, reach outside the container's namespaces.
+      The `--init` reaper makes the same point from the other side: it must run as the sandbox user,
+      not as root, or "nothing runs as root" is false from the first second of the container's life.
+
+      This is the *same* uid the commands run as, deliberately: the mount keeps host ownership, so a
+      container that ran as one uid and wrote as another would leave files its own commands could not
+      read. The operator's uid (or `OPENBOT_SHELL_DOCKER_UID`) is the one uid that is right for both.
+
+    * **`--cap-drop ALL`**, then exactly the capabilities back that a shell needs and nothing more.
+      The default Docker capability set is a *host* set (`CHOWN`, `DAC_OVERRIDE`, `SETUID`,
+      `SETGID`, `NET_RAW`, `SYS_CHROOT`, ...) granted for the convenience of images that expect to be
+      root. A sandbox running as an unprivileged user should hold none of them: `DAC_OVERRIDE` would
+      let it read a file the mask made unreadable for the container user, `CHOWN` would let it rewrite
+      the mounted workspace's ownership, `SETUID` would let it become another user inside the
+      container, and `NET_RAW` would let it emit raw packets past the egress policy. The four added
+      back are the ones an ordinary shell trips over: `CHOWN`/`FOWNER` for `git`/`pip`/`uv` creating
+      and re-owning files, and `SETUID`/`SETGID` for tools that drop privileges to themselves (`su`
+      inside a test, `sudo -u`). `DAC_OVERRIDE` is deliberately **not** among them.
+
+    * **`--security-opt no-new-privileges`** — a setuid or setcap binary inside the container cannot
+      gain anything the container user does not already have, so the capabilities above cannot be
+      recovered by a binary that carries its own. This is the `--no-new-privs` that
+      `shell.py` passes to `setpriv` on the host path, carried into the container.
+
+    What this deliberately does *not* do is change the user the *server* runs as, or the `--user` of
+    `docker exec`: both are the operator's uid, which is what makes the bind mount work (design note
+    section 3). "Non-root" here means "the unprivileged user that owns the workspace", and it is the
+    container's own user level, not a second, different account.
+    """
+    return ["--user", f"{config.uid}:{config.gid}",
+            "--cap-drop", "ALL",
+            "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "SETUID", "--cap-add", "SETGID",
+            "--security-opt", "no-new-privileges"]
+
+
+def _limit_args(config: ShellDockerConfig) -> list[str]:
+    """The `docker run` arguments that bound what the container can consume (#451, criteria 4 and 5).
+
+    All three are always passed. `--cpus` bounds CPU time the container's commands may use between
+    them, `--memory` bounds the cgroup's memory (which is what a runaway build or a leaked buffer
+    hits, and the kernel's OOM killer then stops the process that asked for the last page), and
+    `--pids-limit` bounds processes and threads — the cheap denial of service a `while :; do ... &`
+    or a fork bomb is, which neither of the other two stops promptly. The defaults are in
+    `openbot.config` and are wide enough for this repository's own test suite (see the README).
+
+    Why limits are *always* set rather than left to the operator: an unbounded container on a machine
+    the operator shares with their own work is the failure this criterion exists to remove, and a
+    default of "no limit" is one nobody revisits. The values are part of the plan's digest, so
+    changing one replaces the container instead of applying to some commands and not others.
+    """
+    return ["--cpus", f"{config.cpus:g}", "--memory", config.memory,
+            "--pids-limit", str(config.pids_limit)]
+
+
+def _pool(config: ShellDockerConfig) -> list[str]:
+    """What the container records about how it was built beyond its mounts: the limits, the user and
+    the capabilities.
+
+    Folded into the same digest as the masks and the network (`plan_signature`) rather than carried as
+    a second, parallel record, because `docker run` fixes all of them for the container's whole life.
+    A container made when the limits were 2 cpus must not silently keep serving after the operator
+    raised them to 8: the plan changed, so the container is remade — the same mechanism that already
+    handles a changed allowlist or a key file that has appeared.
+    """
+    return [f"cpus={config.cpus:g}", f"memory={config.memory}", f"pids={config.pids_limit}",
+            f"user={config.uid}:{config.gid}", "caps=ALL+CHOWN,FOWNER,SETUID,SETGID",
+            "nnp=1"]
+
+
 def _proxy_env(config: ShellDockerConfig) -> list[str]:
     """The variables that point the command's tools at the egress proxy (#450), in the cases each
     tool reads: `http_proxy`/`https_proxy` for curl, git and pip; the uppercase forms for the ones
@@ -195,6 +314,15 @@ def container_name(thread_id: str) -> str:
     return f"{NAME_PREFIX}{thread_id}"
 
 
+def _label_value(raw: str) -> str:
+    """A value safe to put in a `docker --label k=v`. A label is a single line, and an operator's
+    `OPENBOT_SHELL_DOCKER_UID`/state path could in principle carry a newline or a `=`, either of which
+    would truncate the label or split it into two. The owner is a hex digest in practice, so this is
+    the cheap belt: anything outside the printable, non-whitespace range is dropped rather than
+    escaped, and an empty result means "no value", which the sweep reads as "not mine"."""
+    return "".join(ch for ch in raw if ch.isalnum() or ch in "._-")
+
+
 def proxy_name(egress_network: str) -> str:
     """The proxy for one egress network: shared by every thread on it and across restarts, so its name
     is derived from the network's name rather than from a thread."""
@@ -218,7 +346,8 @@ class ContainerMasks:
 
 def mask_signature(masks: ContainerMasks, network: str = "none",
                    egress_network: str = "openbot-egress",
-                   allow_hosts: tuple[str, ...] = ()) -> str:
+                   allow_hosts: tuple[str, ...] = (),
+                   extra: list[str] = ()) -> str:
     """A short digest of a container's whole *plan* — what it hides **and** the network it is given —
     for the label a container carries and for the per-command check that it still matches. Sorted, so
     it depends on the *set* of masks and not on the order they happened to be computed in, and
@@ -229,11 +358,17 @@ def mask_signature(masks: ContainerMasks, network: str = "none",
     allowlist the proxy serves — has to remake the container. Folding it into the same digest means the
     one existing mechanism (record the digest, compare, replace) covers the network too, and a
     container made in one mode can never be reused in the other. The defaults describe a config with
-    the mode off, which is what a caller passing masks alone is asking about."""
+    the mode off, which is what a caller passing masks alone is asking about.
+
+    `extra` is everything else `docker run` fixes for the container's whole life — the resource
+    limits, the user and the capabilities (#451), supplied by `plan_signature` through `_pool`. It
+    rides in the same digest rather than a parallel one for the reason above: one record, one
+    comparison, one replacement rule, and no way for two records to disagree."""
     material = "\n".join([f"dir {p}" for p in sorted(masks.tmpfs)]
                          + [f"file {p}" for p in sorted(masks.files)]
                          + [f"net {network}",
-                            f"egress {egress_network} {','.join(sorted(allow_hosts))}"])
+                            f"egress {egress_network} {','.join(sorted(allow_hosts))}"]
+                         + list(extra))
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
@@ -241,7 +376,8 @@ def plan_signature(config: ShellDockerConfig, masks: ContainerMasks) -> str:
     """The digest of one container's plan, from the config that made it. The one call the manager, the
     label and the tests all use, so the plan a container records and the plan compared against it are
     always built the same way."""
-    return mask_signature(masks, config.network, config.egress_network, config.allow_hosts)
+    return mask_signature(masks, config.network, config.egress_network, config.allow_hosts,
+                          _pool(config))
 
 
 def proxy_signature(config: ShellDockerConfig) -> str:
@@ -467,10 +603,22 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
     argv = ["run", "-d", "--name", name,
             "--init",                       # a PID 1 that reaps what killed commands leave behind
             *_network_args(config),
+            # What the container is allowed to be (#451): its user, its capabilities. Before the
+            # labels so that every label sits next to the mounts it describes.
+            *_isolation_args(config),
             "--label", f"{CONTAINER_LABEL}=1", "--label", f"{THREAD_LABEL}={thread_id}",
             "--label", f"{IMAGE_LABEL}={config.image}",
             "--label", f"{MASK_LABEL}={signature}",
+            # Which server owns this container (#451, criterion 3). Recorded rather than inferred, so
+            # a second OpenBot server on the same daemon can tell its own containers from this one's
+            # and leave them alone. Passed even when the owner is unknown (""), because the *presence*
+            # of the label is what says "an OpenBot server made this": the sweep reads it back and
+            # removes nothing it cannot attribute, so an empty value is a container no sweep touches.
+            "--label", f"{OWNER_LABEL}={_label_value(config.owner)}",
             "-v", f"{root}:{WORKSPACE}", "-w", WORKSPACE,
+            # The cgroup ceilings (#451). Part of the create, because they cannot be changed on a
+            # running container; part of the digest above, so a changed limit remakes it.
+            *_limit_args(config),
             *_env_args()]
     for path in masks.tmpfs:
         # An empty filesystem over the state directory: anything the real one holds is gone from the
@@ -511,6 +659,92 @@ def _why(done: _Done) -> str:
     return lines[-1] if lines else f"docker exited {done.rc}"
 
 
+def _event_count(text: str, field_name: str) -> int | None:
+    """One counter out of a cgroup v2 `*.events` file, or None when the file has no such line.
+
+    The format is `key value` per line (`oom_kill 1`, `max 3`); cgroup v1 has no such file at all and
+    a kernel without one gives an empty reading, so every unusual shape — a missing file, a file with
+    other fields, a `docker exec` that failed — comes back as None ("cannot tell") rather than 0
+    ("nothing happened"). The distinction matters: 0 is the answer that means *not* a limit hit, so it
+    must never be assumed.
+    """
+    for line in text.splitlines():
+        name, _, value = line.strip().partition(" ")
+        if name == field_name:
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+async def _oom_kills(container_id: str) -> int | None:
+    """The container cgroup's OOM-kill counter, or None when it cannot be read.
+
+    Read from *inside* the container on purpose: the host may be macOS, where there is no `/sys` at all
+    and the kernel the cgroup belongs to lives in Docker's Linux VM, so nothing outside the container
+    can reach these files.
+    """
+    done = await _docker("exec", container_id, "cat", MEMORY_EVENTS)
+    if done.rc != 0:
+        return None
+    return _event_count(done.out, "oom_kill")
+
+
+# The wording a shell uses when a fork is refused because of `--pids-limit`. Measured on cgroup v2:
+# dash says `sh: 0: Cannot fork`, bash says `bash: fork: retry: Resource temporarily unavailable`, and
+# the runtime's own line is `clone3 exec: resource temporarily unavailable`. Matched case-insensitively;
+# each phrase is anchored on "fork" (or the shell's own `Cannot fork`) so an unrelated `EAGAIN` from a
+# network call is not read as a limit.
+_FORK_REFUSED = (b"cannot fork", b"fork: retry", b"fork: resource")
+
+
+async def _limit_note(container_id: str, exit_code: int, stderr: bytes) -> bytes:
+    """Whether a limit, rather than the command itself, is what stopped it (#451, criterion 5), and which.
+
+    Two limits are recognised, and the two are read in *different* ways because they leave different
+    kinds of evidence:
+
+    * **memory** — the container cgroup's `memory.events` counter `oom_kill`. This one *has* to come
+      from the cgroup: the kernel's OOM killer stops the process with `SIGKILL` exactly as `kill -9`
+      does, so both report 137, and the exit code alone cannot tell "ran out of memory" apart from
+      "was killed" (measured: a plain `kill -9` on a fresh container leaves `oom_kill` at 0 while a
+      command that exceeds `--memory` takes it to 1). So the question asked is "did this container's
+      cgroup record an OOM kill", not "was the exit code 137".
+
+    * **pids** — the `Cannot fork` / `Resource temporarily unavailable` line in the command's *stderr*,
+      deliberately **not** the cgroup's `pids.events` counter, which is the obvious-looking reading and
+      does not work: a container at its process limit cannot start `cat` to read the file either, so
+      the very act of asking fails with `rc=128` and the runtime's `clone3 exec: resource temporarily
+      unavailable` — the counter is unreadable precisely when it would say 1. The refused fork is
+      reported to the command as a failed fork instead, which is the evidence that does survive.
+
+    A CPU limit is in neither list, and that is not an omission: `--cpus` throttles a container past
+    its quota rather than failing anything, so there is no failure to explain. CPU time is still
+    bounded (that is the criterion), just by a mechanism that does not produce an event.
+
+    Returned as bytes so it rides beside `ShellResult.blocked`; empty means "no limit involved", which
+    covers the ordinary case of a command that simply failed.
+    """
+    if exit_code == 137 and await _oom_kills(container_id):
+        return (b"the shell sandbox's memory limit stopped this command: the container ran out of "
+                b"memory and the kernel killed the process that asked for more. It has no swap and "
+                b"cannot use more memory than the limit allows, so free some first (fewer parallel "
+                b"jobs, smaller batches) or ask the operator to raise OPENBOT_SHELL_DOCKER_MEMORY.")
+    if _says_no_fork(stderr):
+        return (b"the shell sandbox's process limit stopped this command: the container reached its "
+                b"maximum number of processes or threads and a fork was refused. Reap the command's "
+                b"own background processes, or ask the operator to raise "
+                b"OPENBOT_SHELL_DOCKER_PIDS_LIMIT.")
+    return b""
+
+
+def _says_no_fork(stderr: bytes) -> bool:
+    """Whether a shell's own "I could not fork" line is present in `stderr`."""
+    text = stderr.lower()
+    return any(phrase in text for phrase in _FORK_REFUSED)
+
+
 class ShellContainerManager:
     """One container per thread, created lazily on a thread's first command and reused after that.
 
@@ -529,6 +763,17 @@ class ShellContainerManager:
         # One lock per egress network, holding the proxy's start. Separate from the per-thread locks
         # because the proxy is shared by every thread and is ensured *before* a thread lock is taken.
         self._proxy_locks: dict[str, asyncio.Lock] = {}
+        # When each thread's container was last used (#451, criterion 2): the clock the idle sweeper
+        # reads. In-process only, and deliberately so — a container that outlives the process either
+        # gets adopted by `reclaim` and stamped fresh at its first command, or is left unjudged by the
+        # sweeper (a container with no in-process record has no *idle* history this process can
+        # measure, and guessing from `docker ps`'s StartedAt would remove a container mid-reuse).
+        self._used: dict[str, float] = {}
+        # The threads with a command in flight. The sweeper skips them whatever their clock says: a
+        # command may run for longer than the idle timeout (a build, a test suite), and `rm -f` on the
+        # container would kill it from underneath. Counting rather than a boolean because the same
+        # thread can have commands overlapping — `run` does not serialise them.
+        self._active: dict[str, int] = {}
 
     def _lock(self, thread_id: str) -> asyncio.Lock:
         # A plain dict is safe here: asyncio runs one task at a time between awaits.
@@ -536,6 +781,14 @@ class ShellContainerManager:
         if lock is None:
             lock = self._locks[thread_id] = asyncio.Lock()
         return lock
+
+    def _touch(self, thread_id: str) -> None:
+        """Record that the thread has just been used, so the sweeper's clock starts now.
+
+        Called on *every* command (through `run`) and at adoption, not only on creation: a container
+        that is serving commands is not idle however long ago it was made, and a clock that only reset
+        at creation would remove it in the middle of a long-running conversation."""
+        self._used[thread_id] = asyncio.get_running_loop().time()
 
     def adopt(self, thread_id: str, container_id: str, signature: str | None = None) -> None:
         """Take over a container that already exists under our name. `signature` is the masks it was
@@ -546,15 +799,62 @@ class ShellContainerManager:
             self._signatures.pop(thread_id, None)
         else:
             self._signatures[thread_id] = signature
+        # Stamped at adoption, so a container adopted at startup is judged by how long *this* process
+        # has left it alone — not by how long ago it was made, which could be days and would remove a
+        # container the next command was about to reuse.
+        self._touch(thread_id)
+
+    def _drop(self, thread_id: str) -> None:
+        """Forget everything this process knows about a thread's container, before it is removed."""
+        self._ids.pop(thread_id, None)
+        self._signatures.pop(thread_id, None)
+        self._used.pop(thread_id, None)
 
     async def remove(self, thread_id: str) -> None:
         """Drop the thread's container: `rm -f` because stopping the client does not stop the work
         inside. The next command for the thread starts a fresh one."""
-        self._ids.pop(thread_id, None)
-        self._signatures.pop(thread_id, None)
+        self._drop(thread_id)
         done = await _docker("rm", "-f", container_name(thread_id))
         if done.rc != 0 and "No such container" not in done.err:
             log.warning("could not remove shell container for thread %s: %s", thread_id, _why(done))
+
+    async def sweep(self, timeout: float | None = None) -> list[str]:
+        """Remove the containers whose threads have gone quiet for longer than the idle timeout, and
+        return the threads removed (#451, criterion 2).
+
+        A container is cheap to make and expensive to keep: it holds a cgroup, a writable layer and a
+        PID namespace for as long as it exists, and a thread nobody has touched in fifteen minutes is
+        not about to be touched again in this process. So the sweeper is the *idle* half of the design
+        note's lifecycle (section 2) — the other half, a thread being deleted, is `remove_thread`,
+        which removes its container at once.
+
+        Only threads this process has a record for are considered: `_used` is filled by `_touch`, which
+        `run` calls for every command and `reclaim` calls at adoption. A container with no record is
+        one this process did not make and has not adopted, and its idle time is not this process's to
+        judge — `reclaim` decides those containers' fate at startup instead.
+
+        `timeout` overrides `config.idle_timeout` (the tests' hook); a non-positive timeout disables
+        the sweep, which is how the setting documents itself. Removal is serial and one container at a
+        time because each `rm -f` is a daemon round trip, and a failure on one must not skip the rest.
+        """
+        idle_timeout = self.config.idle_timeout if timeout is None else timeout
+        if idle_timeout <= 0:
+            return []
+        now = asyncio.get_running_loop().time()
+        removed: list[str] = []
+        for thread_id, used in list(self._used.items()):
+            if now - used < idle_timeout:
+                continue
+            if self._active.get(thread_id):
+                # A command is running in this container right now; its clock is only "idle" because
+                # it started before the command did. Removing it would kill the command, which is the
+                # one thing the sweeper must never do.
+                continue
+            log.info("removing shell container for thread %s: idle for %.0fs (timeout %gs)",
+                     thread_id, now - used, idle_timeout)
+            await self.remove(thread_id)
+            removed.append(thread_id)
+        return removed
 
     async def _is_running(self, container_id: str) -> bool:
         done = await _docker("inspect", "-f", "{{.State.Running}}", container_id)
@@ -573,9 +873,15 @@ class ShellContainerManager:
         # be internal, and then the container must not be made at all: this is the fail-closed check
         # for the whole feature, done here so *every* path to `docker run` passes through it.
         await self._ensure_network()
+        # Criterion 7: what reaching a *usable* container costs. The reused and the fresh path are
+        # timed the same way, and the difference between the two log lines is the measurement — a
+        # reused container skips `docker run`, the readiness poll and the image's own startup.
+        began = time.monotonic()
         cached = self._ids.get(thread_id)
         if cached is not None and self._masks_still_fit(thread_id, signature) \
                 and await self._is_running(cached):
+            log.debug("reused shell container for thread %s in %.1fms",
+                      thread_id, (time.monotonic() - began) * 1000)
             return cached
         async with self._lock(thread_id):
             # Re-check under the lock: another run of the same thread may have created it meanwhile.
@@ -897,6 +1203,7 @@ class ShellContainerManager:
         # container carries always describe the same plan (a second `container_masks` call could see a
         # key file appear in between). Returns the container id and the signature it *actually* carries:
         # a container adopted by name was made by an earlier process and may be older than the plan.
+        started = time.monotonic()          # criterion 7: what a *new* container costs, in the log
         root = Path(workspace_root).resolve()
         plan = _plan(self.config, thread_id, root, masks)
         done = await _docker(*plan.argv, timeout=CREATE_TIMEOUT)
@@ -904,7 +1211,8 @@ class ShellContainerManager:
             # The name may be taken by a container an earlier process (or a crash) left behind.
             adopted, removed = await self._adopt_named(plan.name, thread_id)
             if adopted:
-                log.info("adopted existing shell container %s for thread %s", plan.name, thread_id)
+                log.info("adopted existing shell container %s for thread %s in %.0fms",
+                         plan.name, thread_id, (time.monotonic() - started) * 1000)
                 return adopted, await self._masks_of(adopted)
             if removed:
                 # Not ours and now gone: one retry, which cannot loop because the name is free.
@@ -918,19 +1226,37 @@ class ShellContainerManager:
             await _docker("rm", "-f", container_id)
             raise ShellContainerError(
                 f"the shell container stopped right after it started ({self.config.image}): {_why(logs)}")
-        log.info("started shell container %s (%s) for thread %s", plan.name, self.config.image, thread_id)
+        log.info("started shell container %s (%s) for thread %s in %.0fms", plan.name, self.config.image,
+                 thread_id, (time.monotonic() - started) * 1000)
         return container_id, signature
 
     async def _adopt_named(self, name: str, thread_id: str) -> tuple[str | None, bool]:
-        """Handle a container already called `name`. Take it over only if it is ours (its thread
-        label matches) and still running; a stranger is removed — the caller then retries once — and
-        returns `(None, removed)` either way, so the caller can report the original failure."""
-        done = await _docker("inspect", "-f", f'{{{{.State.Running}}}}|{{{{index .Config.Labels "{THREAD_LABEL}"}}}}', name)
+        """Handle a container already called `name`. Take it over only if it is ours — its thread
+        label matches *and* it records this server's owner — and still running.
+
+        A container holding our name but recording **another server's** owner is left alone and the
+        command fails closed (#451, criterion 3). It is not ours to remove, and running our command in
+        it would run under masks and limits this server never planned. The failure is an error result,
+        not a fallback to the host: the whole mode fails closed (design note section 4).
+
+        Anything else holding our name — a container with a different thread label, or one from before
+        the owner label existed — is removed, and the caller retries once: the name is ours by
+        construction (`openbot-shell-<our thread>`), so a container that disagrees with it cannot be
+        something this server should keep. Returns `(None, removed)` so the caller can report the
+        original failure when nothing was removed."""
+        done = await _docker("inspect", "-f",
+                             f'{{{{.State.Running}}}}|{{{{index .Config.Labels "{THREAD_LABEL}"}}}}'
+                             f'|{{{{index .Config.Labels "{OWNER_LABEL}"}}}}', name)
         if done.rc == 0:
-            running, _, label = done.out.strip().partition("|")
+            running, _, rest = done.out.strip().partition("|")
+            label, _, recorded_owner = rest.partition("|")
+            if recorded_owner and recorded_owner != self.config.owner:
+                raise ShellContainerError(
+                    f"a container named {name} belongs to another OpenBot server on this Docker "
+                    "daemon; this command cannot use it and will not remove it. Give this server its "
+                    "own OPENBOT_ROOT_DIRECTORY or database, or remove that container by hand.")
             if running == "true" and label == thread_id:
                 return name, False
-        if done.rc == 0:
             await _docker("rm", "-f", name)
             return None, True
         return None, False
@@ -965,6 +1291,8 @@ class ShellContainerManager:
         # Stamped before the command runs, so the proxy's refusals read back afterwards are the ones
         # this command caused (the proxy is shared; the timestamp is what makes the note thread-local).
         started = time.time()
+        self._touch(thread_id)
+        self._active[thread_id] = self._active.get(thread_id, 0) + 1
         argv = ["exec", "--user", f"{self.config.uid}:{self.config.gid}", *_env_args(),
                 "--workdir", workdir, container_id,
                 "setsid", "--wait", "bash", "-c", EXEC_WRAPPER, "openbot", pgid_file, command]
@@ -989,8 +1317,23 @@ class ShellContainerManager:
                 except ProcessLookupError:
                     pass
             await proc.wait()
+            # After the command, not before: the sweeper's window opens the moment the command is
+            # over, and until then the container counts as busy whatever its clock says.
+            self._touch(thread_id)
+            self._release(thread_id)
         return ShellResult(exit_code=proc.returncode or 0, stdout=out, stderr=err,
-                           blocked=await self._egress_note(container_id, started))
+                           blocked=await self._egress_note(container_id, started),
+                           limit=await _limit_note(container_id, proc.returncode or 0, err))
+
+    def _release(self, thread_id: str) -> None:
+        """One command fewer in flight for the thread. Never lets the count go negative: a command
+        that found the container replaced under it (a limit that remade the container) still releases
+        exactly the claim it took."""
+        remaining = self._active.get(thread_id, 0) - 1
+        if remaining > 0:
+            self._active[thread_id] = remaining
+        else:
+            self._active.pop(thread_id, None)
 
     async def _kill(self, container_id: str, thread_id: str, pgid_file: str) -> None:
         """Stop the command tree inside the container. The wrapper's pid is its process group, so one
@@ -1018,6 +1361,27 @@ async def reclaim(services) -> None:
     rest, so a restart cannot leave two containers for one thread (design section 2). Runs before
     the actors start, so no command is in flight.
 
+    **Scoped to this server's own containers** (#451, criterion 3). A Docker daemon is machine-wide, so
+    two OpenBot servers on one host see each other's containers; a sweep that took "every container for
+    a thread I do not know" would delete the other server's live work the moment the databases differ.
+    Containers therefore record which server made them (`OWNER_LABEL`, from
+    `Settings.shell_docker_owner` — a digest of this server's state directory and database), and this
+    sweep acts only on the containers carrying *this* value:
+
+    * the owner matches → ours: adopt the ones for live threads, remove the rest (the crash leftovers
+      this criterion is about);
+    * the owner is a different server's → **untouched**, however stale it looks. Its own server, or its
+      own operator, decides when it goes;
+    * no owner label at all → **untouched**: nothing can attribute it, and a container made by an older
+      OpenBot version is indistinguishable from another server's. The cost is that such a container
+      survives one upgrade; the alternative — removing every container nothing can vouch for — is
+      exactly the cross-server deletion this scoping exists to prevent. Its thread's next command still
+      replaces it if the name matches (`_create` adopts by name and compares plans).
+
+    When this server has no identity at all (`shell_docker_owner` is empty — a state directory it
+    cannot resolve) nothing is swept: an unknown owner matches no container, and the safe reading of
+    "I cannot tell whose this is" is "not mine".
+
     Each adopted container is recorded together with the masks it was created with (the `MASK_LABEL`
     label it carries) and is removed if that label cannot be read: a server that restarted has no
     in-process record, and what the *filesystem* holds may have changed while it was down — a key file
@@ -1027,21 +1391,47 @@ async def reclaim(services) -> None:
     manager = getattr(services, "shell_containers", None)
     if manager is None:
         return
+    owner = manager.config.owner
     try:
+        # `--format` reads the labels back rather than filtering on them: the decision needs to see
+        # *what* each container records, so that a foreign one can be reported and skipped rather than
+        # silently filtered out of a listing the operator then cannot explain.
         listing = await _docker("ps", "-a", "--filter", f"label={CONTAINER_LABEL}=1",
-                                "--format", f'{{{{.ID}}}}|{{{{.Label "{THREAD_LABEL}"}}}}')
+                                "--format", f'{{{{.ID}}}}|{{{{.Label "{THREAD_LABEL}"}}}}'
+                                            f'|{{{{.Label "{OWNER_LABEL}"}}}}')
     except ShellContainerError as e:
         log.warning("shell containers are on but docker is not reachable: %s", e)
         return
+    if not owner:
+        log.warning("this server has no shell-container identity, so no container can be attributed "
+                    "to it: leaving every container on the daemon alone")
+    else:
+        await _reclaim_own(services, manager, listing.out)
+    # A proxy left by an earlier process is judged the same way as a container: reused only if what it
+    # records matches the current plan, replaced otherwise (a changed allowlist, or a stale one). This
+    # is what keeps a restarted server's proxy honest without an unconditional rebuild.
+    try:
+        await manager._ensure_network()
+    except ShellContainerError as e:
+        log.warning("shell sandbox egress is configured but unusable: %s", e)
+
+
+async def _reclaim_own(services, manager: ShellContainerManager, listing: str) -> None:
+    """The sweep itself: adopt and remove only the containers `manager.config.owner` claims."""
     from sqlalchemy import select
 
     from openbot.db.models import Thread
 
     async with services.session_factory() as session:
         live = set((await session.execute(select(Thread.id).where(Thread.deleted_at.is_(None)))).scalars())
-    for line in listing.out.splitlines():
-        container_id, _, thread_id = line.strip().partition("|")
+    foreign = 0
+    for line in listing.splitlines():
+        container_id, _, rest = line.strip().partition("|")
         if not container_id:
+            continue
+        thread_id, _, recorded_owner = rest.partition("|")
+        if recorded_owner != manager.config.owner:
+            foreign += 1
             continue
         if thread_id in live and await manager._is_running(container_id):
             signature = await manager._masks_of(container_id)
@@ -1053,13 +1443,9 @@ async def reclaim(services) -> None:
             manager.adopt(thread_id, container_id, signature)
         else:
             await _docker("rm", "-f", container_id)
-    # A proxy left by an earlier process is judged the same way as a container: reused only if what it
-    # records matches the current plan, replaced otherwise (a changed allowlist, or a stale one). This
-    # is what keeps a restarted server's proxy honest without an unconditional rebuild.
-    try:
-        await manager._ensure_network()
-    except ShellContainerError as e:
-        log.warning("shell sandbox egress is configured but unusable: %s", e)
+    if foreign:
+        log.info("left %d shell container(s) alone at startup: they belong to another server "
+                 "(or to none that can be identified)", foreign)
 
 
 async def remove_thread(services, thread_id: str) -> None:
@@ -1071,3 +1457,46 @@ async def remove_thread(services, thread_id: str) -> None:
         await manager.remove(thread_id)
     except ShellContainerError as e:
         log.warning("could not remove the shell container for thread %s: %s", thread_id, e)
+
+
+async def start_sweeper(services) -> None:
+    """Start the task that removes idle containers (#451, criterion 2). A no-op unless the mode is on.
+
+    A task rather than a hook on each request, because the thing being reaped is *inactivity*: nothing
+    happens when a thread goes quiet, so nothing can notice it. The task sleeps `SWEEP_INTERVAL`,
+    sweeps, and repeats, for the process's lifetime; `stop_sweeper` ends it at shutdown. Held on
+    `services` (like the channel clients) so shutdown can find it.
+
+    A sweep that fails is logged and the loop continues: the daemon going away for a moment must not
+    turn into an unretrieved task exception, and the next interval tries again. `ShellContainerError`
+    is the only thing caught, and it is what every `docker` call in this module raises, so the loop's
+    own cancellation still propagates."""
+    manager = getattr(services, "shell_containers", None)
+    if manager is None:
+        return
+
+    async def loop() -> None:
+        while True:
+            await asyncio.sleep(SWEEP_INTERVAL)
+            try:
+                removed = await manager.sweep()
+            except ShellContainerError as e:
+                log.warning("the shell container idle sweep failed: %s", e)
+                continue
+            if removed:
+                log.info("idle sweep removed shell container(s) for thread(s) %s", ", ".join(removed))
+
+    services._shell_sweeper = asyncio.create_task(loop())
+
+
+async def stop_sweeper(services) -> None:
+    """End the idle sweep. Cancels and waits, so no sweep is mid-`rm` while the process shuts down."""
+    task = getattr(services, "_shell_sweeper", None)
+    services._shell_sweeper = None
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass

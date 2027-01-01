@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,9 @@ pytestmark = pytest.mark.docker
 # A small image with bash, setsid, git, ps and python3 (the default; override with OPENBOT_TEST_IMAGE).
 IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", "python:3.14-bookworm")
 SENTINEL = "sk-sentinel-in-the-server-environment"
+# #451: the identity a container records, naming the server it belongs to. The `thread` fixture's
+# manager has none (an empty owner sweeps nothing), so the tests that exercise ownership set it.
+OWNER_451 = "live-451-owner"
 
 
 def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -471,7 +475,8 @@ async def test_an_adopted_container_that_hides_less_is_not_used_for_the_first_co
         assert fresh._ids[thread_id] != name, "the stale container was reused"
         assert docker("inspect", "-f", f'{{{{index .Config.Labels "{sc.MASK_LABEL}"}}}}',
                       fresh._ids[thread_id]).stdout.strip() == \
-            sc.mask_signature(sc.plan_masks(fresh.config, root)), "the replacement records other masks"
+            sc.plan_signature(fresh.config, sc.plan_masks(fresh.config, root)), \
+            "the replacement records other masks"
     finally:
         await fresh.remove(thread_id)
     assert (root / "secret.key").read_text() == "PROD-SECRET-KEY", "the host key file was changed"
@@ -934,3 +939,255 @@ async def test_a_real_unit_test_run_does_not_delete_the_developers_egress_proxy(
         assert proxy in left, f"the unit test removed the developer's egress proxy; left: {left}"
     finally:
         docker("rm", "-f", proxy, check=False)
+
+
+# --- #451: resource limits, the lifecycle, and which server a container belongs to --------------------
+
+def limits_manager(thread_id: str, owner: str, **kw) -> sc.ShellContainerManager:
+    """A manager carrying the #451 defaults, or whatever the caller names."""
+    config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                               hidden_files=(), owner=owner, **kw)
+    return sc.ShellContainerManager(config)
+
+
+@asynccontextmanager
+async def reclaim_services(tmp_path, manager, threads: tuple[str, ...] = ()):
+    """A `services` good enough for `reclaim`: a throwaway database holding `threads`, and the manager
+    under test. A whole app is not needed — `reclaim` reads `services.session_factory` and
+    `services.shell_containers`, and a real `Services` would drag the actor system into a live test."""
+    from openbot.db.models import Thread
+    from openbot.db.session import create_all, make_engine, make_session_factory
+    from openbot.services import Services
+
+    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/reclaim.db")
+    await create_all(engine)
+    services = Services(settings=None, session_factory=make_session_factory(engine))
+    services.shell_containers = manager
+    try:
+        async with services.session_factory() as session:
+            for thread_id in threads:
+                session.add(Thread(id=thread_id, kind="chat", title="t", default_bot_actor_id=None))
+            await session.commit()
+        yield services
+    finally:
+        await engine.dispose()
+
+
+async def test_criterion_6_a_container_really_runs_as_a_non_root_user(thread):
+    """Criterion 6, measured on the real daemon rather than read off the argv. `docker run --user`
+    fixes the container's PID 1; the live check is that the *kernel* agrees — no capabilities in the
+    effective set, and `NoNewPrivs` set. Without `--user` and `--cap-drop ALL` the same probe reports
+    root with the default (host) capability set, which is why this fails on the un-hardened path."""
+    result = await run(thread, "id -u; grep CapEff /proc/self/status; grep NoNewPrivs /proc/self/status")
+    lines = out(result).strip().splitlines()
+    assert lines[0] == str(os.getuid()), f"the container's PID 1 is not the operator: {text(result)}"
+    assert lines[1].split()[1] == "0000000000000000", \
+        f"the container holds capabilities it should not: {text(result)}"
+    assert lines[2].split()[1] == "1", f"no-new-privileges is not in force: {text(result)}"
+
+
+async def test_criterion_6_a_setuid_binary_cannot_regain_privileges(thread):
+    """The other half of criterion 6: `--security-opt no-new-privileges` is what stops a setuid or
+    setcap binary from recovering a capability the container was denied. Asked of the kernel directly
+    (the default image has no `capsh`): a setuid `sh` must still see an empty effective set."""
+    result = await run(thread, "cp /bin/sh /tmp/sh && chmod u+s /tmp/sh && "
+                               "/tmp/sh -c 'grep CapEff /proc/self/status' 2>&1")
+    assert "0000000000000000" in text(result), \
+        f"a setuid binary recovered capabilities despite no-new-privileges: {text(result)}"
+
+
+async def test_criterion_4_the_container_cgroup_carries_the_configured_limits(thread):
+    """Criterion 4 on the real daemon: the values the config asks for are the ones the *cgroup* ended
+    up with, not merely the ones on the `docker run` line. `--cpus 2` is 200000/100000 (2 cores of a
+    100 ms period), `--memory 2g` is 2 GiB in bytes, and `--pids-limit 512` is a plain count."""
+    manager, thread_id, _root = thread
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(), cpus=2.0, memory="2g", pids_limit=512)
+    await manager.remove(thread_id)
+    result = await run(thread, "cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; "
+                               "cat /sys/fs/cgroup/pids.max")
+    quota, period, memory, pids = out(result).split()
+    assert (quota, period) == ("200000", "100000"), text(result)
+    assert memory == str(2 * 1024 ** 3), text(result)
+    assert pids == "512", text(result)
+
+
+async def test_criterion_5_an_out_of_memory_command_names_the_memory_limit(thread):
+    """Criterion 5, on a real kill: exceed `--memory` and the kernel's OOM killer stops the process
+    with SIGKILL, giving rc 137 — exactly what `kill -9` gives. The note is what tells the two apart
+    for the bot, so the property to check is that it appears for a real OOM."""
+    manager, thread_id, _ = thread
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(), memory="64m")
+    await manager.remove(thread_id)
+    result = await run(thread, "python3 -c 'x = bytearray(400 * 1024 * 1024)'")
+    assert result.exit_code == 137, f"expected a SIGKILL, got {result.exit_code}: {text(result)}"
+    assert b"memory limit" in result.limit and b"OPENBOT_SHELL_DOCKER_MEMORY" in result.limit, \
+        f"an OOM kill was not reported as the memory limit: {result.limit!r}"
+
+
+async def test_criterion_5_a_plain_sigkill_is_not_reported_as_a_limit(thread):
+    """The false-positive direction, on the real daemon: `kill -9` on itself also exits 137, while the
+    cgroup's `oom_kill` counter stays at 0, so no limit note may be produced. Without the counter the
+    code would blame every 137 on memory — including every command a person killed."""
+    manager, thread_id, _ = thread
+    await manager.remove(thread_id)
+    result = await run(thread, "kill -9 $$")
+    assert result.exit_code == 137, f"expected a SIGKILL, got {result.exit_code}"
+    assert result.limit == b"", f"a plain SIGKILL was blamed on a limit: {result.limit!r}"
+
+
+async def test_criterion_5_the_process_limit_is_reported_from_the_refused_fork(thread):
+    """Criterion 5 for `--pids-limit`, and the case where the obvious cgroup reading does not work: a
+    container at its process limit cannot start `cat` to read `pids.events` either, so the counter is
+    unreadable *exactly* when it would say 1. The refused fork is what survives, and the note is built
+    from that."""
+    manager, thread_id, _ = thread
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(), pids_limit=32)
+    await manager.remove(thread_id)
+    result = await run(thread, "i=0; while [ $i -lt 300 ]; do sleep 60 & i=$((i+1)); done; wait")
+    assert b"process limit" in result.limit and b"OPENBOT_SHELL_DOCKER_PIDS_LIMIT" in result.limit, \
+        f"a refused fork was not reported as the process limit: {result.limit!r} ({text(result)})"
+
+
+async def test_criterion_2_an_idle_container_is_removed_and_a_busy_one_is_kept(thread):
+    """Criterion 2 on the real daemon: the sweep removes a container whose thread has gone quiet and
+    leaves one that was just used. The clock is the manager's own `_used` mapping — the one `run`
+    stamps — so what is exercised here is the removal, not the timing."""
+    manager, thread_id, root = thread
+    await manager.remove(thread_id)
+    await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+    name = sc.container_name(thread_id)
+    assert name in docker("ps", "-a", "--format", "{{.Names}}").stdout.split()
+    assert await manager.sweep(timeout=900) == [], "a container just used was removed as idle"
+    assert docker("inspect", name, check=False).returncode == 0, "a live container was removed as idle"
+    manager._used[thread_id] = 0.0                      # as if the thread had gone quiet long ago
+    assert await manager.sweep(timeout=1) == [thread_id]
+    assert docker("inspect", name, check=False).returncode != 0, "the idle container survived the sweep"
+
+
+async def test_criterion_2_a_deleted_thread_takes_its_container_with_it(thread):
+    """Criterion 2's other half. `remove_thread` is what the thread-deletion path calls; what matters
+    on the daemon is that the container is gone and the manager no longer believes it is there."""
+    from openbot.services import Services
+    from openbot.tools.builtin.shell_container import remove_thread
+
+    manager, thread_id, root = thread
+    await manager.remove(thread_id)
+    await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+    services = Services(settings=None, session_factory=None)
+    services.shell_containers = manager
+    await remove_thread(services, thread_id)
+    assert docker("inspect", sc.container_name(thread_id), check=False).returncode != 0, \
+        "deleting the thread left its container behind"
+    assert thread_id not in manager._ids
+
+
+async def test_criterion_3_a_startup_sweep_removes_our_crash_leftover_and_keeps_a_foreigners(
+        thread, tmp_path):
+    """Criterion 3 on the real daemon, and the criterion's sharp edge: a leftover from a crash (ours,
+    its thread no longer in the database) must go, while a container another OpenBot server owns must
+    be left exactly as it is. Two real containers, one sweep."""
+    manager, _thread_id, _root = thread
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(), owner=OWNER_451)
+    ours = "left-ours-451"
+    theirs = "left-theirs-451"
+    docker("rm", "-f", ours, check=False)
+    docker("rm", "-f", theirs, check=False)
+    docker("run", "-d", "--name", ours, "--network", "none",
+           "--label", f"{sc.CONTAINER_LABEL}=1", "--label", f"{sc.THREAD_LABEL}=crashed-thread-451",
+           "--label", f"{sc.OWNER_LABEL}={manager.config.owner}",
+           "--entrypoint", "sh", IMAGE, "-c", "exec sleep infinity")
+    docker("run", "-d", "--name", theirs, "--network", "none",
+           "--label", f"{sc.CONTAINER_LABEL}=1", "--label", f"{sc.THREAD_LABEL}=other-thread-451",
+           "--label", f"{sc.OWNER_LABEL}=another-server-451",
+           "--entrypoint", "sh", IMAGE, "-c", "exec sleep infinity")
+    try:
+        async with reclaim_services(tmp_path, manager) as services:
+            await sc.reclaim(services)
+        assert docker("inspect", ours, check=False).returncode != 0, \
+            "this server's crash leftover was not removed"
+        assert docker("inspect", theirs, check=False).returncode == 0, \
+            "another server's container was removed by our sweep"
+    finally:
+        docker("rm", "-f", ours, check=False)
+        docker("rm", "-f", theirs, check=False)
+
+
+async def test_criterion_3_a_startup_sweep_adopts_our_live_container(thread, tmp_path):
+    """The keep-side of criterion 3: a container of ours for a thread that still exists is adopted —
+    not removed, and not duplicated, so the thread's next command runs in the container already there
+    (criterion 1's reuse, from a fresh process)."""
+    manager, _thread_id, root = thread
+    manager.config = ShellDockerConfig(image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()),
+                                       hidden_files=(), owner=OWNER_451)
+    live = f"live-451-{os.urandom(3).hex()}"
+    name = sc.container_name(live)
+    root = Path(root).resolve()
+    signature = sc.plan_signature(manager.config, sc.plan_masks(manager.config, root))
+    docker("rm", "-f", name, check=False)
+    docker("run", "-d", "--name", name, "--network", "none",
+           "--label", f"{sc.CONTAINER_LABEL}=1", "--label", f"{sc.THREAD_LABEL}={live}",
+           "--label", f"{sc.OWNER_LABEL}={manager.config.owner}",
+           "--label", f"{sc.MASK_LABEL}={signature}",
+           "-v", f"{root}:{sc.WORKSPACE}", "-w", sc.WORKSPACE,
+           "--entrypoint", "sh", IMAGE, "-c", "exec sleep infinity")
+    made = docker("inspect", "-f", "{{.Id}}", name).stdout.strip()
+    try:
+        fresh = sc.ShellContainerManager(manager.config)   # no in-process record for the thread
+        async with reclaim_services(tmp_path, fresh, threads=(live,)) as services:
+            await sc.reclaim(services)
+        assert fresh._ids.get(live) == made[:12], f"our live container was not adopted: {fresh._ids}"
+        # And the adopted container is reused, not recreated, by the next command: the name still
+        # resolves to the very container that was there, and the next command ran in it.
+        await fresh.run(thread_id=live, workspace_root=root, command="true", timeout=60)
+        assert docker("inspect", "-f", "{{.Id}}", name).stdout.strip() == made, \
+            "the adopted container was replaced by a new one"
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
+async def test_criterion_3_a_container_holding_our_name_but_another_owner_fails_the_command(thread):
+    """The narrow case the owner label also covers within a single server. The name is ours by
+    construction, so a container under it that records a *different* server is neither ours to keep nor
+    ours to remove: the command fails closed and the container is left alone."""
+    manager, thread_id, root = thread
+    name = sc.container_name(thread_id)
+    docker("rm", "-f", name, check=False)
+    docker("run", "-d", "--name", name, "--network", "none",
+           "--label", f"{sc.CONTAINER_LABEL}=1", "--label", f"{sc.THREAD_LABEL}={thread_id}",
+           "--label", f"{sc.OWNER_LABEL}=another-server-451",
+           "--entrypoint", "sh", IMAGE, "-c", "exec sleep infinity")
+    try:
+        with pytest.raises(sc.ShellContainerError, match="another OpenBot server"):
+            await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=30)
+        assert docker("inspect", name, check=False).returncode == 0, \
+            "another server's container was removed rather than left alone"
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
+async def test_criterion_7_a_new_container_is_measured_and_a_reused_one_is_faster(thread, caplog):
+    """Criterion 7: startup time for a new container and for a reused one, taken from the code's own
+    instrumentation. What the numbers have to show is the property the criterion is about — reuse must
+    not pay the creation cost — so this asserts both are logged and that reuse is under a tenth of the
+    cold start, rather than pinning absolute milliseconds that any machine would differ on."""
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="openbot")
+    manager, thread_id, root = thread
+    await manager.remove(thread_id)
+    await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+    await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+    messages = [r.getMessage() for r in caplog.records]
+    cold = [m for m in messages if "started shell container" in m]
+    warm = [m for m in messages if "reused shell container" in m]
+    assert cold, f"the cold start was not measured: {messages[-8:]}"
+    assert warm, f"the reuse was not measured: {messages[-8:]}"
+    cold_ms = float(cold[0].rsplit("in ", 1)[1].rstrip("ms"))
+    warm_ms = float(warm[0].rsplit("in ", 1)[1].rstrip("ms"))
+    print(f"\ncriterion 7: new container {cold_ms:.0f}ms, reused {warm_ms:.1f}ms")
+    assert warm_ms < cold_ms / 10, \
+        f"reuse cost {warm_ms}ms against a {cold_ms}ms cold start: the container was not really reused"
