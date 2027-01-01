@@ -125,10 +125,48 @@ SWEEP_INTERVAL = 60.0
 PROXY_ALIAS = "openbot-shell-proxy"
 # PATH inside the container: the standard one, not the server's (which points at its venv).
 CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-# bash leads its own session, so the tree it starts (background jobs included) shares one process
-# group whose id is the wrapper's pid. $1 is the file the id is written to, $2 the command.
-EXEC_WRAPPER = 'echo $$ > "$1"; exec bash -lc "$2"'
+# Where a sandbox's own environment lives *inside* it (#452, criteria 4–6): today the GitHub
+# credential and the git identity. A tmpfs, mounted at creation, so it is in no layer, in no image, in
+# nothing the workspace can read, and gone with the container. The directory is created mode 700 owned
+# by the sandbox user and the one file in it mode 600, so no sibling process in the container can read
+# it either — and it is written *as* the sandbox user, so the backend's own uid cannot read it back
+# out of the container.
+SANDBOX_ENV_DIR = "/run/openbot-shell-env"
+SANDBOX_ENV_FILE = f"{SANDBOX_ENV_DIR}/env"
+# The variables the sandbox environment file sets, sourced by the exec wrapper before the command
+# runs. `gh` reads GH_TOKEN then GITHUB_TOKEN; `git` reads neither, so it is pointed at `gh`'s own
+# credential helper through `GIT_CONFIG_*` — the same values `gh auth setup-git` would write into a
+# config file, except that they live in the environment and so are written to no file at all. Git's
+# author and committer come from `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, which is why `git commit` works in
+# a sandbox with no git config. `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` point at `/dev/null` because
+# the sandbox has no config file of its own and must not read (or write) one it finds.
+# `GIT_TERMINAL_PROMPT=0` and `GH_PROMPT_DISABLED=1` keep a missing or bad credential an error rather
+# than a prompt nobody can answer.
+SANDBOX_ENV_NAMES = (
+    "GH_TOKEN", "GITHUB_TOKEN",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+    "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+    "GIT_TERMINAL_PROMPT", "GH_PROMPT_DISABLED",
+)
+# How the wrapper finds that file: `$1` is still the pgid file and `$2` the command (see `run`), and
+# the file's path is compiled into the wrapper from a module constant — never taken from argv and
+# never a value, so nothing secret and nothing per-command is in the exec argv where `ps` or
+# `docker inspect` would show it. Sourcing it exports the variables above into the shell that is
+# about to `exec`; `set -a`/`set +a` is what makes the file's `VAR=value` lines exports rather than
+# plain assignments. The file is deliberately *not* removed after sourcing: a thread's container is
+# reused, so every command needs it, and it lives in a tmpfs nothing outside the container can read.
 EXEC_PGID_DIR = "/tmp"
+_SANDBOX_ENV_PREAMBLE = (f'[ -r "{SANDBOX_ENV_FILE}" ] && '
+                         f'{{ set -a; . "{SANDBOX_ENV_FILE}"; set +a; }}; ')
+# The wrapper is chosen once, at creation, and never changes form: a sandbox with nothing to deliver
+# gets the plain one, and one with a credential or an identity gets the wrapper that sources the file.
+# Both are constant strings built at import time, so no secret and no per-command value is ever
+# interpolated into a command line. A container built without the tmpfs cannot be handed the file
+# later, which is why the *presence* of something to deliver is part of the plan's digest: turning the
+# credential on remakes the container, while rotating the token does not.
+EXEC_WRAPPER = 'echo $$ > "$1"; exec bash -lc "$2"'
+EXEC_WRAPPER_WITH_ENV = 'echo $$ > "$1"; ' + _SANDBOX_ENV_PREAMBLE + 'exec bash -lc "$2"'
 # Checked once, when the container is created: an image without these cannot run a command the way
 # this module does, so failing here is better than failing on the first command. `sleep infinity`
 # then keeps the container alive and idle between commands.
@@ -207,6 +245,82 @@ def _env_args() -> list[str]:
             "-e", "LANG=C.UTF-8", "-e", f"PATH={CONTAINER_PATH}"]
 
 
+def sandbox_env_pool_entry(config: ShellDockerConfig) -> str:
+    """What the plan records about the sandbox's own environment — a pair of *booleans*, never a value
+    (#452, criterion 5).
+
+    The digest goes on a label anything that can reach the daemon can read, and it is also printed in
+    log lines, so a token in it would put the credential exactly where criterion 5 forbids it. What
+    the label has to distinguish is only whether a container's shape matches the plan: whether it was
+    built with the environment tmpfs and the exec wrapper that sources it, and that depends on whether
+    there is anything to deliver — not on which token is being delivered. A rotated token therefore
+    keeps the container it has, which is also what makes rotating one cheap and safe."""
+    return f"git_credential={int(bool(config.github_token))} git_identity={int(bool(config.git_identity))}"
+
+
+def sandbox_env(*, token: str = "", identity: str = "") -> str:
+    """The contents of a sandbox's environment file: shell-read `export`s, written for a file mode 600
+    in a mode-700 tmpfs directory owned by the sandbox user, read by no other process (see
+    `SANDBOX_ENV_FILE`).
+
+    `gh` reads `GH_TOKEN` (and `GITHUB_TOKEN` as its fallback), which is what makes `gh pr create`,
+    `gh api` and `gh auth git-credential` work. `git` reads neither, so rather than write a config
+    file its credential helper is configured through git's own environment interface —
+    `GIT_CONFIG_COUNT` plus a numbered key and value — pointing at `gh auth git-credential`. The helper
+    is invoked by git as a shell command and reads `GH_TOKEN` from the environment it inherits, so the
+    token never appears in an argv, in a config file, or on disk anywhere but this file. The identity
+    goes in through `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, so a commit works with no git config at all.
+
+    The single quotes around each value, with `'` as `'\\''`, are what make a value containing a
+    quote, a space or a `$` a literal rather than shell syntax — the file is *sourced*, so it is code.
+    Consequence worth stating: each value is a single-quoted shell word, and a value with a newline or
+    a NUL cannot be expressed this way. `sandbox_env_material` refuses those rather than writing a
+    file whose meaning is not what it was given."""
+    def sq(value: str) -> str:
+        return "'" + value.replace("'", "'\\''") + "'"
+
+    lines = ["export GIT_CONFIG_GLOBAL=/dev/null", "export GIT_CONFIG_SYSTEM=/dev/null"]
+    if token:
+        lines += [f"export GH_TOKEN={sq(token)}", f"export GITHUB_TOKEN={sq(token)}",
+                  "export GIT_CONFIG_COUNT=1",
+                  "export GIT_CONFIG_KEY_0='credential.https://github.com.helper'",
+                  "export GIT_CONFIG_VALUE_0='!gh auth git-credential'",
+                  "export GIT_TERMINAL_PROMPT=0", "export GH_PROMPT_DISABLED=1"]
+    if identity:
+        name, _, rest = identity.partition("<")
+        email = rest.rstrip(">").strip()
+        # `git commit` refuses without an author, and a half-specified identity is the same failure —
+        # so this pair is written only when both halves are there.
+        if name.strip() and "@" in email:
+            lines += [f"export GIT_AUTHOR_NAME={sq(name.strip())}",
+                      f"export GIT_AUTHOR_EMAIL={sq(email)}",
+                      f"export GIT_COMMITTER_NAME={sq(name.strip())}",
+                      f"export GIT_COMMITTER_EMAIL={sq(email)}"]
+    return "\n".join(lines) + "\n"
+
+
+def sandbox_env_material(config: ShellDockerConfig) -> str | None:
+    """The environment file's contents for this config, or None when the sandbox gets no environment
+    of its own — no credential and no identity, i.e. the default. None means the container is built
+    without the tmpfs and with the plain wrapper, so there is nowhere a file could come from.
+
+    A value that cannot be expressed as a single-quoted shell word — a token or a name with a newline
+    or a NUL — **refuses** here rather than being written truncated: a file whose meaning is not what
+    it was given is worse than none, because the command then fails with `bad credentials` while the
+    operator believes a good token was configured. Docker refuses a NUL in an environment value
+    anyway, so this is the same refusal, earlier and with a message that names the cause."""
+    material = sandbox_env(token=config.github_token, identity=config.git_identity)
+    for name, value in (("OPENBOT_SHELL_DOCKER_GITHUB_TOKEN", config.github_token),
+                        ("OPENBOT_SHELL_DOCKER_GIT_IDENTITY", config.git_identity)):
+        if any(ch in value for ch in "\n\r\0"):
+            raise ShellContainerError(
+                f"{name} contains a newline or NUL, which cannot be handed to the sandbox as a shell "
+                "value")
+    if not config.github_token and "GIT_AUTHOR_EMAIL" not in material:
+        return None
+    return material
+
+
 def _isolation_args(config: ShellDockerConfig) -> list[str]:
     """The `docker run` arguments that take a container's privileges away (#451, criterion 6).
 
@@ -272,18 +386,21 @@ def _limit_args(config: ShellDockerConfig) -> list[str]:
 
 
 def _pool(config: ShellDockerConfig) -> list[str]:
-    """What the container records about how it was built beyond its mounts: the limits, the user and
-    the capabilities.
+    """What the container records about how it was built beyond its mounts: the limits, the user, the
+    capabilities, and whether it carries a credential tmpfs and the wrapper that sources it (#452).
 
     Folded into the same digest as the masks and the network (`plan_signature`) rather than carried as
     a second, parallel record, because `docker run` fixes all of them for the container's whole life.
     A container made when the limits were 2 cpus must not silently keep serving after the operator
     raised them to 8: the plan changed, so the container is remade — the same mechanism that already
-    handles a changed allowlist or a key file that has appeared.
+    handles a changed allowlist or a key file that has appeared. The credential's *presence* joins it
+    for the same reason: a container built without the tmpfs cannot be handed the token later, so
+    turning the credential on (or off) has to remake the container — while the token's *value*, which
+    changes nothing about the container's shape, deliberately does not (see `credential_pool_entry`).
     """
     return [f"cpus={config.cpus:g}", f"memory={config.memory}", f"pids={config.pids_limit}",
             f"user={config.uid}:{config.gid}", "caps=ALL+CHOWN,FOWNER,SETUID,SETGID",
-            "nnp=1"]
+            "nnp=1", sandbox_env_pool_entry(config)]
 
 
 def _proxy_env(config: ShellDockerConfig) -> list[str]:
@@ -621,6 +738,15 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
             # running container; part of the digest above, so a changed limit remakes it.
             *_limit_args(config),
             *_env_args()]
+    if sandbox_env_material(config) is not None:
+        # Where this sandbox's credential and/or git identity will be written, per command. A tmpfs,
+        # so it exists in no layer and nothing written into it can reach the host; mode 700 and owned
+        # by the sandbox user, so no other process can read the file the wrapper sources. Only mounted
+        # when there is something to deliver — a container without it has nowhere for a file to come
+        # from, so its wrapper's `[ -r ... ]` test is a no-op rather than a second security boundary.
+        # Its presence is part of the digest above, so turning the credential on remakes the container
+        # — a container built without the tmpfs could never be handed the token.
+        argv += ["--tmpfs", f"{SANDBOX_ENV_DIR}:rw,mode=700,uid={config.uid},gid={config.gid}"]
     for path in masks.tmpfs:
         # An empty filesystem over the state directory: anything the real one holds is gone from the
         # container, and the host's copy is untouched.
@@ -1312,9 +1438,10 @@ class ShellContainerManager:
             # this command caused (the proxy is shared; the timestamp is what makes the note
             # thread-local).
             started = time.time()
+            await self._serve_sandbox_env(container_id)
             argv = ["exec", "--user", f"{self.config.uid}:{self.config.gid}", *_env_args(),
                     "--workdir", workdir, container_id,
-                    "setsid", "--wait", "bash", "-c", EXEC_WRAPPER, "openbot", pgid_file, command]
+                    "setsid", "--wait", "bash", "-c", self._exec_wrapper(), "openbot", pgid_file, command]
             try:
                 proc = await _spawn(*argv)
             except (FileNotFoundError, OSError) as e:
@@ -1345,6 +1472,51 @@ class ShellContainerManager:
             # over, and until then the container counts as busy whatever its clock says.
             self._touch(thread_id)
             self._release(thread_id)
+
+    def _exec_wrapper(self) -> str:
+        """The wrapper `run` compiles into the exec argv: the environment-sourcing one for a sandbox
+        that has something to deliver, the plain one otherwise (#452). A constant either way, so the
+        argv carries no value that depends on the configuration — and a container whose recorded plan
+        says "nothing to deliver" is never exec'd with the sourcing wrapper even if the setting changed
+        since it was made (the container is remade instead, because the presence of the credential is in
+        the plan digest)."""
+        return EXEC_WRAPPER_WITH_ENV if sandbox_env_material(self.config) is not None else EXEC_WRAPPER
+
+    async def _serve_sandbox_env(self, container_id: str) -> None:
+        """Put this sandbox's own environment — the GitHub credential and the git identity — where the
+        exec wrapper will find it (#452, criteria 4 and 5). Called before every command, because the
+        tmpfs is empty at each `docker run` and a command that follows a container's replacement must
+        not find itself without a credential.
+
+        The value travels on **stdin**, and that is the whole point of doing it this way. `docker
+        run -e GH_TOKEN=...` would put the token in the container's `Config.Env`, readable by anyone
+        who can `docker inspect`; `docker exec -e ...` would put it in the argv of the host's `docker`
+        client, where `ps` shows it. Neither is acceptable for a value the operator was told stays out
+        of the daemon's records. So the token appears in no command line at all: the write is
+        `sh -c 'umask 077; cat > <path>'` — a path, not a value — and the bytes arrive on the pipe.
+
+        Delivered as the sandbox user into a directory mode 700 that user owns, so the backend's own
+        uid cannot read it back out of the container either; the file is mode 600, so no sibling
+        process inside the container can read it. Nothing on the host ever holds it, and it disappears
+        with the container.
+
+        A failure here is not fatal to the command: the sandbox simply has no credential, exactly as it
+        would with the setting unset, and the command fails on its own terms (`gh auth status` reports
+        no token) rather than being refused. That is deliberate — refusing the command because a
+        *credential* could not be delivered is worse than running one that reports the credential it
+        lacks. It is logged at warning, though, so a silent failure to deliver is not mistaken for an
+        unconfigured sandbox."""
+        material = sandbox_env_material(self.config)
+        if material is None:
+            return
+        done = await _docker("exec", "--user", f"{self.config.uid}:{self.config.gid}", "-i",
+                             container_id, "sh", "-c", f"umask 077; cat > {SANDBOX_ENV_FILE}",
+                             input=material.encode())
+        if done.rc != 0:
+            # Never the material itself, never a message derived from it: the daemon's own text names a
+            # path at most.
+            log.warning("could not place the shell sandbox's environment for this command: %s",
+                        done.err.strip() or f"docker exec exited {done.rc}")
 
     def _release(self, thread_id: str) -> None:
         """One command fewer in flight for the thread. Never lets the count go negative: a command

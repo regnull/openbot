@@ -6,15 +6,19 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
 # PUBLIC_URL's local default; a value equal to it is treated as unset (see the validators below).
 LOCAL_PUBLIC_URL = "http://127.0.0.1:8000"
-# The image a thread's shell container runs in. The full Python image (not -slim) has bash, setsid,
-# git, curl and patch, which is what bots run commands against; see the README section.
-DEFAULT_SHELL_DOCKER_IMAGE = "python:3.14-bookworm"
+# The image a thread's shell container runs in (#452). Built from `docker/shell-sandbox.Dockerfile`
+# and published multi-arch (linux/amd64, linux/arm64) as this tag, which is what makes the default
+# work on both architectures without a per-architecture setting. It carries exactly the tools a
+# seeded bot's commands call — bash, setsid, git, gh, curl, Python, patch, ripgrep — and measured
+# 284 MB on arm64, against about 1.9 GB for the backend image from #230 (see the README's
+# shell-sandbox section for the measurement and the list).
+DEFAULT_SHELL_DOCKER_IMAGE = "ghcr.io/regnull/openbot-shell:latest"
 # Hosts the shell container's egress proxy may reach (#450), when the network mode is "egress". What a
 # checkout needs: GitHub (clone, push, gh, releases), PyPI, and the Debian and npm mirrors a container
 # installs from. A name matches a host exactly or as a parent domain, so `github.com` allows
@@ -35,6 +39,12 @@ DEFAULT_SHELL_IDLE_TIMEOUT = 900.0     # seconds a thread's container may sit un
 DEFAULT_SHELL_CPUS = 2.0               # CPUs the container's commands may use between them
 DEFAULT_SHELL_MEMORY = "2g"            # memory ceiling, in Docker's format (2g, 1536m, ...)
 DEFAULT_SHELL_PIDS_LIMIT = 512         # processes and threads in the container, `sleep infinity` included
+# Who a commit made inside the sandbox is attributed to (#452, criterion 6). Git refuses to commit
+# without an author, and the sandbox deliberately has none of the operator's git config, so this is
+# what an `OpenBot`-made commit carries unless the operator names themselves. Not a secret, and not
+# read from the host's `~/.gitconfig`: deriving it from there would put the operator's name and
+# e-mail (and only those) into every bot command's environment.
+DEFAULT_SHELL_GIT_IDENTITY = "OpenBot Shell <openbot-shell@users.noreply.github.com>"
 
 
 @dataclass(frozen=True)
@@ -94,6 +104,17 @@ class ShellDockerConfig:
     # server keeps its state and its database, i.e. from what actually distinguishes it; empty means
     # "no identity recorded", and then nothing is swept (see `reclaim`).
     owner: str = ""
+
+    # A GitHub credential for the sandbox (#452, criterion 4), or None for a sandbox with no GitHub
+    # access of its own. The *value* is carried here for the backend to hand to a container and is
+    # never part of the plan's digest: rotating a token must not replace a running container, and an
+    # empty credential must not change what a container records. Described only as a boolean in the
+    # signature's `_pool` — see `credential_pool_entry`.
+    github_token: str = ""
+    # Who a commit made in the sandbox is attributed to (#452, criterion 6), `Name <email>`. Not a
+    # secret, so it is passed as a plain `-e` variable — but still *not* part of the plan's digest,
+    # because it is a value a container reads rather than something that changes how one is built.
+    git_identity: str = ""
 
 
 def _default_uid() -> str:
@@ -301,6 +322,24 @@ class Settings(BaseSettings):
     shell_docker_idle_timeout: float = Field(
         default=DEFAULT_SHELL_IDLE_TIMEOUT,
         validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT"))
+    # A GitHub credential for the sandbox to use, limited to the repositories that credential is
+    # itself limited to (#452, criterion 4): a fine-grained token, or a `gh auth token` from an
+    # account whose access is already scoped. Passed *into* the container, never mounted from the
+    # host, and never the host's `~/.ssh`, `~/.gitconfig` or `~/.config/gh` — those are refused by
+    # the mount rules above and are not read here. SecretStr so an accidental repr/log shows
+    # `**********` rather than the token; the sandbox path deliberately never logs or records the
+    # value (see `shell_container.py`'s credential note). Env only, like the rest of this group:
+    # a bot that could set its own credential through the settings API could hand itself the
+    # operator's access.
+    shell_docker_github_token: SecretStr | None = Field(
+        default=None, validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_GITHUB_TOKEN"))
+    # Who a commit made in the sandbox is attributed to (#452, criterion 6), as `Name <email>`. Git
+    # will not commit without an author and the sandbox has none of the operator's config, so a
+    # default is shipped rather than a failure — set this to your own name and e-mail so a PR a bot
+    # opens carries you. A non-secret, so it is passed as plain `-e` alongside the credential.
+    shell_docker_git_identity: str = Field(
+        default=DEFAULT_SHELL_GIT_IDENTITY,
+        validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_GIT_IDENTITY"))
 
     @property
     def shell_docker_config(self) -> ShellDockerConfig | None:
@@ -324,7 +363,10 @@ class Settings(BaseSettings):
                                  memory=self.shell_docker_memory,
                                  pids_limit=self.shell_docker_pids_limit,
                                  idle_timeout=self.shell_docker_idle_timeout,
-                                 owner=self.shell_docker_owner)
+                                 owner=self.shell_docker_owner,
+                                 github_token=(self.shell_docker_github_token.get_secret_value()
+                                               if self.shell_docker_github_token is not None else ""),
+                                 git_identity=self.shell_docker_git_identity.strip())
 
     @property
     def shell_docker_owner(self) -> str:
