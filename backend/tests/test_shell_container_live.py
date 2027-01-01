@@ -24,14 +24,17 @@ import pytest
 from langchain.tools import ToolRuntime
 
 import openbot.tools.builtin.shell_container as sc
-from openbot.config import ShellDockerConfig
+from openbot.config import DEFAULT_SHELL_DOCKER_IMAGE, ShellDockerConfig
 from openbot.tools.builtin.shell import run_shell
 from openbot.tools.context import RunContext
 
 pytestmark = pytest.mark.docker
 
-# A small image with bash, setsid, git, ps and python3 (the default; override with OPENBOT_TEST_IMAGE).
-IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", "python:3.14-bookworm")
+# The image the product ships and the README tells you to run: this file tests *that* image, not a
+# bare base that lacks the tools the whole feature exists to provide (`gh`, `rg`). Override with
+# OPENBOT_TEST_IMAGE for a smaller image — the tests that need `gh` then skip themselves rather than
+# failing, and the daemon fixture below skips the module if the image cannot be obtained at all.
+IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", DEFAULT_SHELL_DOCKER_IMAGE)
 SENTINEL = "sk-sentinel-in-the-server-environment"
 # #451: the identity a container records, naming the server it belongs to. The `thread` fixture's
 # manager has none (an empty owner sweeps nothing), so the tests that exercise ownership set it.
@@ -56,7 +59,29 @@ def daemon():
     if shutil.which("docker") is None or docker("info", check=False).returncode != 0:
         pytest.skip("Docker is not available")
     if docker("image", "inspect", IMAGE, check=False).returncode != 0:
-        docker("pull", IMAGE)
+        pulled = docker("pull", IMAGE, check=False)
+        if pulled.returncode != 0:
+            # `ghcr.io/regnull/openbot-shell:latest` is published by shell-image.yml on every push to
+            # `main`, and a GHCR package is private until its visibility is set. Before the first
+            # publish, behind a restrictive network, or while the package is still private the pull is
+            # refused — and the four ways out are all the operator's. Skip with them named: a red live
+            # suite under the command the README documents is worse than an explicit skip, and a
+            # *silent* skip would be worse still.
+            pytest.skip(f"{IMAGE} is not present and could not be pulled "
+                        f"({pulled.stderr.strip().splitlines()[-1] if pulled.stderr.strip() else 'pull failed'}). "
+                        "Run `make shell-image` to build it locally, or point OPENBOT_TEST_IMAGE at any "
+                        "image with `bash` and `setsid`")
+
+
+@pytest.fixture(scope="module")
+def image_has_gh():
+    """`gh` is the tool the shipped image adds over a bare base, and one test here needs it for real.
+    Gating on the image's own contents (rather than on which image was chosen) means a legitimate
+    `OPENBOT_TEST_IMAGE` override degrades to a named skip instead of the documented command going red."""
+    if docker("run", "--rm", "--entrypoint", "sh", IMAGE, "-c", "command -v gh",
+              check=False).returncode != 0:
+        pytest.skip(f"{IMAGE} has no `gh`, which this test needs to reach the credential helper; "
+                    f"run `make shell-image` or set OPENBOT_TEST_IMAGE to the shipped image")
 
 
 @pytest.fixture
@@ -235,6 +260,10 @@ async def test_the_servers_own_key_file_beside_the_state_dir_is_hidden(thread, m
     (server / "secret.key").write_text("PROD-SECRET-KEY")
     monkeypatch.chdir(server)
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    # The image, too: this config comes from the real `Settings`, whose default is the published
+    # sandbox image (#452) — correct for an operator, but not an image this run can pull. What is
+    # under test here is the *mask* plan, so the manager's own image is pinned in instead.
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", IMAGE)
     # Cleared on purpose: the default hidden names would cover `secret.key` anyway, so the server's
     # own key would appear protected by the *operator's* list rather than by the server itself.
     # Clearing it proves the key is masked because it is the server's, not because it is named.
@@ -264,6 +293,7 @@ async def test_a_key_file_written_after_the_container_started_is_hidden(thread, 
     (server / ".openbot").mkdir()
     monkeypatch.chdir(server)
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", IMAGE)   # the published default is not pullable here
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")
     from openbot.config import Settings
     config = Settings(_env_file=None).shell_docker_config
@@ -297,6 +327,7 @@ async def test_the_relative_default_env_is_hidden_from_the_servers_working_direc
     (server / ".env").write_text("OPENAI_API_KEY=sk-live-in-the-env-file")
     monkeypatch.chdir(server)
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", IMAGE)   # the published default is not pullable here
     monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", raising=False)
     from openbot.config import Settings
     config = Settings(_env_file=None).shell_docker_config
@@ -1191,3 +1222,140 @@ async def test_criterion_7_a_new_container_is_measured_and_a_reused_one_is_faste
     print(f"\ncriterion 7: new container {cold_ms:.0f}ms, reused {warm_ms:.1f}ms")
     assert warm_ms < cold_ms / 10, \
         f"reuse cost {warm_ms}ms against a {cold_ms}ms cold start: the container was not really reused"
+
+
+# --- #452: the GitHub credential, against the real daemon --------------------------------------------
+#
+# The unit tests prove what the argv and the delivered bytes contain. These prove the two things only a
+# real container can: that the value is in none of the daemon's records (`docker inspect`, including the
+# container's `Config.Env`, and the container's own label), and that the credential really *works* —
+# `git credential fill` and `gh` get the token out of a file nothing else in the container can read.
+#
+# The token here is a fake with a recognisable sentinel: it is never offered to github.com (the tests
+# that would need the network stop at "the credential was produced"), so a real token is not needed and
+# must not be used — a leaked fake costs nothing and still fails these tests loudly if the mechanism
+# changes.
+LIVE_TOKEN = "ghp_LIVE_SENTINEL_7c1f4e"
+
+
+@pytest.fixture
+async def credentialed(tmp_path):
+    """A manager whose sandbox has a credential and an identity, cleaned up after."""
+    manager = sc.ShellContainerManager(ShellDockerConfig(
+        image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=(),
+        github_token=LIVE_TOKEN, git_identity="Live Bot <live-bot@example.invalid>"))
+    thread_id = f"live-cred-{os.urandom(4).hex()}"
+    root = tmp_path / "workspace"
+    root.mkdir()
+    yield manager, thread_id, root
+    await manager.remove(thread_id)
+
+
+async def test_the_credential_is_readable_by_the_command_but_absent_from_every_docker_record(credentialed):
+    """Criterion 5 against the real daemon. `docker inspect` is the record an operator or a log-shipper
+    would read: the container's `Config.Env`, its labels and its mounts must all be free of the token."""
+    manager, thread_id, root = credentialed
+    result = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60,
+                               command="printf 'in-env:%s\\n' \"${GH_TOKEN:-none}\"")
+    assert LIVE_TOKEN in out(result), "the credential did not reach the command at all"
+
+    container = sc.container_name(thread_id)
+    inspect = docker("inspect", container).stdout
+    assert LIVE_TOKEN not in inspect, "the token is in this container's docker-inspect record"
+    # Named individually, because the failure of the whole-string check above would be hard to read.
+    assert LIVE_TOKEN not in docker("inspect", "--format", "{{json .Config.Env}}", container).stdout, \
+        "the token reached the container's Config.Env — the reason `docker run -e` could not be used"
+    assert LIVE_TOKEN not in docker("inspect", "--format", "{{json .Config.Labels}}", container).stdout
+    assert LIVE_TOKEN not in docker("inspect", "--format", "{{json .Mounts}}", container).stdout
+    # And the plan digest that IS on a label matches the plan this manager asked for — the pool's
+    # boolean is an *input* to that digest, so the equality below is what rules out a value in it.
+    labels = docker("inspect", "--format", "{{index .Config.Labels \"" + sc.MASK_LABEL + "\"}}",
+                    container).stdout
+    expected = sc.plan_signature(manager.config, sc.plan_masks(manager.config, root))
+    assert labels.strip() == expected, f"the label is not the plan digest: {labels!r}"
+
+
+async def test_the_credential_file_is_readable_only_by_the_sandbox_user(credentialed):
+    """The tmpfs, its directory and its file are all as narrow as they can be: the directory mode 700
+    owned by the sandbox user and the file mode 600, so **root inside the container** — a different uid,
+    and one whose `CAP_DAC_OVERRIDE` the plan drops — cannot read it. The write is done as the sandbox
+    user for exactly that reason: a file written by the backend's uid would be its own to read.
+
+    This is the property that makes a credential in a shared image acceptable, so it is measured rather
+    than assumed: root is asked, and must be denied."""
+    manager, thread_id, root = credentialed
+    uid, gid = str(os.getuid()), str(os.getgid())
+    result = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60, command=(
+        f"stat -c '%a %u:%g' {sc.SANDBOX_ENV_DIR} {sc.SANDBOX_ENV_FILE}; "
+        f"cat {sc.SANDBOX_ENV_FILE} >/dev/null && echo READABLE"))
+    lines = out(result).splitlines()
+    assert lines[0] == f"700 {uid}:{gid}", \
+        f"the credential directory is not 700 owned by the sandbox user: {lines[0]}"
+    assert lines[1] == f"600 {uid}:{gid}", \
+        f"the credential file is not 600 owned by the sandbox user: {lines[1]}"
+    assert "READABLE" in out(result), "the sandbox could not read its own credential"
+
+    container = sc.container_name(thread_id)
+    # `docker exec --user 0:0` is a real root inside the container, which is the attack this defends
+    # against (a command that escalates, or another process in the same container).
+    root_read = docker("exec", "--user", "0:0", container, "sh", "-c",
+                       f"cat {sc.SANDBOX_ENV_FILE} 2>/dev/null || echo DENIED", check=False)
+    assert LIVE_TOKEN not in root_read.stdout, "root inside the container could read the credential"
+    assert "DENIED" in root_read.stdout, "root was not refused (the check proved nothing)"
+
+
+async def test_git_produces_the_scoped_credential_and_gh_sees_a_token(credentialed, image_has_gh):
+    """Criteria 4 and 6: `git` and `gh` really use it. The `credential fill` output is where the value
+    would go to a remote, so this is the closest check to "the credential works" that does not need the
+    network — and it proves the git side is wired to `gh auth git-credential` rather than to a config
+    file that was never written. `git` reaches that helper *through* `gh`, so both halves need the
+    image to carry it (`image_has_gh`)."""
+    manager, thread_id, root = credentialed
+    result = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60, command=(
+        "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill; echo rc=$?; "
+        "gh auth status 2>&1 | tail -2"))
+    body = text(result)
+    assert "username=x-access-token" in body, f"git did not produce the helper's credential: {body}"
+    assert LIVE_TOKEN in body, "the credential git produced was not the configured token"
+    assert "Logged in to github.com account" not in body  # no real account is implied by a fake token
+    # The identity is in place too, so a commit in this sandbox is attributable (#452 criterion 6).
+    # Read from the environment rather than `git config --get`, which returns nothing here *by design*:
+    # git reads its user.* from a config file and this sandbox has none — that is what `GIT_AUTHOR_*`
+    # is for, and what `test_a_commit_works_in_the_sandbox_with_the_documented_identity` commits with.
+    identity = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60,
+                                 command="printf 'email=%s name=%s\\n' \"$GIT_AUTHOR_EMAIL\" "
+                                         "\"$GIT_AUTHOR_NAME\"; test -e ~/.gitconfig && echo CONFIG || "
+                                         "echo NOCONFIG")
+    assert "email=live-bot@example.invalid name=Live Bot" in out(identity)
+    assert "NOCONFIG" in out(identity), "a git config file was written into the sandbox"
+
+
+async def test_a_sandbox_without_a_credential_has_no_token_and_no_file(thread):
+    """The negative direction, on the real daemon: with no credential configured there is no token and
+    nothing the command can find — so the mechanism is not accidentally always-on.
+
+    Careful with the reason: this fixture's manager carries no identity *either*, which is the only
+    configuration that has no file at all. The shipped default does have an identity, so a default
+    sandbox has the file (holding the identity and no `GH_TOKEN`) — which is what
+    `test_the_shipped_default_configuration_delivers_the_identity_file_and_its_wrapper` pins. What this
+    test proves is the thing that matters here: no token, however the sandbox was built."""
+    manager, thread_id, root = thread
+    result = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60, command=(
+        f"printf 'tok:%s\\n' \"${{GH_TOKEN:-none}}\"; test -e {sc.SANDBOX_ENV_FILE} && echo FILE || echo NOFILE"))
+    assert "tok:none" in out(result)
+    assert "NOFILE" in out(result), "a sandbox with no credential was given a credential file anyway"
+
+
+async def test_a_commit_works_in_the_sandbox_with_the_documented_identity(credentialed):
+    """Criterion 6's mechanism: a `git commit` inside the sandbox, with no git config anywhere, is
+    attributable because the identity arrives through `GIT_AUTHOR_*`/`GIT_COMMITTER_*` from the same
+    file. (`git init` is local; nothing here needs the network.)"""
+    manager, thread_id, root = credentialed
+    result = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60, command=(
+        "git init -q . && echo change > f.txt && git add f.txt && "
+        "git commit -q -m 'a change made in the sandbox' && git log -1 --format='%ae %ce %s'"))
+    assert result.exit_code == 0, f"a commit in the sandbox failed: {text(result)}"
+    assert "live-bot@example.invalid live-bot@example.invalid" in out(result)
+    assert "a change made in the sandbox" in out(result)
+    # The workspace the operator can see really received the commit — this is the README demo's shape.
+    assert (root / "f.txt").read_text() == "change\n"

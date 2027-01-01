@@ -107,6 +107,39 @@ the file tools use. A command's working directory is relative to that mount, unc
   name that resolves to no path at all is refused too, rather than starting a container that
   appears to hide it and does not. All of these come back as `error: ...`.
 
+## The image
+
+The container runs the image named by `OPENBOT_SHELL_DOCKER_IMAGE`. It must have `bash` and
+`setsid`; that is checked once at creation, so a wrong image fails at the first command with a
+message saying so.
+
+The shipped default is **`ghcr.io/regnull/openbot-shell:latest`**, built from
+[`docker/shell-sandbox.Dockerfile`](../../docker/shell-sandbox.Dockerfile) — the image issue #452
+asked for. It adds what the seeded bots reach for on top of a `python:3.14-slim-bookworm` base:
+`bash`, `git`, `gh`, `curl`, Python, `patch`, `rg` (plus `ca-certificates`, `less`, `procps` and
+`util-linux` for `setsid` and `ps`). **Measured size: 284 MB on arm64, 259 MB on x64** — the two
+variants of the same Dockerfile, and far below the ~1.9 GB backend image the server itself runs.
+`gh` comes from GitHub's own apt repository, which publishes both `amd64` and `arm64` packages, so
+one Dockerfile covers both architectures. Build it for your host with `make shell-image`, or rebuild
+and publish both architectures at once with `make shell-image-push`.
+
+Note that the published ref is only there **after a push to `main`** — `.github/workflows/shell-image.yml`
+publishes it when the Dockerfile changes on `main` — and a new GHCR container package is **private** by
+default, which refuses a pull with the same `denied` as an absent one. A default install that meets
+`Head "https://ghcr.io/v2/regnull/openbot-shell/manifests/latest": denied` therefore needs either
+`make shell-image` (the same image, built locally under the same tag) or `OPENBOT_SHELL_DOCKER_IMAGE`
+pointed at an image you already have; the error the sandbox returns names both.
+
+Deliberately **not** in the image: a git config or credential (there is no identity and no token
+inside it — see below), an SSH client or `~/.ssh` (nothing is mounted from the host), the backend's
+own toolchain (Rust/Node build chains, `uv`, the project's dependencies) and the repository itself.
+A thread that needs to clone, install or build does that itself, in the sandbox, from the mount.
+
+Point `OPENBOT_SHELL_DOCKER_IMAGE` at your own image to replace it. An empty value means the shipped
+default, so the default path is unchanged when the setting is unset. An image without `gh` cannot
+open a pull request and one without `git` cannot commit, so the demo walkthrough in the README needs
+those two.
+
 ## Environment and secrets
 
 The command sees **only** a minimal image environment: `PATH`, `HOME`, `USER`, `LOGNAME` and
@@ -118,9 +151,58 @@ The command sees **only** a minimal image environment: `PATH`, `HOME`, `USER`, `
 
 This is stronger than running the command merely as a separate user, because the container's
 own process namespace means the command cannot read the backend's environment out of
-`/proc` either. A variable a command legitimately needs is passed in explicitly; a secret it
-needs (a git token, for example) is mounted as a file or passed per command, never baked into
-the image.
+`/proc` either. A variable a command legitimately needs is passed in explicitly.
+
+### Giving a sandbox a GitHub credential
+
+The one secret the mode *can* deliver is an opt-in GitHub token, and it is **off by default**:
+
+```sh
+OPENBOT_SHELL_DOCKER_GITHUB_TOKEN=github_pat_…      # fine-grained, scoped to chosen repositories
+OPENBOT_SHELL_DOCKER_GIT_IDENTITY='My Bot <bot@example.com>'   # optional commit author
+```
+
+Make it a **fine-grained personal access token limited to the repositories this sandbox may touch**
+(`contents: write` and `pull requests: write` are enough for the README's demo). That limit — not
+anything OpenBot enforces — is what keeps a compromised command's reach small. The host's `~/.ssh`
+and `~/.config/gh` are **never** mounted, and no git config file is written inside the container.
+
+Delivery is deliberately not through either of the two obvious channels:
+
+- `docker run -e GH_TOKEN=…` would put the token in the container's `Config.Env`, which
+  `docker inspect` prints for anyone who can talk to the daemon.
+- `docker exec -e GH_TOKEN=…` would put it in the argv of the host's `docker` client process, where
+  `ps` prints it for any user on the host.
+
+Instead, before the command runs, the server writes the values **over stdin** into a **tmpfs** at
+`/run/openbot-shell-env` inside the container: the directory is mode `700` and the file mode `600`,
+both owned by the sandbox user, so **root inside the container cannot read it** (verified against a
+real daemon) and nothing lands on the host's disk. The command's shell sources that file before
+`exec`ing, which is how `gh` sees `GH_TOKEN` and how `git` reaches `gh`'s credential helper (via
+git's `GIT_CONFIG_*` environment, with `GIT_CONFIG_GLOBAL` pointed at `/dev/null`). Commits get their
+author the same way, through `GIT_AUTHOR_*`/`GIT_COMMITTER_*` from `OPENBOT_SHELL_DOCKER_GIT_IDENTITY`
+(default `OpenBot Shell <openbot-shell@users.noreply.github.com>`); the sandbox has no git config, so
+without an identity a `git commit` fails with "Author identity unknown", and the default exists so
+that it does not.
+
+The token is a `SecretStr` in the settings, so a stray `repr`, log record or `model_dump` prints
+`**********` rather than the value. The record a container carries of its own plan notes only
+*whether* a credential was delivered (`git_credential=0|1`), never the token or a digest of it —
+which is also why turning the setting **on** or **off** replaces an existing container (the boolean
+is part of the plan it is compared against) while **rotating** the token reuses the container:
+delivery happens per command. A container whose identity was emptied as well has *no tmpfs at all*,
+so it could not be handed a token without being remade either. Both settings are environment-only, so
+a bot cannot hand itself the operator's access through the settings API.
+
+Only the **token** is off until you set it. The commit identity has a default, so a default sandbox
+already gets the environment file, its tmpfs and the sourcing wrapper — the file simply carries no
+`GH_TOKEN` line.
+
+The trade-off, stated plainly: once the token is set, **every** `run_shell` command in **every**
+container of that server can read the whole token — the file is per container, not per command or
+per thread-task — and can push to every repository the token covers. It is never written to logs,
+run events or the workspace, but it is readable by the commands it exists for. Leave it unset unless
+a thread genuinely needs to push, and scope the token narrowly when you set it.
 
 ## Network
 
@@ -220,6 +302,13 @@ several things stay outside it:
 - **The workspace mount is shared.** A command can write anything you can in the thread's
   working directory (that is the point), and it can leave a symlink that a file tool later
   follows.
+- **A configured GitHub credential, within that token's own scope.** With
+  `OPENBOT_SHELL_DOCKER_GITHUB_TOKEN` unset — the default — the sandbox holds no credential and can
+  reach no repository. Once it is set, every `run_shell` command in every container of the server can
+  read the full token (the file is per container, not per command) and push to every repository that
+  token covers. That repository scope, set on GitHub when you mint the token, *is* the confinement;
+  OpenBot does not narrow it further. See
+  [Giving a sandbox a GitHub credential](#giving-a-sandbox-a-github-credential).
 - **The database and the server's key files are hidden by masks, not by the mount.** The state
   directory is masked (tmpfs) wherever it resolves inside the mount; the server's own key files
   (`SECRET_KEY_FILE`, and the legacy `MCP_TOKEN_KEY_FILE`) are masked the same way wherever they land

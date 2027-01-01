@@ -1,4 +1,4 @@
-.PHONY: dev backend frontend app electron electron-release electron-package github-release test smoke build run lint setup reset_db sync_bots --include-llm-call-details
+.PHONY: dev backend frontend app electron electron-release electron-package github-release test smoke build run lint setup reset_db sync_bots shell-image shell-image-push --include-llm-call-details
 
 ELECTRON_DETAIL_ARGS := $(if $(filter --include-llm-call-details,$(MAKECMDGOALS)),--include-llm-call-details,)
 ELECTRON_ROOT_ARGS := $(if $(strip $(ROOT_DIRECTORY)),--root-directory "$(ROOT_DIRECTORY)",)
@@ -49,6 +49,12 @@ test:           ## run backend, launcher script and frontend test suites (live p
 	cd backend && uv run pytest -q
 	cd backend && uv run pytest -q ../scripts
 	cd frontend && pnpm test && pnpm typecheck
+
+shell-image:    ## build the default shell-sandbox image (docker/shell-sandbox.Dockerfile) for this host and print its size
+	scripts/build-shell-image.sh
+
+shell-image-push: ## build and push the shell-sandbox image for linux/amd64 and linux/arm64 to ghcr.io (needs a registry login)
+	scripts/build-shell-image.sh --all-platforms --push
 
 smoke:          ## run the live provider smoke tests -- these call real APIs and cost money
 	cd backend && uv run pytest -m smoke -v

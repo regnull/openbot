@@ -8,7 +8,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 
 import openbot.tools.builtin.shell_container as sc
-from openbot.config import Settings
+from openbot.config import DEFAULT_SHELL_DOCKER_IMAGE, Settings
 from openbot.logsetup import configure_logging
 from openbot.main import create_app
 
@@ -138,11 +138,11 @@ async def test_startup_logs_the_container_mode(settings, caplog, monkeypatch):
     monkeypatch.setattr(sc, "_docker", no_docker)
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
     monkeypatch.setattr(settings, "shell_docker", True)
-    monkeypatch.setattr(settings, "shell_docker_image", "python:3.14-bookworm")
+    monkeypatch.setattr(settings, "shell_docker_image", DEFAULT_SHELL_DOCKER_IMAGE)
     caplog.set_level(logging.INFO, logger="openbot")
     app = create_app(settings)
     async with LifespanManager(app):
         pass
     assert reclaimed, "the startup hook was not called, so the stub proves nothing"
     line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("startup:"))
-    assert "shell_docker=python:3.14-bookworm" in line, "the log did not say the sandbox was on"
+    assert f"shell_docker={DEFAULT_SHELL_DOCKER_IMAGE}" in line, "the log did not say the sandbox was on"

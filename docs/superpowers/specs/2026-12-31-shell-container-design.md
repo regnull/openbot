@@ -81,7 +81,16 @@ namespace.
 
 The backend does not forward its own environment. A thread that needs a variable gets it from an explicit
 allowlist (the `-e` set), never from `os.environ`. A secret a command legitimately needs (a git token,
-#452) is mounted as a file or passed per-exec, never baked into the image.
+#452) is **not** passed either way: it would sit in the container's `Config.Env` (readable via `docker
+inspect`) as a `docker run -e`, and in the host `docker` client's argv (readable via `ps`) as a `docker
+exec -e`. It is instead written **over stdin** into a mode-600 file in a mode-700 tmpfs directory
+(`/run/openbot-shell-env`) owned by the sandbox user, so it is readable by the sandbox user's own
+commands — never by root inside the container, and never on the host's disk. The command's shell sources
+that file before `exec`, which is how `gh` sees `GH_TOKEN` and how `git` reaches `gh`'s credential helper
+(through git's `GIT_CONFIG_*` environment, not a config file). The same channel carries the sandbox's git
+identity (`OPENBOT_SHELL_DOCKER_GIT_IDENTITY`, plain text). The token itself is a `SecretStr`, so it does
+not print from `repr`/`model_dump`, and the container's plan record carries only whether a credential was
+delivered — never the token or a digest of it.
 
 ## 5. Network
 
@@ -168,12 +177,21 @@ backend itself.
   workspace is a bind mount and takes whatever the host filesystem allows, and `/tmp` inside the
   container is only as small as the tmpfs makes it.
 - **The host Docker daemon**, if the backend is given the socket, is not confined at all (section 6).
+- **A configured GitHub credential** (#452), once set: the file is per container, not per command, so every
+  `run_shell` command in every container of that server can read the whole token. What confines it is the
+  token's own fine-grained repository scope on GitHub's side, not anything OpenBot enforces; unset (the
+  default) means no credential exists in the sandbox. It is absent from logs, run events, `docker inspect`,
+  `ps` and the workspace.
 
 ## Follow-ups
 
 - #449 — prototype: the tool layer, `docker exec`, one container per thread.
 - #450 — network policy.
 - #451 — reuse, cleanup and resource limits.
-- #452 — default image and git credentials.
+- #452 — default image and git credentials. **Shipped**: the image is
+  [`docker/shell-sandbox.Dockerfile`](../../../docker/shell-sandbox.Dockerfile) →
+  `ghcr.io/regnull/openbot-shell:latest` (284 MB arm64 / 259 MB x64, one multi-arch build), and the
+  credential/identity travel over stdin into a tmpfs as described in section 4. Set with
+  `OPENBOT_SHELL_DOCKER_IMAGE` / `_GITHUB_TOKEN` / `_GIT_IDENTITY`, all environment-only.
 - A **network per thread** (named in section 8): the egress network currently carries every thread's
   container, so threads are not isolated from one another. Owned by no issue yet.
