@@ -8,6 +8,7 @@ from pathlib import Path
 from langchain.tools import ToolRuntime, tool
 
 from openbot.tools.builtin.git_for_windows import INSTALL_HINT, find_git_patch
+from openbot.tools.builtin.shell_container import ShellContainerError
 from openbot.tools.builtin.workspace import STATE_DIR, cap, resolve_in_workspace
 from openbot.tools.context import RunContext
 
@@ -333,6 +334,33 @@ async def edit_file(
         )
 
 
+async def _run_patch_in_container(runtime: ToolRuntime[RunContext], containers, *,
+                                  patch_content: str, path: Path | None, dry_run: bool,
+                                  backup: bool, strip_level: int) -> str:
+    """`patch_file` with OPENBOT_SHELL_DOCKER set: the patch is applied by `patch(1)` inside the
+    thread's container (#456).
+
+    A failure to reach or make the container is an error result, never a fallback to the host
+    (design section 4) — the same contract `run_shell` keeps, so a misconfigured sandbox cannot
+    silently turn a confined patch into an unconfined one."""
+    try:
+        result = await containers.patch(thread_id=runtime.context.thread_id,
+                                        workspace_root=runtime.context.workspace_root,
+                                        path=path, patch_content=patch_content, dry_run=dry_run,
+                                        backup=backup, strip_level=strip_level)
+    except ShellContainerError as e:
+        return f"error: {e}"
+    if result.timed_out:
+        return "error: patch command timed out after 30s"
+    stdout_text = result.stdout.decode(errors="replace").strip()
+    stderr_text = result.stderr.decode(errors="replace").strip()
+    if result.exit_code != 0:
+        details = stderr_text or stdout_text or "(no output)"
+        return f"error: patch failed (exit {result.exit_code}): {details}"
+    # Same summary shape the host path returns, so a bot sees one format either way.
+    return stdout_text or "patch applied"
+
+
 async def _apply_patch_command(
     patch_content: str,
     path: str | None,
@@ -431,6 +459,16 @@ async def patch_file(
         p = resolve_in_workspace(runtime.context.workspace_root, path)
     except ValueError as e:
         return f"error: {e}"
+    containers = runtime.context.shell_containers
+    if containers is not None:
+        # OPENBOT_SHELL_DOCKER (#456): `patch(1)` runs in the thread's container, the same one
+        # `run_shell` uses. Nothing below this point patches on the host — every failure comes back
+        # as an error result.
+        return await _run_patch_in_container(
+            runtime, containers,
+            patch_content=diff_input,  # type: ignore[arg-type]
+            path=p if p.is_file() else None,
+            dry_run=dry_run, backup=backup, strip_level=strip_level)
     return await _apply_patch_command(
         patch_content=diff_input,  # type: ignore[arg-type]
         path=str(p) if p.is_file() else None,

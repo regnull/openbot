@@ -45,9 +45,9 @@ A good rule: flag anything destructive or outward-facing (writing files, shell c
 opening pull requests, sending messages). The seeded QA bot asks before merging for exactly
 this reason.
 
-> Shell commands are gated by approval, and `run_shell` additionally has an opt-in container
-> mode (off by default; with it off the command runs on the host as the server user, and
-> `patch_file` always runs on the host) — see [The shell sandbox](shell-sandbox.md). The
+> Shell commands are gated by approval, and `run_shell` and `patch_file` additionally have an
+> opt-in container mode (off by default; with it off both run on the host as the server user) —
+> see [The shell sandbox](shell-sandbox.md). The
 > confinement is separate from approval: approval is the only gate on *whether* a bot may run
 > the tool, and the container mode is what confines the command once it does.
 

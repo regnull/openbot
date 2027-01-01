@@ -1,23 +1,24 @@
 # The shell sandbox
 
-This page explains the **opt-in container mode** for `run_shell`: how it confines a command, and
-what that confinement does and does not cover. The mode is **off by default** and turned on only
-through the environment (`OPENBOT_SHELL_DOCKER=1`, see
+This page explains the **opt-in container mode** for `run_shell` and `patch_file`: how it confines
+them, and what that confinement does and does not cover. The mode is **off by default** and turned
+on only through the environment (`OPENBOT_SHELL_DOCKER=1`, see
 [Running shell commands in a container](../../README.md#running-shell-commands-in-a-container));
-with it off, `run_shell` runs on the host as the server user. `patch_file` still runs on the host
-in either case. The startup log line says which of the two is in force — `shell_docker=off`, or
+with it off, both tools run on the host as the server user. The startup log line says which of the
+two is in force — `shell_docker=off`, or
 `shell_docker=<image>` when the mode is on — so an operator can tell from the log rather than by
 running a command and reading where it landed.
 
-If a bot has `run_shell` and you have not read this page, read it now: the sandbox is real
-but partial, and [What is not confined](#what-is-not-confined) is the part that matters most.
+If a bot has `run_shell` or `patch_file` and you have not read this page, read it now: the sandbox
+is real but partial, and [What is not confined](#what-is-not-confined) is the part that matters most.
 
 ## What it is, and what it protects you from
 
-`run_shell` runs whatever command a bot asks for. Left bare, that is a shell on your
-machine: the command could read your database, `secret.key`, your provider API keys and
-everything else the server can reach. The sandbox runs each command in a **container**, so
-the command does not get those things by default:
+`run_shell` runs whatever command a bot asks for, and `patch_file` applies a diff a bot hands it.
+Left bare, both are executed on your machine by the server: a command could read your database,
+`secret.key`, your provider API keys and everything else the server can reach, and `patch_file`
+writes through the server's own filesystem access. The sandbox runs them in a **container**, so
+neither gets those things by default:
 
 - **Its own filesystem and process tree.** The command cannot see the backend's files,
   `/proc` entries, MCP servers or the file tools' process — they are in different namespaces.
@@ -35,9 +36,9 @@ in that thread.
 
 One container per **thread**, created on demand and kept for the thread's life:
 
-1. **Created lazily** on the first `run_shell` command in a thread. A thread that
-   never runs a command never gets a container. If two runs for the thread start at once,
-   only one container is created.
+1. **Created lazily** on the first `run_shell` command or `patch_file` call in a thread. A thread that
+   never runs a command or a patch never gets a container. If two runs for the thread start at
+   once, only one container is created.
 2. **Reused** for every later command in that thread, and for every run. Nothing is
    reloaded between commands, so files an earlier command left behind are still there — unless a
    file the plan hides appears in the workspace afterwards, which replaces the container (and
@@ -51,6 +52,18 @@ One container per **thread**, created on demand and kept for the thread's life:
    recreating it — so the thread keeps its files either way.
 5. **A backend restart reclaims containers** rather than duplicating them: containers whose
    thread still exists are adopted, and any left over from a crash are removed.
+
+## Which tools use it
+
+Two tools run in the container: **`run_shell`** (the command) and **`patch_file`** (the diff, applied
+by the container's own `patch(1)`). Both use the thread's one container, so a patch and the command
+that reads its result see the same files; the diff travels to the container on stdin, never as an
+argument, so it is not visible in the host's process list or in the container's records. When the mode
+is **off**, both run on the host as before. If the container cannot be reached, `patch_file` returns
+`error: ...` and does **not** fall back to the host — the same contract `run_shell` keeps. Everything
+else a bot can call for files (`read_file`, `write_file`, `edit_file`, `search_code`) is in-process and
+confined to the workspace by path resolution instead; see
+[What is not confined](#what-is-not-confined).
 
 ## Resource limits and isolation
 
@@ -198,7 +211,7 @@ Only the **token** is off until you set it. The commit identity has a default, s
 already gets the environment file, its tmpfs and the sourcing wrapper — the file simply carries no
 `GH_TOKEN` line.
 
-The trade-off, stated plainly: once the token is set, **every** `run_shell` command in **every**
+The trade-off, stated plainly: once the token is set, **every** command and patch in **every**
 container of that server can read the whole token — the file is per container, not per command or
 per thread-task — and can push to every repository the token covers. It is never written to logs,
 run events or the workspace, but it is readable by the commands it exists for. Leave it unset unless
@@ -281,8 +294,8 @@ proxy is what decides whether it works, and the note above is what says why it d
 
 ## What is not confined
 
-The sandbox confines **`run_shell` commands**. It is not a confinement of the backend, and
-several things stay outside it:
+The sandbox confines **`run_shell` commands and `patch_file` patches**. It is not a confinement of
+the backend, and several things stay outside it:
 
 - **Threads on the same egress network are not isolated from each other.** In `egress` mode every
   thread's container joins the one internal network, so one thread's command can reach another's
@@ -292,11 +305,12 @@ several things stay outside it:
 - **The kernel is shared.** A container is namespaces and cgroups, not a virtual machine. A
   kernel bug is an escape route. Hardening that would take gVisor or Firecracker, which
   OpenBot does not use.
-- **The file tools, `patch_file`, MCP servers and CLI bots still run as the backend.** Only
-  `run_shell` commands move into the container. `read_file`, `write_file`, `search_code`,
-  `patch_file` and friends are in-process; MCP servers and CLI-backed bots are separate processes
-  that belong to the backend, with the backend's rights. (Containerising `patch_file` is a named
-  follow-up ([#456](https://github.com/regnull/openbot/issues/456)), not yet shipped.) See
+- **The file tools, MCP servers and CLI bots still run as the backend.** `read_file`, `write_file`,
+  `search_code` and friends are in-process; MCP servers and CLI-backed bots are separate processes
+  that belong to the backend, with the backend's rights. `patch_file` is containerised (#456) along
+  with `run_shell`: when the mode is on it is applied by the **container's** `patch(1)` in the same
+  per-thread container, and when the mode is off by the host's, exactly as before. So the two tools a
+  bot uses to run arbitrary commands are covered; the file tools are not. See
   [Tools and plugins](../../README.md#tools-and-plugins) and
   [MCP servers](../../README.md#mcp-servers).
 - **The workspace mount is shared.** A command can write anything you can in the thread's
@@ -304,7 +318,7 @@ several things stay outside it:
   follows.
 - **A configured GitHub credential, within that token's own scope.** With
   `OPENBOT_SHELL_DOCKER_GITHUB_TOKEN` unset — the default — the sandbox holds no credential and can
-  reach no repository. Once it is set, every `run_shell` command in every container of the server can
+  reach no repository. Once it is set, every command and patch in every container of the server can
   read the full token (the file is per container, not per command) and push to every repository that
   token covers. That repository scope, set on GitHub when you mint the token, *is* the confinement;
   OpenBot does not narrow it further. See
@@ -357,7 +371,8 @@ own your host."*
 
 ## Where to go next
 
-- Decide which bots may run commands → [Bots](bots.md) and [Approvals and questions](approvals.md).
+- Decide which bots may run commands or apply patches → [Bots](bots.md) and
+  [Approvals and questions](approvals.md).
 - The full trust model and security notes → [README → Trust model / security](../../README.md#trust-model--security).
 - Configuration tables (`.env` and Settings) → [README → Configuration](../../README.md#configuration).
 - Contributor-level design → [docs/architecture.md](../architecture.md).

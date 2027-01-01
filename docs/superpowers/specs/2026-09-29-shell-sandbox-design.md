@@ -57,7 +57,9 @@ running as the server user. Unset, nothing changes.
   27.5.1, where the bind mount hides ownership.
 - The image is about 1.9 GB, because it uses the full Python image so bots have git, curl and pip.
   A slim image with those installed would be smaller.
-- `patch_file`, the file tools and MCP servers run as the backend (root, in the container). The
+- `patch_file`, the file tools and MCP servers run as the backend (root, in the container), except
+  `patch_file` when the per-thread container mode of
+  [the later note](2026-12-31-shell-container-design.md) is on. The
   file tools check paths before writing, but a process the shell user left running could still race
   them with a symlink. Running the whole backend as a non-root user would close that.
 - The kernel is shared.

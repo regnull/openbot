@@ -155,12 +155,19 @@ starts a process is out of scope for this note and stays as it is:
 So this note confines the two tools a bot uses to run arbitrary commands; it is not a confinement of the
 backend itself.
 
+Both halves are shipped: `run_shell` in #449/#450/#451/#452 and `patch_file` in #456. `patch_file`
+builds the container's command from the same `prepare`/`finish` pair `run_shell` uses, so the patch
+lands in the thread's one container, and pipes the diff on the exec's **stdin** rather than as an
+argument — a diff is file contents, and the rule the sandbox's credential follows applies to it too. A
+container it cannot reach is an error result, never a host fallback.
+
 ## 8. What is still not confined
 
 - **The kernel is shared.** A container is namespaces and cgroups, not a VM; a kernel bug is an escape.
   gVisor or Firecracker would close that and are out of scope.
 - **The file tools, MCP servers and CLI bots still run as the backend**, in the backend's container, with
-  the backend's rights — the earlier note's gap, unchanged.
+  the backend's rights — the earlier note's gap, unchanged. `patch_file` is no longer one of them (#456):
+  with the mode on it runs in the thread's container.
 - **The workspace bind mount is shared** with the host and the backend, so a command can write anything the
   operator can in that directory (that is the point), including a symlink the file tools could later
   follow.
