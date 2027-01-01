@@ -807,6 +807,82 @@ async def test_the_proxy_container_is_not_swept_up_by_reclaim(tmp_path, egress_n
         await manager.remove(thread_id)
 
 
+async def test_a_proxy_the_daemon_reports_as_created_is_waited_for_not_removed(tmp_path, egress_net):
+    """Blocker B on a real daemon: the `.State.Running` sample is `false` for a container another server
+    has created but not yet started, and the old code read that as a dead proxy and `rm -f`ed it. The
+    winner then found its own container gone and blamed the image, while this server started a second
+    proxy in its place. A container in that state, carrying *this* plan, must instead be waited for, and
+    it must still be the same container afterwards — see the id, because a `rm` + `run` would change it.
+    """
+    name = sc.proxy_name(EGRESS_NETWORK)
+    wanted = sc.proxy_signature(egress_thread(tmp_path)[0].config)
+    docker("rm", "-f", name, check=False)
+    # Created but not started: exactly the shape the daemon reports during another server's `docker run`.
+    created = docker("create", "--name", name, "--label", f"{sc.PROXY_LABEL}={wanted}",
+                     "--network", EGRESS_NETWORK, "--entrypoint", "sleep", IMAGE, "infinity").stdout.strip()
+    assert docker("inspect", "-f", "{{.State.Status}}", name).stdout.strip() == "created", \
+        "the fixture did not produce the created state this test is about"
+    manager, _thread_id, _root = egress_thread(tmp_path)
+    import threading
+    starter = threading.Timer(0.5, lambda: docker("start", name))
+    starter.start()
+    try:
+        await manager._ensure_network()       # must not raise, and must not remove the winner's container
+        left = docker("inspect", "-f", "{{.Id}}", name, check=False)
+        assert left.returncode == 0, "the other server's proxy was removed instead of waited for"
+        assert left.stdout.strip() == created, \
+            "the proxy was replaced rather than adopted, so the other server lost its container"
+        assert docker("inspect", "-f", "{{.State.Running}}", name).stdout.strip() == "true"
+    finally:
+        starter.cancel()
+        docker("rm", "-f", name, check=False)
+
+
+async def test_a_proxy_of_another_plan_is_refused_rather_than_removed(tmp_path, egress_net):
+    """Blocker A on a real daemon. Two servers may be configured differently and the proxy's name comes
+    from the network alone, so a container of another plan is not this command's to remove: the old
+    adopt-on-conflict removed it, the owner started it again, and each removed the other's — the churn
+    the review measured. Refused, with the container left standing for its owner."""
+    name = sc.proxy_name(EGRESS_NETWORK)
+    other = sc.proxy_signature(egress_thread(tmp_path, allow=("example.org",))[0].config)
+    docker("rm", "-f", name, check=False)
+    docker("create", "--name", name, "--label", f"{sc.PROXY_LABEL}={other}",
+           "--network", EGRESS_NETWORK, "--entrypoint", "sleep", IMAGE, "infinity")
+    manager, _, _ = egress_thread(tmp_path)
+    try:
+        with pytest.raises(sc.ShellContainerError, match="another OpenBot server"):
+            await manager._ensure_network()
+        survives = docker("inspect", "-f", f'{{{{index .Config.Labels "{sc.PROXY_LABEL}"}}}}',
+                          name, check=False)
+        assert survives.returncode == 0, "the other server's proxy was removed rather than left alone"
+        assert survives.stdout.strip() == other
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
+async def test_two_servers_racing_for_the_proxy_do_not_churn_it(tmp_path, egress_net):
+    """The cross-server race, against the real daemon. The per-network lock covers one server only, so
+    two managers — the in-process stand-in for two servers, each with its *own* lock, which is the only
+    thing serialising them — are run against the same name repeatedly, with the proxy removed between
+    rounds. Before the fix the loser's `.State.Running` sample read `false` during the winner's start
+    window, so it removed the winner's container and the winner failed with `... needs python3`; the
+    review measured 16/24, 13/24 and 16/20 rounds clean. Every round must now end with one proxy and no
+    refusal at all."""
+    name = sc.proxy_name(EGRESS_NETWORK)
+    rounds = 6
+    failures: list[str] = []
+    for _ in range(rounds):
+        docker("rm", "-f", name, check=False)
+        managers = [egress_thread(tmp_path)[0], egress_thread(tmp_path)[0]]
+        outcomes = await asyncio.gather(*[m._ensure_network() for m in managers],
+                                         return_exceptions=True)
+        failures += [f"{type(o).__name__}: {o}" for o in outcomes if isinstance(o, BaseException)]
+        up = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}").stdout.split()
+        assert up == [name], f"expected one proxy, found {up}"
+    docker("rm", "-f", name, check=False)
+    assert not failures, f"{len(failures)}/{rounds} rounds were refused: {failures}"
+
+
 async def test_a_real_unit_test_run_does_not_delete_the_developers_egress_proxy(thread):
     """The #449 lesson applied to this feature: the unit tests that switch the container mode *on* now
     also start a proxy, and `reclaim` at startup removes labelled containers. A proxy left on this

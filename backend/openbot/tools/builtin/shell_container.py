@@ -252,6 +252,17 @@ def proxy_signature(config: ShellDockerConfig) -> str:
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
+def _proxy_conflict(name: str, recorded: str, wanted: str) -> ShellContainerError:
+    """The error for a proxy name another server holds with a different plan. On a shared daemon two
+    servers may be configured differently, and the name is derived from the network alone, so the loser
+    of the race must fail its command rather than remove the winner's proxy and break *its* commands
+    (#450 review, blocker A). Fail closed, and name both plans so the operator can see why."""
+    return ShellContainerError(
+        f"the shell sandbox's egress proxy {name} is held by another OpenBot server on this daemon with "
+        f"a different plan ({recorded or 'nothing'}); this command needs {wanted}. Run the servers with "
+        "the same shell-sandbox egress settings, or give each one its own network")
+
+
 def proxy_source() -> str:
     """The egress proxy's program, read from the module beside this one so there is a single copy and
     it is the one the unit tests exercise. Sent to the daemon as `python -c <source>`, which keeps the
@@ -637,42 +648,127 @@ class ShellContainerManager:
         """Bring up the allowlisting proxy for this egress network if it is not already running. The
         start is serialised per network (`_proxy_lock`) so concurrent first commands cannot race on the
         container name. It is one per network, not per thread: every container on the network shares it,
-        and so does a second server on the same daemon. It is attached to the internal network under
-        the fixed alias the commands' proxy variables point at, and to the default bridge — the only
-        route it, and so an allowed command, has off the internal network. Its allowlist is the
-        config's, so a changed allowlist is a changed container: the proxy is replaced rather than
-        reused when the plan it records no longer matches (the same rule the per-thread containers
-        follow)."""
+        and so does a second server on the same daemon — whose own lock cannot serialise with ours, so
+        what the name holds is judged by the *container's* record rather than by our bookkeeping. It is
+        attached to the internal network under the fixed alias the commands' proxy variables point at,
+        and to the default bridge — the only route it, and so an allowed command, has off the internal
+        network. Its allowlist is the config's, so a changed allowlist is a changed container: the proxy
+        is replaced rather than reused when the plan it records no longer matches (the same rule the
+        per-thread containers follow), while a container another server is in the middle of starting is
+        waited for rather than removed."""
         async with self._proxy_lock(self.config.egress_network):
             await self._start_proxy()
+
+    async def _proxy_state(self, name: str) -> tuple[bool, str, str] | None:
+        """What the container called `name` is, as `(running, status, recorded plan)`, or None when the
+        name is free.
+
+        The *status* is read as well as `.State.Running` because one running sample cannot tell another
+        server's `create`→`start` window from a proxy that died: the daemon reports the first as
+        `created`, and it holds the name and is about to serve this plan, while the second (`exited`,
+        `dead`) has to be replaced. Judging on the sample alone is what used to `rm -f` the winner's
+        container mid-start (#450 review, blockers A and B)."""
+        done = await _docker("inspect", "-f",
+                             f'{{{{.State.Running}}}}|{{{{.State.Status}}}}|'
+                             f'{{{{index .Config.Labels "{PROXY_LABEL}"}}}}', name)
+        if done.rc != 0:
+            return None
+        parts = done.out.strip().split("|")
+        parts += [""] * (3 - len(parts))
+        return parts[0].strip() == "true", parts[1].strip(), parts[2].strip()
+
+    async def _wait_proxy_up(self, name: str, wanted: str) -> bool:
+        """Wait for a proxy another server is bringing up to reach a running state. Bounded, and it
+        gives up the moment the name changes plan or the container stops *starting* (a `created` or
+        `restarting` container is on its way up; `exited` or `dead` is not, and the caller replaces it),
+        so a start that never comes up does not hold the command for the whole timeout."""
+        deadline = asyncio.get_running_loop().time() + READY_TIMEOUT
+        while asyncio.get_running_loop().time() < deadline:
+            state = await self._proxy_state(name)
+            if state is None or state[2] != wanted:
+                return False                    # gone, or a different plan took the name
+            if state[0]:
+                return True
+            if state[1] not in ("created", "restarting"):
+                return False
+            await asyncio.sleep(READY_POLL)
+        return False
+
+    async def _adopt_ready_proxy(self, name: str, wanted: str, *, lost_race: bool) -> bool:
+        """Deal with whatever already holds the proxy's name before the caller `docker run`s it.
+
+        Returns True when the name holds the proxy this command needs — either one this plan already
+        started, or one *another* server is bringing up right now, which is waited for rather than
+        removed. Returns False when the caller should `docker run` the name: it is then free, or what
+        held it has just been removed here.
+
+        `lost_race` says this process's own `docker run` has already failed on the name, so what holds
+        it belongs to another server that won the race. Its lock cannot serialise with ours, and two
+        servers on one daemon can be configured differently, so a container of another plan is *not*
+        ours to remove: this command fails closed and names both plans instead (the churn the review
+        measured — each server removing the other's proxy — is how that used to end)."""
+        state = await self._proxy_state(name)
+        if state is None:
+            return False
+        running, status, recorded = state
+        if recorded == wanted:
+            if running:
+                return True
+            if status in ("created", "restarting"):
+                # Another server's `docker run` holds the name with this plan and has not finished
+                # bringing it up: wait for it. Removing it here is what used to kill the winner's
+                # container mid-start, after which the winner reported its own death as a broken image
+                # (`... needs python3`), while this command started a second proxy in its place.
+                if await self._wait_proxy_up(name, wanted):
+                    log.info("adopted egress proxy %s while another server started it", name)
+                    return True
+                # It never came up. Judge the name afresh: only a container of a *different* plan is
+                # another server's to keep, and the `rm` below would break its owner.
+                state = await self._proxy_state(name)
+                if state is not None and state[2] != wanted:
+                    raise _proxy_conflict(name, state[2], wanted)
+        elif lost_race or status in ("created", "restarting"):
+            # Another server's proxy, from either side of a race: our `run` just lost the name to it, or
+            # it is still being created — in flight, so not ours to remove.
+            raise _proxy_conflict(name, recorded, wanted)
+        # Anything else that does not record this plan is a leftover of *our* own: a proxy the previous
+        # allowlist, image or mode left behind, which is replaced so a changed setting takes effect (and
+        # is what a restarted server does with the proxy it previously started). It cannot be told apart
+        # from another server's running proxy by its record, and refusing would break that documented
+        # replacement, so a *running* container of an unknown plan is replaced rather than refused.
+        log.info("replacing egress proxy %s: it records %s, but the plan asks for %s", name,
+                 recorded or "nothing", wanted)
+        await _docker("rm", "-f", name)
+        return False
 
     async def _start_proxy(self) -> None:
         name = proxy_name(self.config.egress_network)
         wanted = proxy_signature(self.config)
-        state = await _docker("inspect", "-f",
-                             f'{{{{.State.Running}}}}|{{{{index .Config.Labels "{PROXY_LABEL}"}}}}', name)
-        if state.rc == 0:
-            running, _, recorded = state.out.strip().partition("|")
-            if running == "true" and recorded == wanted:
+        # At most two passes. The second follows our `rm -f` of a dead or stale proxy, or a
+        # `docker run` that lost the name to another server — so losing that race once is expected
+        # rather than an error, and the second pass judges what took the name.
+        for attempt in range(2):
+            if await self._adopt_ready_proxy(name, wanted, lost_race=attempt > 0):
                 return
-            log.info("replacing egress proxy %s: it records %s, but the plan asks for %s", name,
-                     recorded or "nothing", wanted)
-            await _docker("rm", "-f", name)
-        done = await _docker(
-            "run", "-d", "--name", name,
-            "--label", f"{PROXY_LABEL}={wanted}",
-            "--network", self.config.egress_network, "--network-alias", PROXY_ALIAS,
-            "--entrypoint", "python", self.config.image, "-c", proxy_source(), "--port",
-            str(EGRESS_PORT), "--allow", ",".join(self.config.allow_hosts), timeout=CREATE_TIMEOUT)
+            done = await _docker(
+                "run", "-d", "--name", name,
+                "--label", f"{PROXY_LABEL}={wanted}",
+                "--network", self.config.egress_network, "--network-alias", PROXY_ALIAS,
+                "--entrypoint", "python", self.config.image, "-c", proxy_source(), "--port",
+                str(EGRESS_PORT), "--allow", ",".join(self.config.allow_hosts), timeout=CREATE_TIMEOUT)
+            if done.rc == 0:
+                break
+            if await self._proxy_state(name) is None:
+                # Nothing took the name, so the failure was the daemon's own (an image it cannot use,
+                # say) and another `run` would fail the same way: the error below is the one to report.
+                break
         if done.rc != 0:
-            # A second server on the same daemon has its own lock and can win the race for the name
-            # between our `rm` and this `run`. If what is there now records *this* plan, it is the proxy
-            # this command needs — adopt it rather than failing the command on someone else's success.
-            adopted = await _docker("inspect", "-f",
-                                    f'{{{{.State.Running}}}}|{{{{index .Config.Labels "{PROXY_LABEL}"}}}}', name)
-            if adopted.rc == 0 and adopted.out.strip() == f"true|{wanted}":
-                log.info("adopted egress proxy %s started by another server", name)
-                return
+            # Two servers on one daemon can be configured differently, and the name is derived from the
+            # network alone: if what holds it now serves another plan, that is the cause to report, not
+            # the `docker run` hint the daemon printed underneath it.
+            state = await self._proxy_state(name)
+            if state is not None and state[2] != wanted:
+                raise _proxy_conflict(name, state[2], wanted)
             raise ShellContainerError(
                 f"could not start the shell sandbox's egress proxy ({self.config.image}): {_why(done)}")
         proxy_id = done.out.strip()
