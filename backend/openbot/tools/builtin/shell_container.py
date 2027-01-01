@@ -1282,49 +1282,69 @@ class ShellContainerManager:
         """Run one command in the thread's container. Raises ShellContainerError when it cannot be
         run there at all; a command that itself fails, times out or is cancelled comes back as a
         ShellResult (a cancel re-raises, after the tree inside is stopped)."""
-        container_id = await self._ensure(thread_id, workspace_root)
-        workdir = WORKSPACE
-        if cwd is not None:
-            relative = cwd.resolve().relative_to(Path(workspace_root).resolve())
-            if relative.parts:
-                workdir = f"{WORKSPACE}/{relative.as_posix()}"
-        pgid_file = f"{EXEC_PGID_DIR}/openbot-exec-{uuid.uuid4().hex}.pgid"
-        # Stamped before the command runs, so the proxy's refusals read back afterwards are the ones
-        # this command caused (the proxy is shared; the timestamp is what makes the note thread-local).
-        started = time.time()
+        # Claim the thread and stamp its clock *before* `_ensure`, and drop the claim from a `finally`
+        # that wraps the whole body. `_ensure` awaits — it may `rm -f` and remake the container (its
+        # mask plan no longer fitting, a dead one, a limit that killed it) — and a sweep landing in that
+        # window would otherwise remove the very container this command is on its way to exec into. The
+        # claim also keeps the thread's *old* container off the sweeper's list while the new one is
+        # being made.
+        #
+        # The claim must be dropped however the body ends, including an exception: a `_spawn` failure
+        # that left the count at 1 would keep the thread claimed for the life of the process, and that
+        # thread's container could never be swept again.
+        #
+        # The clock is stamped here as well as in the `finally` because `_ensure` can `rm -f` this
+        # thread's container (a plan that no longer fits, a dead one) and `remove` forgets the thread's
+        # idle record with it. Stamping only at the end would leave a thread with a container in `_ids`
+        # and no entry in `_used`, and the sweeper — which iterates `_used` — would then never consider
+        # that container again.
         self._touch(thread_id)
         self._active[thread_id] = self._active.get(thread_id, 0) + 1
-        argv = ["exec", "--user", f"{self.config.uid}:{self.config.gid}", *_env_args(),
-                "--workdir", workdir, container_id,
-                "setsid", "--wait", "bash", "-c", EXEC_WRAPPER, "openbot", pgid_file, command]
         try:
-            proc = await _spawn(*argv)
-        except (FileNotFoundError, OSError) as e:
-            raise ShellContainerError(f"docker is not available ({e.__class__.__name__}: {e})") from e
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except TimeoutError:
-            await self._kill(container_id, thread_id, pgid_file)
-            return ShellResult(exit_code=-1, stdout=b"", stderr=b"", timed_out=True)
-        except asyncio.CancelledError:
-            # Killing the docker client is not enough: the command keeps running inside. Stop the
-            # group, then let the cancellation propagate as the host path does.
-            await self._kill(container_id, thread_id, pgid_file)
-            raise
+            container_id = await self._ensure(thread_id, workspace_root)
+            workdir = WORKSPACE
+            if cwd is not None:
+                relative = cwd.resolve().relative_to(Path(workspace_root).resolve())
+                if relative.parts:
+                    workdir = f"{WORKSPACE}/{relative.as_posix()}"
+            pgid_file = f"{EXEC_PGID_DIR}/openbot-exec-{uuid.uuid4().hex}.pgid"
+            # Stamped before the command runs, so the proxy's refusals read back afterwards are the ones
+            # this command caused (the proxy is shared; the timestamp is what makes the note
+            # thread-local).
+            started = time.time()
+            argv = ["exec", "--user", f"{self.config.uid}:{self.config.gid}", *_env_args(),
+                    "--workdir", workdir, container_id,
+                    "setsid", "--wait", "bash", "-c", EXEC_WRAPPER, "openbot", pgid_file, command]
+            try:
+                proc = await _spawn(*argv)
+            except (FileNotFoundError, OSError) as e:
+                raise ShellContainerError(
+                    f"docker is not available ({e.__class__.__name__}: {e})") from e
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except TimeoutError:
+                await self._kill(container_id, thread_id, pgid_file)
+                return ShellResult(exit_code=-1, stdout=b"", stderr=b"", timed_out=True)
+            except asyncio.CancelledError:
+                # Killing the docker client is not enough: the command keeps running inside. Stop the
+                # group, then let the cancellation propagate as the host path does.
+                await self._kill(container_id, thread_id, pgid_file)
+                raise
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                await proc.wait()
+            return ShellResult(exit_code=proc.returncode or 0, stdout=out, stderr=err,
+                               blocked=await self._egress_note(container_id, started),
+                               limit=await _limit_note(container_id, proc.returncode or 0, err))
         finally:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-            await proc.wait()
             # After the command, not before: the sweeper's window opens the moment the command is
             # over, and until then the container counts as busy whatever its clock says.
             self._touch(thread_id)
             self._release(thread_id)
-        return ShellResult(exit_code=proc.returncode or 0, stdout=out, stderr=err,
-                           blocked=await self._egress_note(container_id, started),
-                           limit=await _limit_note(container_id, proc.returncode or 0, err))
 
     def _release(self, thread_id: str) -> None:
         """One command fewer in flight for the thread. Never lets the count go negative: a command

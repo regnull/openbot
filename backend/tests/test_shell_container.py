@@ -2029,6 +2029,61 @@ async def test_the_sweep_never_removes_a_container_a_command_is_running_in(tmp_p
     assert await mgr.sweep(timeout=60) == ["t-1"]
 
 
+async def test_a_sweep_during_an_ensure_does_not_remove_the_container_the_command_is_heading_for(
+        tmp_path, monkeypatch, calls):
+    """Round-2 blocker 1. `_ensure` awaits, and in that window it can `rm -f` a container whose mask plan
+    no longer fits and make a new one — on a real daemon that is the whole `docker run`, readiness poll
+    included. The claim used to be taken *after* `_ensure`, so a sweep landing in that window read the
+    clock as idle and removed the very container the command was on its way to exec into; the command
+    then failed with `No such container`.
+
+    Driven through the real `run`, and the sweep fires from inside the real `_ensure` (wrapped, not
+    replaced) — so the claim being tested is the manager's own, taken at the point the fix moved it to.
+    """
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    original = mgr._ensure
+    removed: list[str] = []
+
+    async def ensure_then_sweep(thread_id, workspace_root):
+        container_id = await original(thread_id, workspace_root)
+        # The sweeper firing while the command is still on its way to `docker exec`.
+        mgr._used[thread_id] = asyncio.get_running_loop().time() - 10_000
+        removed.extend(await mgr.sweep(timeout=60))
+        return container_id
+
+    monkeypatch.setattr(mgr, "_ensure", ensure_then_sweep)
+    result = await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert removed == [], "the idle sweeper removed the container this command was starting in"
+    assert result.exit_code == 0
+    assert mgr._ids == {"t-1": "containerid"}
+
+
+async def test_a_command_that_cannot_start_releases_its_claim(tmp_path, monkeypatch, calls):
+    """Round-2 blocker 2. The claim used to sit outside both `try` blocks while a `_spawn` failure
+    re-raised, so the count stuck at 1 for the life of the process: that thread's container could never
+    be swept again, and the leak was silent.
+
+    Against the *old* code the first assertion is what fails. The sweep at the end is the consequence,
+    asserted rather than described — a claim that is dropped only from the success path is still a leak.
+    """
+    # `calls` for its `_docker` stub (the fixture), which `_ensure` needs; the trace itself is not read.
+
+    async def no_docker(*argv):
+        raise FileNotFoundError("no docker binary on this machine")
+
+    monkeypatch.setattr(sc, "_spawn", no_docker)
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    with pytest.raises(sc.ShellContainerError, match="docker is not available"):
+        await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert mgr._active == {}, "the thread stayed claimed, so its container could never be swept"
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 10_000
+    assert await mgr.sweep(timeout=60) == ["t-1"], "the container was left un-sweepable"
+
+
 async def test_the_sweeper_task_reaps_an_idle_container(services, monkeypatch, calls):
     """The loop, not just `sweep`: the sleeper is what makes this a lifecycle rather than a hook."""
     seen, _ = calls
