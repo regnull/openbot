@@ -72,10 +72,12 @@ Two toggles sit next to the model:
 > environment (this is what `compose.yaml` does). The alternative is an **opt-in container mode**
 > (`OPENBOT_SHELL_DOCKER=1`, environment only): each command then runs in a per-thread
 > **container** with its own filesystem and process tree, only a minimal environment, and no
-> network at all (`--network none`; nothing in this version can open it — see
+> network at all (`--network none` by default, or the opt-in `egress` mode, which reaches an
+> allowlist of hosts through a proxy and never the host or your LAN — see
 > [the shell sandbox](shell-sandbox.md#network)). Either way it is not a full confinement: the kernel
 > is shared, the thread's working directory is a shared mount, and the file tools, `patch_file`,
-> MCP servers and CLI bots still run as the server. Grant `run_shell` only to bots you trust with
+> MCP servers and CLI bots still run as the server — as do `http_request` and `fetch_url`, which are
+> **not** covered by the shell network policy. Grant `run_shell` only to bots you trust with
 > the workspace, and read [The shell sandbox](shell-sandbox.md) and
 > [Trust model / security](../../README.md#trust-model--security) before you do.
 

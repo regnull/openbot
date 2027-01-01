@@ -96,17 +96,85 @@ Network access is **off by default**: a command gets loopback only and no route 
 the right default for the common case — running a test, editing files, searching — none of
 which should reach your LAN or the providers.
 
-The container is always started with `--network none`, and **nothing** in this version can
-open it: there is no allowlist, no per-thread setting and no proxy. A thread that needs the
-network (to `git push`, to run `gh`, or to install a package) cannot use the sandboxed shell
-for it yet — network policy is a separate issue (#450), not yet shipped. Do not read a
-"supported policy" table here: this is the whole of it today.
+The container is started with `--network none` unless you turn the opt-in `egress` mode on, and
+in **both** modes a command has no route to the host, to your LAN, or to OpenBot's own API.
+That last part holds in `egress` mode too, and on purpose: the mode is not "switch the network
+on" but "join an internal network where a filtering proxy OpenBot runs is the only way off it", so the
+kernel keeps the host unreachable while the named destinations are reachable. The proxy is the only way
+*off* the network, but it is not the only other member of it — every egress-mode thread's container is
+there as well, so one thread's command can reach another's container address directly, without the
+proxy and with no blocked-host note. That is a thread-isolation gap, described under "What is not
+confined" below; it does not widen what a command can reach on the host or the network.
+
+| Destination | `none` (default) | `egress` |
+| --- | --- | --- |
+| A host on the allowlist (below) | no | yes, through the proxy |
+| A host not on the allowlist | no | no — refused, with a note saying so |
+| The Docker host (including OpenBot's API) | no | no |
+| Your LAN (other machines, routers) | no | no |
+| Another egress-mode thread's container | no route | yes — directly, without the proxy |
+
+### Turning egress on
+
+Create the internal network once, then set the mode and the allowlist in the environment:
+
+```sh
+docker network create --internal openbot-egress
+```
+
+```sh
+OPENBOT_SHELL_DOCKER_NETWORK=egress
+OPENBOT_SHELL_DOCKER_EGRESS_NETWORK=openbot-egress
+OPENBOT_SHELL_DOCKER_ALLOW_HOSTS=github.com,api.github.com,pypi.org,files.pythonhosted.org
+```
+
+Like the rest of the shell sandbox, this is environment-only — deliberately not settable through
+the settings API, so a bot cannot widen or disable its own confinement:
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENBOT_SHELL_DOCKER_NETWORK` | `none` (default) or `egress`. Anything else is refused at startup. |
+| `OPENBOT_SHELL_DOCKER_EGRESS_NETWORK` | The `--internal` Docker network `egress` uses. Default `openbot-egress`. |
+| `OPENBOT_SHELL_DOCKER_ALLOW_HOSTS` | Comma-separated host names the proxy may reach. Empty means a built-in list of the hosts a checkout or a package install needs. |
+
+An entry matches that host and its subdomains — `github.com` also allows `api.github.com` —
+case-insensitively, ignoring a trailing dot. Only ports 22, 443 and 9418 are allowed. The proxy
+resolves the name itself and refuses an address that is not globally routable, so a name that
+resolves to a private address is refused rather than dialled.
+
+`egress` **fails closed**: if the network is missing, or exists but is not `--internal`, the
+command is refused and comes back as `error: ...` naming the `docker network create --internal`
+line to run. It never silently falls back to no network, to the host, or to a plain bridge —
+which matters, because a plain bridge is exactly what looks like it works: measured on one, a
+command reached the Docker host and the LAN address.
+
+When the proxy refuses something, the result says which host and what may be reached, so the
+model can act on it rather than retrying:
+
+```
+the shell sandbox's egress proxy blocked:
+  host 'evil.example.com' is not in the shell sandbox egress allowlist
+(only api.github.com, github.com, pypi.org may be reached; see OPENBOT_SHELL_DOCKER_ALLOW_HOSTS)
+```
+
+**`http_request` and `fetch_url` are not covered by this policy.** They run in the backend
+process, not in the container, and keep the backend's own network access — anything the backend
+can reach, they can reach, allowlist or not. The policy confines `run_shell`. Confining the HTTP
+tools is a separate change.
+
+A thread that needs the network types the ordinary thing (a `git push`, a `pip install`); the
+proxy is what decides whether it works, and the note above is what says why it did not.
 
 ## What is not confined
 
 The sandbox confines **`run_shell` commands**. It is not a confinement of the backend, and
 several things stay outside it:
 
+- **Threads on the same egress network are not isolated from each other.** In `egress` mode every
+  thread's container joins the one internal network, so one thread's command can reach another's
+  container address directly — no proxy, no blocked-host note — and read whatever that container
+  exposes. The network is what confines the *outside* (the host, your LAN, OpenBot's API); a network per
+  thread is a named follow-up, not built here.
 - **The kernel is shared.** A container is namespaces and cgroups, not a virtual machine. A
   kernel bug is an escape route. Hardening that would take gVisor or Firecracker, which
   OpenBot does not use.

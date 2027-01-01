@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -505,3 +506,431 @@ async def test_the_unit_suite_does_not_reclaim_the_developers_containers(thread)
         assert name in left, f"the unit test removed the developer's container(s); left: {left}"
     finally:
         docker("rm", "-f", name, check=False)
+
+
+# --- criteria 2-4: the network policy, against a real daemon ------------------------------------------
+
+EGRESS_NETWORK = "openbot-egress-test"
+ALLOW_HOSTS = ("api.github.com", "github.com", "pypi.org", "files.pythonhosted.org")
+# A server this process runs on the host, reachable at the LAN address and at host.docker.internal.
+HOST_PROBE_PORT = 8731
+
+
+@pytest.fixture(scope="module")
+def egress_net():
+    """An *internal* network, created and removed around the module, with a plain bridge beside it. The
+    internal one is what the mode requires; the bridge exists only so a test can prove that a
+    non-internal network is refused rather than used."""
+    docker("network", "rm", EGRESS_NETWORK, check=False)
+    docker("network", "rm", f"{EGRESS_NETWORK}-open", check=False)
+    docker("network", "create", "--internal", EGRESS_NETWORK)
+    docker("network", "create", f"{EGRESS_NETWORK}-open")
+    yield EGRESS_NETWORK
+    # The proxy first: it is attached to the network, and Docker refuses to remove a network that still
+    # has a container on it, so removing the network first leaves the proxy behind and the network up.
+    docker("rm", "-f", sc.proxy_name(EGRESS_NETWORK), check=False)
+    docker("network", "rm", EGRESS_NETWORK, check=False)
+    docker("network", "rm", f"{EGRESS_NETWORK}-open", check=False)
+
+
+@pytest.fixture
+def host_probe():
+    """An HTTP server on the host, on every interface, so the container can try to reach it both as
+    `host.docker.internal` and at this machine's LAN address. Started on the host rather than in a
+    container: the point is precisely that it is *outside* the sandbox. Yields this machine's LAN
+    address."""
+    import http.server
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"OPENBOT-API")
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.HTTPServer(("0.0.0.0", HOST_PROBE_PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield lan_ip()
+    server.shutdown()
+    server.server_close()
+
+
+def lan_ip() -> str:
+    """This machine's address on the network the containers are on — the other way to name the host
+    from inside a container, and the way to a neighbour on the LAN."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("1.1.1.1", 80))
+        return probe.getsockname()[0]
+    finally:
+        probe.close()
+
+
+def egress_thread(tmp_path, network: str = EGRESS_NETWORK, allow: tuple[str, ...] = ALLOW_HOSTS):
+    root = tmp_path / "workspace"
+    root.mkdir(exist_ok=True)
+    manager = sc.ShellContainerManager(ShellDockerConfig(
+        image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=(),
+        network="egress", egress_network=network, allow_hosts=allow))
+    return manager, f"live-{os.urandom(4).hex()}", root
+
+
+async def test_the_default_mode_has_no_route_out_at_all(thread):
+    """Criterion 1 on a real container: with the mode at its default, nothing is reachable — not a
+    public host, not the host, not the LAN. This is the baseline the opt-in mode is measured against."""
+    result = await run(thread, "curl -s -m 5 -o /dev/null -w '%{http_code}' https://api.github.com")
+    assert result.exit_code != 0, f"a command reached the internet with the mode off: {text(result)!r}"
+    assert "200" not in out(result)
+    # And no interface can leave: the loopback is there, a default route is not.
+    assert "default" not in out(await run(thread, "ip route 2>/dev/null || cat /proc/net/route"))
+
+
+async def test_egress_mode_reaches_an_allowed_host(tmp_path, egress_net):
+    """Criterion 2: an operator turns the mode on and the command can reach what the allowlist names —
+    GitHub and PyPI, the destinations a checkout and an install actually need."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        result = await manager.run(thread_id=thread_id, workspace_root=root,
+                                   command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                           "https://api.github.com", timeout=60)
+        assert out(result).strip() == "200", text(result)
+        # pip goes through the same proxy: the index and the files host it redirects to.
+        pip = await manager.run(thread_id=thread_id, workspace_root=root,
+                                command="python3 -m pip download --no-deps -d /tmp/p "
+                                        "-q six 2>&1 | tail -3; ls /tmp/p 2>/dev/null", timeout=120)
+        assert "six" in text(pip), text(pip)
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_egress_mode_cannot_reach_the_host_or_the_openbot_api(tmp_path, egress_net, host_probe):
+    """Criterion 3, the one that decides the design. On a plain bridge `host.docker.internal` and the
+    LAN address answer; on the internal network they must not, or a command could reach OpenBot's own
+    API — the server it is running under — and the operator's other machines."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        for target in (f"host.docker.internal:{HOST_PROBE_PORT}", f"{host_probe}:{HOST_PROBE_PORT}"):
+            result = await manager.run(thread_id=thread_id, workspace_root=root,
+                                       command=f"curl -s -m 10 -o /dev/null -w '%{{http_code}}' "
+                                               f"http://{target}", timeout=60)
+            assert "200" not in out(result), \
+                f"the sandbox reached the host at {target}: {text(result)!r}"
+            assert "OPENBOT-API" not in text(result)
+        # The gateway is not a way out either, and neither is the LAN.
+        assert "default" not in out(await manager.run(thread_id=thread_id, workspace_root=root,
+                                                     command="ip route 2>/dev/null "
+                                                             "|| cat /proc/net/route", timeout=60))
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_egress_mode_refuses_a_host_that_is_not_allowlisted(tmp_path, egress_net):
+    """And the refusal is not a hole: a host outside the allowlist is refused *by the policy*, with an
+    answer — not left to fail with a DNS error that a retry could interpret as transient."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        result = await manager.run(thread_id=thread_id, workspace_root=root,
+                                   command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                           "https://evil.example.com", timeout=60)
+        assert "200" not in out(result)
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_a_blocked_request_is_reported_with_the_host_and_the_allowlist(tmp_path, egress_net):
+    """Criterion 4 on a real container: the model is told which host the sandbox refused and what it
+    may reach, so it can act (use an allowed host, or tell the operator) instead of retrying."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        result = await manager.run(thread_id=thread_id, workspace_root=root,
+                                   command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                           "https://evil.example.com", timeout=60)
+        assert b"evil.example.com" in result.blocked, \
+            f"the refusal was not reported: {result.blocked!r} (out={text(result)!r})"
+        assert b"api.github.com" in result.blocked, "the note does not say what may be reached"
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_an_allowed_request_adds_no_block_note(thread, tmp_path, egress_net):
+    """The note must be about *this* command: an allowed request says nothing, so a later failure of a
+    command's own making cannot be blamed on the sandbox."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        result = await manager.run(thread_id=thread_id, workspace_root=root,
+                                   command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                           "https://api.github.com", timeout=60)
+        assert result.blocked == b"", result.blocked
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_a_block_in_an_earlier_command_is_not_reported_for_the_next_one(tmp_path, egress_net):
+    """The `--since` stamp is what keeps a block to the command that caused it. With a whole-second
+    floor the following command reaches back into the previous one's refusals, so a command that was
+    perfectly fine comes back with a block note — live 3 times out of 3 before the fix (#450 review,
+    blocker 1)."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        blocked = await manager.run(thread_id=thread_id, workspace_root=root,
+                                    command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                            "https://evil.example.com", timeout=60)
+        assert b"evil.example.com" in blocked.blocked, text(blocked)
+        # A second command in the *same* container, immediately after: nothing of its own to report.
+        clean = await manager.run(thread_id=thread_id, workspace_root=root,
+                                  command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                          "https://api.github.com", timeout=60)
+        assert out(clean).strip() == "200", text(clean)
+        assert clean.blocked == b"", \
+            f"the previous command's refusal was reported for this one: {clean.blocked!r}"
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_concurrent_first_commands_start_one_proxy_live(tmp_path, egress_net):
+    """Four threads' first commands at once, against the real daemon, on one manager — the shape a
+    server has. Before the per-network lock, three of the four were refused with `Conflict. The
+    container name ... is already in use` — surfaced to the model as a `docker run --help` hint — and an
+    orphan proxy was left up (#450 review, blocker 2). All four must now get a container, and exactly
+    one proxy must exist."""
+    manager, _, _ = egress_thread(tmp_path)
+    roots = []
+    thread_ids = []
+    for i in range(4):
+        root = tmp_path / f"concurrent-{i}"
+        root.mkdir()
+        roots.append(root)
+        thread_ids.append(f"live-race-{os.urandom(4).hex()}")
+    try:
+        results = await asyncio.gather(*[
+            manager.run(thread_id=thread_ids[i], workspace_root=roots[i], command="true", timeout=60)
+            for i in range(4)], return_exceptions=True)
+        failures = [r for r in results if isinstance(r, BaseException)]
+        assert not failures, f"a concurrent first command was refused: {failures}"
+        assert all(r.exit_code == 0 for r in results), [text(r) for r in results]
+        names = docker("ps", "--filter", f"name={sc.proxy_name(EGRESS_NETWORK)}",
+                       "--format", "{{.Names}}").stdout.split()
+        assert len(names) == 1, f"expected one proxy, found {names}"
+    finally:
+        for thread_id in thread_ids:
+            await manager.remove(thread_id)
+
+
+async def test_the_proxy_is_reused_across_commands_and_threads(tmp_path, egress_net):
+    """One proxy per network, not per thread: two threads' containers share it, and it is not rebuilt
+    for every command — otherwise every command would pay for a container start."""
+    first = egress_thread(tmp_path)[:3]
+    second = egress_thread(tmp_path)[:3]
+    manager, thread_id, root = first
+    other_manager, other_id, other_root = second
+    try:
+        name = sc.proxy_name(EGRESS_NETWORK)
+        await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+        assert docker("ps", "--filter", f"name={name}", "--format", "{{.Names}}").stdout.strip()
+        started = docker("inspect", "-f", "{{.State.StartedAt}}", name).stdout.strip()
+        await other_manager.run(thread_id=other_id, workspace_root=other_root, command="true",
+                                timeout=60)
+        await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+        assert docker("inspect", "-f", "{{.State.StartedAt}}", name).stdout.strip() == started, \
+            "the proxy was replaced although its plan had not changed"
+        # Both containers are on the internal network, and the proxy is on it too.
+        for container in (manager._ids[thread_id], other_manager._ids[other_id], name):
+            networks = docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", container).stdout
+            assert EGRESS_NETWORK in networks, networks
+    finally:
+        await manager.remove(thread_id)
+        await other_manager.remove(other_id)
+
+
+async def test_a_non_internal_network_is_refused_rather_than_used(tmp_path, egress_net):
+    """The fail-closed check on a real daemon, and the reason the mode is not simply "turn the network
+    on". A plain bridge *looks* like a working network, and on it the container reaches the host and
+    the LAN — so the sandbox refuses it outright rather than running where the operator believes the
+    policy holds."""
+    manager, thread_id, root = egress_thread(tmp_path, network=f"{EGRESS_NETWORK}-open")
+    try:
+        with pytest.raises(sc.ShellContainerError, match="not internal"):
+            await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+        assert thread_id not in manager._ids, "a container was created on the non-internal network"
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_a_missing_network_is_refused_with_the_command_that_creates_it(tmp_path):
+    """A network the operator has not created yet: refused, with the exact `docker network create`
+    line in the error, rather than silently falling back to no network or to the host."""
+    manager, thread_id, root = egress_thread(tmp_path, network="openbot-egress-does-not-exist")
+    try:
+        with pytest.raises(sc.ShellContainerError, match="docker network create --internal"):
+            await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_turning_the_mode_on_remakes_a_container_made_with_it_off(tmp_path, egress_net):
+    """The mode is part of the container's plan, so a container made with it off is not reused once it
+    is on: the `docker run` arguments that grant a network cannot be added to a running container."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    off = sc.ShellContainerManager(ShellDockerConfig(image=IMAGE, uid=str(os.getuid()),
+                                                    gid=str(os.getgid()), hidden_files=()))
+    try:
+        await off.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+        made_off = off._ids[thread_id]
+        assert docker("inspect", "-f",
+                      '{{index .HostConfig.NetworkMode}}', made_off).stdout.strip() == "none"
+        await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+        assert manager._ids[thread_id] != made_off, "the container made with the mode off was reused"
+        mode = docker("inspect", "-f", '{{index .HostConfig.NetworkMode}}',
+                      manager._ids[thread_id]).stdout.strip()
+        assert mode == EGRESS_NETWORK, mode
+    finally:
+        await manager.remove(thread_id)
+        await off.remove(thread_id)
+
+
+async def test_the_proxy_container_is_not_swept_up_by_reclaim(tmp_path, egress_net):
+    """The proxy does not carry the `openbot.shell` label `reclaim` sweeps, so a startup cannot remove
+    it as an orphan — it is per network, not per thread, and the sweep is per thread."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        await manager.run(thread_id=thread_id, workspace_root=root, command="true", timeout=60)
+        name = sc.proxy_name(EGRESS_NETWORK)
+        listed = docker("ps", "-a", "--filter", f"label={sc.CONTAINER_LABEL}=1",
+                        "--format", "{{.Names}}").stdout.split()
+        assert name not in listed, f"the proxy would be swept by reclaim: {listed}"
+        assert name in docker("ps", "--filter", f"label={sc.PROXY_LABEL}",
+                              "--format", "{{.Names}}").stdout.split()
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_a_proxy_the_daemon_reports_as_created_is_waited_for_not_removed(tmp_path, egress_net):
+    """Blocker B on a real daemon: the `.State.Running` sample is `false` for a container another server
+    has created but not yet started, and the old code read that as a dead proxy and `rm -f`ed it. The
+    winner then found its own container gone and blamed the image, while this server started a second
+    proxy in its place. A container in that state, carrying *this* plan, must instead be waited for, and
+    it must still be the same container afterwards — see the id, because a `rm` + `run` would change it.
+    """
+    name = sc.proxy_name(EGRESS_NETWORK)
+    wanted = sc.proxy_signature(egress_thread(tmp_path)[0].config)
+    docker("rm", "-f", name, check=False)
+    # Created but not started: exactly the shape the daemon reports during another server's `docker run`.
+    created = docker("create", "--name", name, "--label", f"{sc.PROXY_LABEL}={wanted}",
+                     "--network", EGRESS_NETWORK, "--entrypoint", "sleep", IMAGE, "infinity").stdout.strip()
+    assert docker("inspect", "-f", "{{.State.Status}}", name).stdout.strip() == "created", \
+        "the fixture did not produce the created state this test is about"
+    manager, _thread_id, _root = egress_thread(tmp_path)
+    import threading
+    starter = threading.Timer(0.5, lambda: docker("start", name))
+    starter.start()
+    try:
+        await manager._ensure_network()       # must not raise, and must not remove the winner's container
+        left = docker("inspect", "-f", "{{.Id}}", name, check=False)
+        assert left.returncode == 0, "the other server's proxy was removed instead of waited for"
+        assert left.stdout.strip() == created, \
+            "the proxy was replaced rather than adopted, so the other server lost its container"
+        assert docker("inspect", "-f", "{{.State.Running}}", name).stdout.strip() == "true"
+    finally:
+        starter.cancel()
+        docker("rm", "-f", name, check=False)
+
+
+async def test_a_proxy_of_another_plan_is_refused_rather_than_removed(tmp_path, egress_net):
+    """Blocker A on a real daemon. Two servers may be configured differently and the proxy's name comes
+    from the network alone, so a container of another plan is not this command's to remove: the old
+    adopt-on-conflict removed it, the owner started it again, and each removed the other's — the churn
+    the review measured. Refused, with the container left standing for its owner."""
+    name = sc.proxy_name(EGRESS_NETWORK)
+    other = sc.proxy_signature(egress_thread(tmp_path, allow=("example.org",))[0].config)
+    docker("rm", "-f", name, check=False)
+    docker("create", "--name", name, "--label", f"{sc.PROXY_LABEL}={other}",
+           "--network", EGRESS_NETWORK, "--entrypoint", "sleep", IMAGE, "infinity")
+    manager, _, _ = egress_thread(tmp_path)
+    try:
+        with pytest.raises(sc.ShellContainerError, match="another OpenBot server"):
+            await manager._ensure_network()
+        survives = docker("inspect", "-f", f'{{{{index .Config.Labels "{sc.PROXY_LABEL}"}}}}',
+                          name, check=False)
+        assert survives.returncode == 0, "the other server's proxy was removed rather than left alone"
+        assert survives.stdout.strip() == other
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
+async def test_two_servers_racing_for_the_proxy_do_not_churn_it(tmp_path, egress_net):
+    """The cross-server race, against the real daemon. The per-network lock covers one server only, so
+    two managers — the in-process stand-in for two servers, each with its *own* lock, which is the only
+    thing serialising them — are run against the same name repeatedly, with the proxy removed between
+    rounds. Before the fix the loser's `.State.Running` sample read `false` during the winner's start
+    window, so it removed the winner's container and the winner failed with `... needs python3`; the
+    review measured 16/24, 13/24 and 16/20 rounds clean. Every round must now end with one proxy and no
+    refusal at all."""
+    name = sc.proxy_name(EGRESS_NETWORK)
+    rounds = 6
+    failures: list[str] = []
+    for _ in range(rounds):
+        docker("rm", "-f", name, check=False)
+        managers = [egress_thread(tmp_path)[0], egress_thread(tmp_path)[0]]
+        outcomes = await asyncio.gather(*[m._ensure_network() for m in managers],
+                                         return_exceptions=True)
+        failures += [f"{type(o).__name__}: {o}" for o in outcomes if isinstance(o, BaseException)]
+        up = docker("ps", "-a", "--filter", f"name={name}", "--format", "{{.Names}}").stdout.split()
+        assert up == [name], f"expected one proxy, found {up}"
+    docker("rm", "-f", name, check=False)
+    assert not failures, f"{len(failures)}/{rounds} rounds were refused: {failures}"
+
+
+async def test_a_proxy_another_server_just_took_is_adopted_rather_than_refused(tmp_path, egress_net, monkeypatch):
+    """Blocker A' (#450 review) against the real daemon. The loser of the race learns it lost from the
+    daemon's `Conflict ... already in use`, and right then `inspect` can still answer "no such object"
+    for the name it has just handed out — the losing command read that one empty sample as "nothing took
+    the name" and reported the raw `Conflict`, refusing a command whose proxy was up (8 of 20 runs of
+    the race guard above). Every call here really goes to the daemon; the daemon's own transient absence
+    is *injected* for the two probes that follow the taken name, because it is a race to hit that window
+    naturally and this test has to be deterministic. The command must end with the winner's proxy up."""
+    name = sc.proxy_name(EGRESS_NETWORK)
+    wanted = sc.proxy_signature(egress_thread(tmp_path)[0].config)
+    docker("rm", "-f", name, check=False)
+    # The winner's proxy, really running under the name both servers derive.
+    docker("run", "-d", "--name", name, "--label", f"{sc.PROXY_LABEL}={wanted}",
+           "--network", EGRESS_NETWORK, "--entrypoint", "sleep", IMAGE, "infinity")
+    real_docker = sc._docker
+    hidden = {"n": 0}
+
+    async def absent_just_after_the_name_is_taken(*args, **kwargs):
+        # The name is claimed before the daemon can answer for it: the loser's look *before* its `run`
+        # (so the run goes out) and its look *right after* both come back empty.
+        if args[0] == "inspect" and sc.PROXY_LABEL in args[2] and hidden["n"] < 2:
+            hidden["n"] += 1
+            return sc._Done(1, "", "No such object")
+        return await real_docker(*args, **kwargs)
+    monkeypatch.setattr(sc, "_docker", absent_just_after_the_name_is_taken)
+    manager, _, _ = egress_thread(tmp_path)
+    try:
+        await manager._ensure_network()     # must not raise: the name was taken and its proxy adopted
+        assert hidden["n"] == 2, "the transient absence was not met where this test needs it"
+        up = docker("ps", "--filter", f"name={name}", "--format", "{{.Names}}").stdout.split()
+        assert up == [name], f"the adopted proxy is not up: {up}"
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
+async def test_a_real_unit_test_run_does_not_delete_the_developers_egress_proxy(thread):
+    """The #449 lesson applied to this feature: the unit tests that switch the container mode *on* now
+    also start a proxy, and `reclaim` at startup removes labelled containers. A proxy left on this
+    daemon by a developer must survive a run of the real unit test — driven as a subprocess, so it is
+    that test with its own fixtures, not a stub written here."""
+    proxy = sc.proxy_name("openbot-egress")
+    docker("rm", "-f", proxy, check=False)
+    docker("run", "-d", "--name", proxy, "--label", f"{sc.PROXY_LABEL}=probe",
+           "--network", "none", "--entrypoint", "sleep", IMAGE, "infinity")
+    try:
+        proc = _run_unit_startup_test()
+        assert proc.returncode == 0, f"the unit test itself failed:\n{proc.stdout[-2000:]}"
+        left = docker("ps", "-a", "--format", "{{.Names}}").stdout.split()
+        assert proxy in left, f"the unit test removed the developer's egress proxy; left: {left}"
+    finally:
+        docker("rm", "-f", proxy, check=False)
