@@ -27,6 +27,6 @@ Day-to-day: `make dev` (API on :8000, UI on :5173). Optional desktop: `make app`
 - **Tests**: add or update coverage when you change behavior.
 - **Lint**: keep `make lint` clean.
 - **Scope**: small, reviewable PRs beat large mixed ones.
-- **Security**: OpenBot runs with host privileges (`run_shell` runs on the host as the server user by default, and `patch_file` always does; `run_shell` can instead run in an opt-in per-thread container, but that confinement is partial). Do not weaken trust boundaries without discussion.
+- **Security**: OpenBot runs with host privileges (`run_shell` and `patch_file` run on the host as the server user by default; both can instead run in an opt-in per-thread container, but that confinement is partial, and the other file tools always run in-process). Do not weaken trust boundaries without discussion.
 
 Questions? Open an issue. Look for `good-first-issue` and `help-wanted` labels.

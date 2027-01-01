@@ -400,11 +400,12 @@ For how these pieces fit together inside the backend, see [docs/architecture.md]
 > `run_shell`. [Backend in Docker](#backend-in-docker) does the container part and keeps shell
 > commands away from the server's keys; [Running shell commands in a
 > container](#running-shell-commands-in-a-container) puts each thread's commands in their own
-> container. `patch_file` and the file tools are still unconfined by either.
+> container. The file tools are still unconfined by either.
 
 ## Running shell commands in a container
 
-`run_shell` can run each thread's commands inside a Docker container instead of on the host. It is
+`run_shell` can run each thread's commands inside a Docker container instead of on the host, and
+`patch_file` applies its diff in that same container. It is
 **off by default** and turned on only through the environment — deliberately not through the settings
 API, so a bot cannot switch its own sandbox off:
 
@@ -590,7 +591,7 @@ API, so a bot cannot hand itself the operator's access.
 
 What a credential does **not** do: it does not add a network route (the default `none` mode still
 applies — see [Network policy](#network-policy)), and it does not appear in logs, in run events or in
-the workspace. Only `run_shell` commands in the sandbox can use it.
+the workspace. Only commands and patches run in the sandbox can use it.
 
 ### What is not confined
 
@@ -605,10 +606,9 @@ Still shared or unaddressed:
 - **Resources, except disk.** CPU, memory and process count are bounded as of #451 (see the limits
   above), and a container unused past `OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` is swept away. **Disk is
   not** — the workspace is a bind mount that grows with the host filesystem.
-- **The file tools, `patch_file` and MCP servers.** They still run in the backend process with the
-  backend's access. Only `run_shell` commands are containerised; containerising `patch_file`
-  (design note section 7) is a follow-up
-  ([#456](https://github.com/regnull/openbot/issues/456)), not yet shipped.
+- **The file tools and MCP servers.** They still run in the backend process with the
+  backend's access. `run_shell` and `patch_file` are the two tools that move into the container;
+  `http_request`/`fetch_url` and the MCP servers do not.
 - **`http_request` and `fetch_url`.** These run in the **backend process**, not in the container, and
   are **not** covered by the shell network policy: they still use the backend's own network access and
   can reach anything the backend can. In `egress` mode this is the sharp edge to know about — a
@@ -707,7 +707,7 @@ To run against a different image, set `OPENBOT_TEST_IMAGE`.
 
 ## Tools and plugins
 
-Bots select from a registry of built-in tools (`run_shell`, `read_file`, `write_file`,
+Bots select from a registry of built-in tools (`run_shell`, `patch_file`, `read_file`, `write_file`,
 `list_files`, `search_code`, `http_request`, `fetch_url`, `todo_write`) plus a handful of
 core tools every bot always has (`list_bots`, `ask_human`, `read_history`,
 `recall_messages`, and LangMem's `manage_memory`/`search_memory`).
@@ -818,7 +818,8 @@ which defaults to `WORKSPACE_ROOT` and can be set to an existing relative subdir
 thread is created. `run_shell` can run its command in the thread's
 [shell sandbox](docs/user-manual/shell-sandbox.md) container instead — opt-in and off by default
 (see [Running shell commands in a container](#running-shell-commands-in-a-container)) — which
-confines the command but not fully (see that page); `patch_file` still runs on the host.
+confines the command but not fully (see that page); `patch_file` runs in the same container when the
+mode is on, and on the host when it is off.
 `http_request`/`fetch_url` can reach any URL. Read
 [Trust model / security](#trust-model--security) before giving a bot these tools.
 
@@ -945,9 +946,9 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `OPENBOT_API_KEY` | *(unset)* | When set, every API route except `/health` and the MCP OAuth callback requires header `X-API-Key: <value>`. |
 | `PUBLIC_URL` | `http://127.0.0.1:8000` | Where browsers reach this server; builds the OAuth redirect URI for remote MCP servers. While it is this local default, it follows the port the backend CLI was started on (e.g. `:8001` under `make app`); set it explicitly for any other address. |
 | `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated list of allowed origins. |
-| `WORKSPACE_ROOT` | `./workspace` | Default thread working directory and the confinement root for file tools. With the container mode on it is mounted into the thread's container at `/workspace`, so `run_shell` sees this directory and nothing else of the host; with the mode off `run_shell` merely *starts* there. `patch_file` always runs on the host. |
-| `SHELL_USER` | *(unset)* | Run `run_shell` commands as this user with a minimal environment, so they don't see the server's keys. Needs `OPENBOT_API_KEY` and a server running as root; `compose.yaml` sets it. This is the fallback used when the container mode below is off. |
-| `OPENBOT_SHELL_DOCKER` | `false` | Run `run_shell` commands in a per-thread Docker container instead of on the host. Environment only — the settings API cannot change it. See [Running shell commands in a container](#running-shell-commands-in-a-container). |
+| `WORKSPACE_ROOT` | `./workspace` | Default thread working directory and the confinement root for file tools. With the container mode on it is mounted into the thread's container at `/workspace`, so `run_shell` and `patch_file` see this directory and nothing else of the host; with the mode off they merely *start* there. |
+| `SHELL_USER` | *(unset)* | Run `run_shell` commands as this user with a minimal environment, so they don't see the server's keys. Needs `OPENBOT_API_KEY` and a server running as root; `compose.yaml` sets it. This is the fallback used when the container mode below is off. `patch_file` is unaffected by it. |
+| `OPENBOT_SHELL_DOCKER` | `false` | Run `run_shell` commands and `patch_file` patches in a per-thread Docker container instead of on the host. Environment only — the settings API cannot change it. See [Running shell commands in a container](#running-shell-commands-in-a-container). |
 | `OPENBOT_SHELL_DOCKER_IMAGE` | `ghcr.io/regnull/openbot-shell:latest` | Image for those containers; needs `bash` and `setsid`. Empty means the shipped default. The default image ([`docker/shell-sandbox.Dockerfile`](docker/shell-sandbox.Dockerfile), 284 MB arm64 / 259 MB x64) adds `git`, `gh`, `curl`, `patch` and `rg` so the demo walkthrough works inside a sandbox. |
 | `OPENBOT_SHELL_DOCKER_UID`, `OPENBOT_SHELL_DOCKER_GID` | the server's | User/group the container runs the command as, so files it writes into the shared workspace keep the operator's ownership. |
 | `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` | `secret.key,mcp_token.key,.env` | Comma-separated workspace files to mask inside the container (mounted from `/dev/null`; an existing path only). The server's state directory and its own key files (`SECRET_KEY_FILE`, `MCP_TOKEN_KEY_FILE`) are masked automatically when they land inside the mount. |
@@ -1122,10 +1123,11 @@ Telegram, Discord and Slack DM adapters ship today (see "Configuration"). When a
 question in one of these chats, the person's next message is the answer; approvals are announced in the
 chat and given in the web or desktop app. Shell command confinement
 ([#145](https://github.com/regnull/openbot/issues/145)) now lets `run_shell` run in a
-per-thread container — opt-in, off by default, see the
-[shell sandbox](docs/user-manual/shell-sandbox.md) — with `patch_file`, resource
-limits and the remaining gaps ([#451](https://github.com/regnull/openbot/issues/451)) still open;
-group channels, threads-as-conversations, and approval cards on chat platforms are the natural next
+per-thread container and `patch_file` apply its diff in the same one — opt-in, off by default, see the
+[shell sandbox](docs/user-manual/shell-sandbox.md) — with resource
+limits and the remaining gaps ([#451](https://github.com/regnull/openbot/issues/451)) closed and the
+file tools, MCP servers and CLI bots still on the host; group channels, threads-as-conversations, and
+approval cards on chat platforms are the natural next
 steps for the channel adapters.
 
 ## Contributing
