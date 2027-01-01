@@ -417,6 +417,10 @@ OPENBOT_SHELL_DOCKER_HIDDEN_FILES=secret.key,.env # extra workspace files to mas
 OPENBOT_SHELL_DOCKER_NETWORK=none  # "none" (default) or "egress" — see the network section below
 OPENBOT_SHELL_DOCKER_EGRESS_NETWORK=openbot-egress # the internal network "egress" uses
 OPENBOT_SHELL_DOCKER_ALLOW_HOSTS=github.com,pypi.org # hosts the egress proxy may reach; default: common ones
+OPENBOT_SHELL_DOCKER_CPUS=2       # CPU bound for the container's commands (default 2)
+OPENBOT_SHELL_DOCKER_MEMORY=2g    # memory ceiling, Docker's format (default 2g)
+OPENBOT_SHELL_DOCKER_PIDS_LIMIT=512 # processes/threads allowed in the container (default 512)
+OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT=900 # seconds before an unused container is swept away (default 900)
 ```
 
 The tool's arguments, result format and output cap are the same as on the host, so nothing on the
@@ -425,8 +429,13 @@ reused — a clone or an installed dependency from one command is still there fo
 exception is a mask: masks are fixed when a container is created, so if a file the plan hides appears
 in the workspace afterwards (the server writing `secret.key`, or a bot writing a `.env`), the next
 command runs in a replacement and anything the old container held in `/tmp` is gone with it. Idle
-threads never start one, the container for a deleted thread is removed, and containers left behind by
-a restart are adopted if their thread still exists and removed otherwise.
+threads never start one, the container for a deleted thread is removed, a container unused for
+`OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` seconds (default 900) is swept away, and containers left behind by
+a restart are adopted if their thread still exists and removed otherwise. The restart sweep only
+touches containers **this server** created: each container records a server identity label derived
+from the state directory and database, so two OpenBot servers sharing one Docker daemon never reap
+each other's sandboxes, and a container whose label is missing or unreadable is left alone rather
+than removed.
 
 ### What is confined
 
@@ -487,6 +496,15 @@ a restart are adopted if their thread still exists and removed otherwise.
   path Docker does not share, a refused mount (the server's home, the state directory itself, or a
   hidden name that resolves to no path), or a kill that cannot reach the command tree all come back
   as `error: ...`. The command is **never** run on the host instead.
+- **A runaway command is bounded.** The container is created with `--cpus`, `--memory` and
+  `--pids-limit` (defaults 2 CPUs, 2 GiB, 512 processes — the values measured to run this
+  repository's own test suite inside the container), and a command killed by one of them is reported
+  to the model as a resource-limit error naming the limit, not as a bare exit code. An ordinary
+  `kill -9` is not reported that way. Disk is **not** bounded: the workspace is a bind mount that
+  grows with the host filesystem.
+- **The container is unprivileged.** It is created as a non-root user (`--user
+  OPENBOT_SHELL_DOCKER_UID:GID`) with `--cap-drop ALL` plus only the capabilities a shell needs, and
+  `--security-opt no-new-privileges`, so a setuid or setcap binary inside it gains nothing.
 
 The command runs as `OPENBOT_SHELL_DOCKER_UID:GID` (the server's uid/gid by default) so files it
 writes into the shared workspace keep the operator's ownership. The image must have `bash` and
@@ -504,7 +522,9 @@ Still shared or unaddressed:
   can reach `dockerd` can start a privileged container. Run the backend on the host (as today) so the
   Docker socket is not inside a container; mounting the host socket into the backend gives every bot
   host control and is **not** supported here.
-- **Resources.** No CPU/memory/pid limits or idle reaping yet — that is issue #451.
+- **Resources, except disk.** CPU, memory and process count are bounded as of #451 (see the limits
+  above), and a container unused past `OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` is swept away. **Disk is
+  not** — the workspace is a bind mount that grows with the host filesystem.
 - **The file tools, `patch_file` and MCP servers.** They still run in the backend process with the
   backend's access. Only `run_shell` commands are containerised; containerising `patch_file`
   (design note section 7) is a follow-up
@@ -847,6 +867,10 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `OPENBOT_SHELL_DOCKER_NETWORK` | `none` | `none` (no route out) or `egress` (an *internal* network plus an allowlisting proxy). Anything else is refused at startup. Environment only. See [Network policy](#network-policy). |
 | `OPENBOT_SHELL_DOCKER_EGRESS_NETWORK` | `openbot-egress` | The `--internal` Docker network `egress` uses. Create it with `docker network create --internal openbot-egress`; a missing or non-internal network is refused. |
 | `OPENBOT_SHELL_DOCKER_ALLOW_HOSTS` | a built-in list | Comma-separated hosts the egress proxy may reach (an entry also allows its subdomains). Empty means the built-in list of what a checkout or install needs (GitHub, PyPI, npm, Debian mirrors). |
+| `OPENBOT_SHELL_DOCKER_CPUS` | `2` | CPUs the container's commands may use between them (`--cpus`). Environment only. |
+| `OPENBOT_SHELL_DOCKER_MEMORY` | `2g` | Memory ceiling in Docker's format (`--memory`). Environment only. |
+| `OPENBOT_SHELL_DOCKER_PIDS_LIMIT` | `512` | Processes and threads allowed in the container, `sleep infinity` included (`--pids-limit`). Environment only. |
+| `OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` | `900` | Seconds a thread's container may sit unused before the sweeper removes it. `0` turns the sweeper off — a diagnostic, not a supported steady state. Thread deletion always removes the container whatever this is set to. |
 | `TOOLS_DIR` | `./tools` | Directory of plugin tool modules, loaded at startup. |
 | `CLAUDE_CODE_PATH` | *(unset)* | The `claude` executable for bots on the `claude-code` provider. Unset: looked up on `PATH` and in its usual install locations. |
 | `HERMES_PATH` | *(unset)* | The `hermes` executable for bots on the `hermes` provider. Unset: looked up on `PATH` and in its usual install locations. |

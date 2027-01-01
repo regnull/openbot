@@ -85,7 +85,8 @@ NAME_PREFIX = "openbot-shell-"
 # The egress proxy (#450), one per egress network, named from a digest of that network's name so two
 # servers sharing a daemon and a network share the one proxy. It carries its own label — *not* the
 # `openbot.shell` one `reclaim` sweeps — and is not per thread, so the thread sweep leaves it alone;
-# it is reused across restarts and removed by hand (idle cleanup is #451).
+# it is reused across restarts and removed by hand: it is *shared* by every egress-mode thread, so
+# the per-thread sweeper (#451) deliberately leaves it alone and no idle timeout applies to it.
 PROXY_NAME_PREFIX = "openbot-shell-proxy-"
 PROXY_LABEL = "openbot.shell.proxy"
 EGRESS_PORT = 8888
