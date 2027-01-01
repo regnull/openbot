@@ -410,7 +410,7 @@ API, so a bot cannot switch its own sandbox off:
 
 ```sh
 OPENBOT_SHELL_DOCKER=1            # turn it on (off unless this is set)
-OPENBOT_SHELL_DOCKER_IMAGE=python:3.14-bookworm   # any image with bash and setsid (see below)
+OPENBOT_SHELL_DOCKER_IMAGE=ghcr.io/regnull/openbot-shell:latest  # any image with bash and setsid (see below)
 OPENBOT_SHELL_DOCKER_UID=1000     # uid the command runs as; defaults to the server's
 OPENBOT_SHELL_DOCKER_GID=1000     # gid the command runs as; defaults to the server's
 OPENBOT_SHELL_DOCKER_HIDDEN_FILES=secret.key,.env # extra workspace files to mask; comma-separated
@@ -421,6 +421,8 @@ OPENBOT_SHELL_DOCKER_CPUS=2       # CPU bound for the container's commands (defa
 OPENBOT_SHELL_DOCKER_MEMORY=2g    # memory ceiling, Docker's format (default 2g)
 OPENBOT_SHELL_DOCKER_PIDS_LIMIT=512 # processes/threads allowed in the container (default 512)
 OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT=900 # seconds before an unused container is swept away (default 900)
+OPENBOT_SHELL_DOCKER_GITHUB_TOKEN= # fine-grained GitHub token scoped to the repos a sandbox may touch (off unless set)
+OPENBOT_SHELL_DOCKER_GIT_IDENTITY= # author for commits made in the sandbox; default: OpenBot Shell <openbot-shell@users.noreply.github.com>
 ```
 
 The tool's arguments, result format and output cap are the same as on the host, so nothing on the
@@ -446,7 +448,11 @@ than removed.
   namespace, so its environment is not readable either.
 - **The environment.** The command gets the image's own environment plus a small allowlist (`PATH`,
   `HOME`, `USER`, `LOGNAME`, `LANG`). The server's environment — provider keys, `SECRET_KEY`,
-  `OPENBOT_API_KEY` — is never forwarded. Use an image that does not bake secrets into `ENV`.
+  `OPENBOT_API_KEY` — is never forwarded. A value a command legitimately needs is passed in
+  explicitly; the one secret the mode can deliver, the opt-in GitHub token, never touches an
+  environment variable on the way in (see [Git credentials in the sandbox](#git-credentials-in-the-sandbox),
+  which also lists what a credential *does* reach). Use an image that does not bake secrets into
+  `ENV`.
 - **The database and the server's own key files, wherever they land in the mount.** A thread's
   working directory may be any absolute or `~/` path, so the server's state directory is *not*
   assumed to be `<workspace>/.openbot`:
@@ -509,8 +515,66 @@ than removed.
 The command runs as `OPENBOT_SHELL_DOCKER_UID:GID` (the server's uid/gid by default) so files it
 writes into the shared workspace keep the operator's ownership. The image must have `bash` and
 `setsid` — checked once when the container is created, so a wrong image fails at the first command
-with a message that says so. `python:3.14-bookworm`, `debian:bookworm-slim` (with `util-linux` for
-`setsid`) and similar work; `busybox` and `alpine` do not (no `bash`).
+with a message that says so.
+
+The shipped default is `ghcr.io/regnull/openbot-shell:latest`
+([`docker/shell-sandbox.Dockerfile`](docker/shell-sandbox.Dockerfile)), which carries the tools the
+seeded bots reach for — `bash`, `git`, `gh`, `curl`, Python, `patch` and `rg` — so the demo
+walkthrough above works from start to finish in a sandbox. It is **284 MB on arm64 and 259 MB on
+x64** (both variants of the same Dockerfile; one build covers both, because `gh` comes from GitHub's
+own apt repository, which publishes `amd64` and `arm64` packages). Build it with `make shell-image`
+for the host, or `make shell-image-push` to rebuild and publish both architectures.
+
+Point `OPENBOT_SHELL_DOCKER_IMAGE` at your own image to replace it; an empty value means the shipped
+default, so the default path is unchanged when the setting is unset. Any image with `bash` and
+`setsid` works — `python:3.14-bookworm` and `debian:bookworm-slim` (with `util-linux` for `setsid`) do;
+`busybox` and `alpine` do not (no `bash`) — but an image without `gh` cannot open a pull request and
+one without `git` cannot commit, so the rest of this section assumes the shipped default.
+
+### Git credentials in the sandbox
+
+A sandbox that can commit can also push, which needs a credential. One is **opt-in** and **off by
+default**, because a credential in a sandbox is a credential any command in that sandbox can use:
+
+```sh
+OPENBOT_SHELL_DOCKER_GITHUB_TOKEN=github_pat_…   # fine-grained, scoped to the repos a sandbox may touch
+OPENBOT_SHELL_DOCKER_GIT_IDENTITY='My Bot <bot@example.com>'   # optional; see below
+```
+
+Create it as a **fine-grained personal access token limited to the repositories you choose** — that
+limit, not this setting, is what keeps the sandbox's reach small. (`contents: write` and
+`pull requests: write` are enough for the walkthrough above.) The token is the *only* credential the
+sandbox gets: the host's `~/.ssh` and `~/.config/gh` are never mounted, and no git config file is
+written inside the container either.
+
+How the token is delivered matters more than that it is:
+
+- **Not through the environment of `docker run`.** A `-e GH_TOKEN=…` would sit in the container's
+  `Config.Env`, where `docker inspect` prints it.
+- **Not through the argv of `docker exec`.** A `docker exec -e GH_TOKEN=…` would sit in the host
+  `docker` client's process arguments, where `ps` prints it for any user on the host.
+- Instead, the value is written **over stdin** into a **tmpfs** inside the sandbox
+  (`/run/openbot-shell-env`), as the sandbox user, directory mode 700 and file mode 600 — so **root
+  inside the container cannot read it** either. The command's own shell sources that file before
+  `exec`ing, so `gh` sees `GH_TOKEN` and `git` reaches `gh`'s credential helper through git's
+  environment interface (`GIT_CONFIG_*` pointing at `gh auth git-credential`, with
+  `GIT_CONFIG_GLOBAL` at `/dev/null`).
+
+The token is a `SecretStr` in the server's settings, so a stray `repr`, traceback or `model_dump`
+prints `**********`. The plan a container records — on a label and in the startup log line — notes
+only *that* a credential exists (`git_credential=1`), never the token or a hash of it. Turning the
+setting on therefore replaces an existing container (one built without the setting has no tmpfs to
+put a token in), while rotating the token reuses it, because delivery happens per command.
+
+Commits also need an author, and the sandbox has no git config, so `OPENBOT_SHELL_DOCKER_GIT_IDENTITY`
+(default `OpenBot Shell <openbot-shell@users.noreply.github.com>`) is delivered the same way and used
+for `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. It is not a secret, so it is plain text. Both settings are
+env-only, like the rest of the `OPENBOT_SHELL_DOCKER_*` group: they are not exposed by the settings
+API, so a bot cannot hand itself the operator's access.
+
+What a credential does **not** do: it does not add a network route (the default `none` mode still
+applies — see [Network policy](#network-policy)), and it does not appear in logs, in run events or in
+the workspace. Only `run_shell` commands in the sandbox can use it.
 
 ### What is not confined
 
@@ -536,6 +600,13 @@ Still shared or unaddressed:
   separate change, not part of this issue.
 - **The workspace itself.** Host and container share the mount, so a command can change files the
   file tools (and other threads on the same workspace) see.
+- **A configured GitHub credential, within its own token's scope.** This is the one deliberate
+  exception to "the server's secrets never reach the sandbox", and it is worth being blunt about: once
+  `OPENBOT_SHELL_DOCKER_GITHUB_TOKEN` is set, **every** `run_shell` command in **every** container of
+  that server can read the full token (the file is per-container, not per-thread-task) and can push to
+  any repository that token covers. The confinement is the token's fine-grained repository scope, so
+  pick it narrowly; unset means no credential exists in the sandbox at all. It is never in logs, run
+  events, `docker inspect`, `ps` or the workspace — but it is readable by the commands it is meant for.
 
 ### Network policy
 
@@ -861,7 +932,7 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `WORKSPACE_ROOT` | `./workspace` | Default thread working directory and the confinement root for file tools. With the container mode on it is mounted into the thread's container at `/workspace`, so `run_shell` sees this directory and nothing else of the host; with the mode off `run_shell` merely *starts* there. `patch_file` always runs on the host. |
 | `SHELL_USER` | *(unset)* | Run `run_shell` commands as this user with a minimal environment, so they don't see the server's keys. Needs `OPENBOT_API_KEY` and a server running as root; `compose.yaml` sets it. This is the fallback used when the container mode below is off. |
 | `OPENBOT_SHELL_DOCKER` | `false` | Run `run_shell` commands in a per-thread Docker container instead of on the host. Environment only — the settings API cannot change it. See [Running shell commands in a container](#running-shell-commands-in-a-container). |
-| `OPENBOT_SHELL_DOCKER_IMAGE` | `python:3.14-bookworm` | Image for those containers; needs `bash` and `setsid`. |
+| `OPENBOT_SHELL_DOCKER_IMAGE` | `ghcr.io/regnull/openbot-shell:latest` | Image for those containers; needs `bash` and `setsid`. Empty means the shipped default. The default image ([`docker/shell-sandbox.Dockerfile`](docker/shell-sandbox.Dockerfile), 284 MB arm64 / 259 MB x64) adds `git`, `gh`, `curl`, `patch` and `rg` so the demo walkthrough works inside a sandbox. |
 | `OPENBOT_SHELL_DOCKER_UID`, `OPENBOT_SHELL_DOCKER_GID` | the server's | User/group the container runs the command as, so files it writes into the shared workspace keep the operator's ownership. |
 | `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` | `secret.key,mcp_token.key,.env` | Comma-separated workspace files to mask inside the container (mounted from `/dev/null`; an existing path only). The server's state directory and its own key files (`SECRET_KEY_FILE`, `MCP_TOKEN_KEY_FILE`) are masked automatically when they land inside the mount. |
 | `OPENBOT_SHELL_DOCKER_NETWORK` | `none` | `none` (no route out) or `egress` (an *internal* network plus an allowlisting proxy). Anything else is refused at startup. Environment only. See [Network policy](#network-policy). |
@@ -871,6 +942,8 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `OPENBOT_SHELL_DOCKER_MEMORY` | `2g` | Memory ceiling in Docker's format (`--memory`). Environment only. |
 | `OPENBOT_SHELL_DOCKER_PIDS_LIMIT` | `512` | Processes and threads allowed in the container, `sleep infinity` included (`--pids-limit`). Environment only. |
 | `OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` | `900` | Seconds a thread's container may sit unused before the sweeper removes it. `0` turns the sweeper off — a diagnostic, not a supported steady state. Thread deletion always removes the container whatever this is set to. |
+| `OPENBOT_SHELL_DOCKER_GITHUB_TOKEN` | *(unset)* | A fine-grained GitHub token the sandbox's `git` and `gh` may use, **scoped by GitHub to the repositories you choose**. Unset means the sandbox has no credential at all. Delivered over stdin into a mode-600 tmpfs file the sandbox user owns — never in `docker run -e` (visible to `docker inspect`) or `docker exec -e` (visible in `ps`), and never written to a git config. Environment only. See [Git credentials in the sandbox](#git-credentials-in-the-sandbox). |
+| `OPENBOT_SHELL_DOCKER_GIT_IDENTITY` | `OpenBot Shell <openbot-shell@users.noreply.github.com>` | Author/committer for commits made in the sandbox, as `Name <email>`; the sandbox has no git config, so without it a commit fails. Delivered with the credential and used through `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. Not a secret. Environment only. |
 | `TOOLS_DIR` | `./tools` | Directory of plugin tool modules, loaded at startup. |
 | `CLAUDE_CODE_PATH` | *(unset)* | The `claude` executable for bots on the `claude-code` provider. Unset: looked up on `PATH` and in its usual install locations. |
 | `HERMES_PATH` | *(unset)* | The `hermes` executable for bots on the `hermes` provider. Unset: looked up on `PATH` and in its usual install locations. |

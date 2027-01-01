@@ -336,7 +336,9 @@ class Settings(BaseSettings):
     # Who a commit made in the sandbox is attributed to (#452, criterion 6), as `Name <email>`. Git
     # will not commit without an author and the sandbox has none of the operator's config, so a
     # default is shipped rather than a failure — set this to your own name and e-mail so a PR a bot
-    # opens carries you. A non-secret, so it is passed as plain `-e` alongside the credential.
+    # opens carries you. Not a secret, but delivered through the same stdin file as the credential
+    # (see `shell_container.py`): the container's `-e` set is pinned exactly, so the identity travels
+    # as `GIT_AUTHOR_*`/`GIT_COMMITTER_*` in that file rather than as another `docker run -e`.
     shell_docker_git_identity: str = Field(
         default=DEFAULT_SHELL_GIT_IDENTITY,
         validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_GIT_IDENTITY"))

@@ -28,9 +28,9 @@ Policy, in order:
   container, so the command's network namespace still has no route.
 
 This module is the proxy's *source*. It is sent to the daemon as `python -c <source>` (the container
-mode already runs everything with the configured image, and `python:3.14-bookworm` — the default — and
-any image that can run the command has python3 only if it has it; the daemon side picks the interpreter
-and this file is the program). It has no third-party imports and no dependencies beyond the standard
+mode already runs everything with the configured image — `ghcr.io/regnull/openbot-shell:latest` by
+default — and the daemon side picks the interpreter, so this file must be a program the configured
+image can run). It has no third-party imports and no dependencies beyond the standard
 library, and it is unit-tested in-process by `tests/test_shell_egress_proxy.py` — the parts that need
 no network: allowlist matching, the address check, and the decision function the socket loop calls.
 """
