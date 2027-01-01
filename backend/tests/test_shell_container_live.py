@@ -24,14 +24,17 @@ import pytest
 from langchain.tools import ToolRuntime
 
 import openbot.tools.builtin.shell_container as sc
-from openbot.config import ShellDockerConfig
+from openbot.config import DEFAULT_SHELL_DOCKER_IMAGE, ShellDockerConfig
 from openbot.tools.builtin.shell import run_shell
 from openbot.tools.context import RunContext
 
 pytestmark = pytest.mark.docker
 
-# A small image with bash, setsid, git, ps and python3 (the default; override with OPENBOT_TEST_IMAGE).
-IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", "python:3.14-bookworm")
+# The image the product ships and the README tells you to run: this file tests *that* image, not a
+# bare base that lacks the tools the whole feature exists to provide (`gh`, `rg`). Override with
+# OPENBOT_TEST_IMAGE for a smaller image — the tests that need `gh` then skip themselves rather than
+# failing, and the daemon fixture below skips the module if the image cannot be obtained at all.
+IMAGE = os.environ.get("OPENBOT_TEST_IMAGE", DEFAULT_SHELL_DOCKER_IMAGE)
 SENTINEL = "sk-sentinel-in-the-server-environment"
 # #451: the identity a container records, naming the server it belongs to. The `thread` fixture's
 # manager has none (an empty owner sweeps nothing), so the tests that exercise ownership set it.
@@ -56,7 +59,29 @@ def daemon():
     if shutil.which("docker") is None or docker("info", check=False).returncode != 0:
         pytest.skip("Docker is not available")
     if docker("image", "inspect", IMAGE, check=False).returncode != 0:
-        docker("pull", IMAGE)
+        pulled = docker("pull", IMAGE, check=False)
+        if pulled.returncode != 0:
+            # `ghcr.io/regnull/openbot-shell:latest` is published by shell-image.yml on every push to
+            # `main`, and a GHCR package is private until its visibility is set. Before the first
+            # publish, behind a restrictive network, or while the package is still private the pull is
+            # refused — and the four ways out are all the operator's. Skip with them named: a red live
+            # suite under the command the README documents is worse than an explicit skip, and a
+            # *silent* skip would be worse still.
+            pytest.skip(f"{IMAGE} is not present and could not be pulled "
+                        f"({pulled.stderr.strip().splitlines()[-1] if pulled.stderr.strip() else 'pull failed'}). "
+                        "Run `make shell-image` to build it locally, or point OPENBOT_TEST_IMAGE at any "
+                        "image with `bash` and `setsid`")
+
+
+@pytest.fixture(scope="module")
+def image_has_gh():
+    """`gh` is the tool the shipped image adds over a bare base, and one test here needs it for real.
+    Gating on the image's own contents (rather than on which image was chosen) means a legitimate
+    `OPENBOT_TEST_IMAGE` override degrades to a named skip instead of the documented command going red."""
+    if docker("run", "--rm", "--entrypoint", "sh", IMAGE, "-c", "command -v gh",
+              check=False).returncode != 0:
+        pytest.skip(f"{IMAGE} has no `gh`, which this test needs to reach the credential helper; "
+                    f"run `make shell-image` or set OPENBOT_TEST_IMAGE to the shipped image")
 
 
 @pytest.fixture
@@ -1279,11 +1304,12 @@ async def test_the_credential_file_is_readable_only_by_the_sandbox_user(credenti
     assert "DENIED" in root_read.stdout, "root was not refused (the check proved nothing)"
 
 
-async def test_git_produces_the_scoped_credential_and_gh_sees_a_token(credentialed):
+async def test_git_produces_the_scoped_credential_and_gh_sees_a_token(credentialed, image_has_gh):
     """Criteria 4 and 6: `git` and `gh` really use it. The `credential fill` output is where the value
     would go to a remote, so this is the closest check to "the credential works" that does not need the
     network — and it proves the git side is wired to `gh auth git-credential` rather than to a config
-    file that was never written."""
+    file that was never written. `git` reaches that helper *through* `gh`, so both halves need the
+    image to carry it (`image_has_gh`)."""
     manager, thread_id, root = credentialed
     result = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60, command=(
         "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill; echo rc=$?; "
@@ -1305,8 +1331,14 @@ async def test_git_produces_the_scoped_credential_and_gh_sees_a_token(credential
 
 
 async def test_a_sandbox_without_a_credential_has_no_token_and_no_file(thread):
-    """The negative direction, on the real daemon: with no credential configured there is no tmpfs, no
-    file, and nothing the command can find — so the mechanism is not accidentally always-on."""
+    """The negative direction, on the real daemon: with no credential configured there is no token and
+    nothing the command can find — so the mechanism is not accidentally always-on.
+
+    Careful with the reason: this fixture's manager carries no identity *either*, which is the only
+    configuration that has no file at all. The shipped default does have an identity, so a default
+    sandbox has the file (holding the identity and no `GH_TOKEN`) — which is what
+    `test_the_shipped_default_configuration_delivers_the_identity_file_and_its_wrapper` pins. What this
+    test proves is the thing that matters here: no token, however the sandbox was built."""
     manager, thread_id, root = thread
     result = await manager.run(thread_id=thread_id, workspace_root=root, timeout=60, command=(
         f"printf 'tok:%s\\n' \"${{GH_TOKEN:-none}}\"; test -e {sc.SANDBOX_ENV_FILE} && echo FILE || echo NOFILE"))

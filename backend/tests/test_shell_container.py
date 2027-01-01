@@ -18,7 +18,12 @@ from pydantic import ValidationError
 
 import openbot.tools.builtin.shell as shell_mod
 import openbot.tools.builtin.shell_container as sc
-from openbot.config import Settings, ShellDockerConfig
+from openbot.config import (
+    DEFAULT_SHELL_DOCKER_IMAGE,
+    DEFAULT_SHELL_GIT_IDENTITY,
+    Settings,
+    ShellDockerConfig,
+)
 from openbot.tools.builtin.shell import run_shell
 from openbot.tools.context import RunContext
 
@@ -1764,6 +1769,52 @@ def test_a_failed_run_reports_the_cause_not_the_usage_hint():
     assert "--help" not in sc._why(done)
 
 
+def test_an_unobtainable_default_image_explains_how_to_proceed():
+    """#452 review, blocker 3. The shipped default is published by the `shell-image` workflow on a push
+    to main, and a new GHCR container package is private by default, so a fresh install's first command
+    meets `Head ".../manifests/latest": denied` — the real string, captured from this host. That line
+    names no remedy, so the error has to carry one. Removing `_image_note` from `_ensure` reddens this."""
+    real = sc._Done(1, "", 'Error response from daemon: Head '
+                           '"https://ghcr.io/v2/regnull/openbot-shell/manifests/latest": denied\n')
+    note = sc._image_note(DEFAULT_SHELL_DOCKER_IMAGE, real)
+    assert "make shell-image" in note                                     # build it here
+    assert "OPENBOT_SHELL_DOCKER_IMAGE" in note                           # or point elsewhere
+    assert "private" in note and "public" in note                         # or publish it visibly
+    # It says the operator's next step, and it does not pretend to know which cause it was: GHCR
+    # answers `denied` identically for a package that is private and one that does not exist yet.
+    assert "could not be obtained" in note and "denied" not in note
+
+
+def test_the_image_note_is_only_added_for_image_access_failures():
+    """The note is about obtaining an image, so it must not be tacked onto the failures that merely
+    share a word with it. Mounts denied and a name conflict both say "denied"/"in use"; neither is
+    fixed by building an image, and a remedy that does not fit its error is worse than no remedy."""
+    for unrelated in (("docker: Error response from daemon: Mounts denied: \n"
+                       "The path /x is not shared from the host and is not known to Docker.\n"),
+                      ('docker: Error response from daemon: Conflict. The container name '
+                       '"/openbot-shell-x" is already in use.\n')):
+        assert sc._image_note(DEFAULT_SHELL_DOCKER_IMAGE, sc._Done(1, "", unrelated)) == ""
+    # ...and an image that cannot run our command is not an access failure either: it pulled fine.
+    assert sc._image_note("busybox", sc._Done(0, "", "openbot: this image needs bash and setsid\n")) == ""
+
+
+async def test_a_container_that_will_not_start_reports_the_image_remedy(tmp_path, monkeypatch):
+    """End to end through the same seam the sandbox uses: the note reaches the caller's error, which is
+    the only place a model or an operator will see it."""
+    async def fake_docker(*args, **kwargs):
+        if args[0] == "run":
+            return sc._Done(1, "", 'Error response from daemon: Head '
+                                   '"https://ghcr.io/v2/regnull/openbot-shell/manifests/latest": denied\n')
+        if args[0] == "inspect":
+            return sc._Done(1, "", "Error: No such container")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    with pytest.raises(sc.ShellContainerError) as caught:
+        await manager(DEFAULT_SHELL_DOCKER_IMAGE).run(
+            thread_id="t-1", workspace_root=tmp_path, command="true", timeout=5)
+    assert "make shell-image" in str(caught.value)
+
+
 def test_the_network_boundary_is_not_runtime_editable():
     """Like `shell_docker` itself: the settings API must not be able to widen the sandbox's
     reachability, so none of the new keys may be settable through it."""
@@ -2509,10 +2560,14 @@ def test_the_credential_tmpfs_and_wrapper_follow_whether_there_is_anything_to_de
 
 
 def test_the_sourcing_wrapper_is_used_iff_there_is_something_to_deliver():
-    """`_exec_wrapper` decides what the command's shell does before it `exec`s. Off by default means the
-    plain wrapper: an unconfigured sandbox gets no extra shell steps at all."""
-    assert credential_manager(token="")._exec_wrapper() == sc.EXEC_WRAPPER
+    """`_exec_wrapper` decides what the command's shell does before it `exec`s: the sourcing wrapper when
+    there is a file to source, the plain one when there is not. The "not" case needs *both* the token and
+    the identity emptied — the shipped identity default means an unconfigured sandbox does source a file."""
+    assert credential_manager(token="", git_identity="")._exec_wrapper() == sc.EXEC_WRAPPER
     assert credential_manager(token="ghp_x")._exec_wrapper() == sc.EXEC_WRAPPER_WITH_ENV
+    # The identity alone is enough to make the file real, which is why the default sandbox sources one.
+    assert credential_manager(token="", git_identity="Bot <b@e.invalid>")._exec_wrapper() == \
+        sc.EXEC_WRAPPER_WITH_ENV
     assert sc.EXEC_WRAPPER_WITH_ENV.startswith("echo $$ >")
     # The file path is compiled in from a constant: the argv the wrapper comes from carries no value.
     assert sc.SANDBOX_ENV_FILE in sc.EXEC_WRAPPER_WITH_ENV
@@ -2521,7 +2576,10 @@ def test_the_sourcing_wrapper_is_used_iff_there_is_something_to_deliver():
 def test_rotating_the_token_reuses_the_container_but_turning_it_on_remakes_it(tmp_path):
     """The line between a *value* and a *shape*. A new token is the same container (it is delivered per
     command), so rotating one costs nothing; going from no credential to a credential is a different
-    container, because the one that exists has no tmpfs to put a token in.
+    container, because the boolean in the plan it records changed and the plan is what a container is
+    compared against. (With the identity emptied as well there is no tmpfs at all, which is the
+    stronger version of the same reason — see
+    `test_the_shipped_default_configuration_delivers_the_identity_file_and_its_wrapper`.)
 
     The equality below is the *only* thing standing between the credential and the label it would leak
     through: a digest that folded in the token, or a hash of it, would be a stable fingerprint of a
@@ -2575,9 +2633,17 @@ def test_the_sandbox_env_file_quotes_every_value_so_a_token_cannot_break_out():
     assert "export GIT_CONFIG_GLOBAL=/dev/null" in text
 
 
-def test_no_sandbox_env_is_delivered_when_there_is_neither_credential_nor_identity():
-    """Off by default means off: with nothing configured the sandbox gets no file, no tmpfs and no
-    wrapper step — so there is no credential mechanism to leak in the first place."""
+def test_no_sandbox_env_is_delivered_when_the_identity_and_credential_are_both_empty():
+    """The empty case, spelled out: with *nothing* configured — no token and no usable identity — the
+    sandbox gets no file, no tmpfs and no wrapper step, so there is no credential mechanism to leak in
+    the first place.
+
+    Note that this is **not** the shipped default. `DEFAULT_SHELL_GIT_IDENTITY` is non-empty, so a
+    default sandbox does get the file and the tmpfs (carrying the identity, no `GH_TOKEN`); this test
+    constructs the config with an empty identity because that is the case that produces no file. The
+    off-by-default claim belongs to the *token*, and `test_the_credential_tmpfs_and_wrapper_follow_
+    whether_there_is_anything_to_deliver` plus `test_the_shipped_default_configuration_delivers_the_
+    identity_file_and_its_wrapper` below pin both directions."""
     empty = ShellDockerConfig("img:1", "1000", "1000", ())
     assert sc.sandbox_env_material(empty) is None
     assert sc.sandbox_env_pool_entry(empty) == "git_credential=0 git_identity=0"
@@ -2585,6 +2651,39 @@ def test_no_sandbox_env_is_delivered_when_there_is_neither_credential_nor_identi
     # e-mail, which fails a commit with the very error the setting exists to prevent.
     assert sc.sandbox_env_material(replace(empty, git_identity="Nobody")) is None
     assert sc.sandbox_env_material(replace(empty, git_identity="Bot <bot@example.invalid>")) is not None
+
+
+def test_the_shipped_default_configuration_delivers_the_identity_file_and_its_wrapper(tmp_path, monkeypatch):
+    """The claim that was wrong on four surfaces, pinned in both directions: the *shipped default* is
+    not the empty config. `OPENBOT_SHELL_DOCKER=1` with no credential and no identity override resolves
+    the non-empty `DEFAULT_SHELL_GIT_IDENTITY`, so the default sandbox gets the environment file, the
+    tmpfs that holds it and the sourcing wrapper — carrying the identity and **no** `GH_TOKEN`.
+
+    Built through `Settings`, not a hand-made dataclass, because the bug was precisely that a dataclass
+    with an empty identity is *not* what an unconfigured install produces."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_GIT_IDENTITY", raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert config.github_token == "", "the token is the part that is off by default"
+    assert config.git_identity == DEFAULT_SHELL_GIT_IDENTITY != ""
+
+    material = sc.sandbox_env_material(config)
+    assert material is not None, "the shipped default delivers a file; only an emptied identity does not"
+    assert "GH_TOKEN" not in material, "the default file must carry no credential"
+    assert "export GIT_AUTHOR_EMAIL='openbot-shell@users.noreply.github.com'" in material
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    # ...and the container built for it really carries somewhere to put that file.
+    plan = sc.plan_container(config, "t-default", ws).argv
+    tmpfs = [plan[i + 1] for i, a in enumerate(plan) if a == "--tmpfs"]
+    assert [t for t in tmpfs if t.startswith(sc.SANDBOX_ENV_DIR)] , \
+        "the default plan has no environment tmpfs, so the identity's file could not be delivered"
+    assert sc.sandbox_env_pool_entry(config) == "git_credential=0 git_identity=1"
+    assert sc.ShellContainerManager(config)._exec_wrapper() == sc.EXEC_WRAPPER_WITH_ENV, \
+        "the default sandbox does not source the file it is given"
 
 
 async def test_a_failed_delivery_is_logged_without_the_credential(tmp_path, monkeypatch, calls, caplog):

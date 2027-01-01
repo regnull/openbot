@@ -123,6 +123,13 @@ variants of the same Dockerfile, and far below the ~1.9 GB backend image the ser
 one Dockerfile covers both architectures. Build it for your host with `make shell-image`, or rebuild
 and publish both architectures at once with `make shell-image-push`.
 
+Note that the published ref is only there **after a push to `main`** — `.github/workflows/shell-image.yml`
+publishes it when the Dockerfile changes on `main` — and a new GHCR container package is **private** by
+default, which refuses a pull with the same `denied` as an absent one. A default install that meets
+`Head "https://ghcr.io/v2/regnull/openbot-shell/manifests/latest": denied` therefore needs either
+`make shell-image` (the same image, built locally under the same tag) or `OPENBOT_SHELL_DOCKER_IMAGE`
+pointed at an image you already have; the error the sandbox returns names both.
+
 Deliberately **not** in the image: a git config or credential (there is no identity and no token
 inside it — see below), an SSH client or `~/.ssh` (nothing is mounted from the host), the backend's
 own toolchain (Rust/Node build chains, `uv`, the project's dependencies) and the repository itself.
@@ -181,10 +188,15 @@ that it does not.
 The token is a `SecretStr` in the settings, so a stray `repr`, log record or `model_dump` prints
 `**********` rather than the value. The record a container carries of its own plan notes only
 *whether* a credential was delivered (`git_credential=0|1`), never the token or a digest of it —
-which is also why turning the setting **on** or **off** replaces an existing container (a container
-created without it has no tmpfs to put a token in) while **rotating** the token reuses the container:
-delivery happens per command. Both settings are environment-only, so a bot cannot hand itself the
-operator's access through the settings API.
+which is also why turning the setting **on** or **off** replaces an existing container (the boolean
+is part of the plan it is compared against) while **rotating** the token reuses the container:
+delivery happens per command. A container whose identity was emptied as well has *no tmpfs at all*,
+so it could not be handed a token without being remade either. Both settings are environment-only, so
+a bot cannot hand itself the operator's access through the settings API.
+
+Only the **token** is off until you set it. The commit identity has a default, so a default sandbox
+already gets the environment file, its tmpfs and the sourcing wrapper — the file simply carries no
+`GH_TOKEN` line.
 
 The trade-off, stated plainly: once the token is set, **every** `run_shell` command in **every**
 container of that server can read the whole token — the file is per container, not per command or

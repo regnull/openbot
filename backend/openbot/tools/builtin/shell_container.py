@@ -69,7 +69,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from openbot.config import ShellDockerConfig
+from openbot.config import DEFAULT_SHELL_DOCKER_IMAGE, ShellDockerConfig
 
 log = logging.getLogger(__name__)
 
@@ -300,9 +300,14 @@ def sandbox_env(*, token: str = "", identity: str = "") -> str:
 
 
 def sandbox_env_material(config: ShellDockerConfig) -> str | None:
-    """The environment file's contents for this config, or None when the sandbox gets no environment
-    of its own — no credential and no identity, i.e. the default. None means the container is built
-    without the tmpfs and with the plain wrapper, so there is nowhere a file could come from.
+    """The environment file's contents for this config, or None when the sandbox gets nothing at all —
+    neither a credential nor a usable identity. None means the container is built without the tmpfs and
+    with the plain wrapper, so there is nowhere a file could come from.
+
+    Note what is *not* the default: the shipped `DEFAULT_SHELL_GIT_IDENTITY` is non-empty, so the
+    default configuration returns **a file**, and its container carries the tmpfs and the sourcing
+    wrapper. Only the token is opt-in; the identity's file is there from the start. This function
+    returns None only for a config whose identity is empty or unusable *and* which has no token.
 
     A value that cannot be expressed as a single-quoted shell word — a token or a name with a newline
     or a NUL — **refuses** here rather than being written truncated: a file whose meaning is not what
@@ -744,6 +749,8 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
         # by the sandbox user, so no other process can read the file the wrapper sources. Only mounted
         # when there is something to deliver — a container without it has nowhere for a file to come
         # from, so its wrapper's `[ -r ... ]` test is a no-op rather than a second security boundary.
+        # Note that the *shipped default* does have something to deliver: the commit identity has a
+        # default, so a default sandbox carries this tmpfs and is exec'd with the sourcing wrapper.
         # Its presence is part of the digest above, so turning the credential on remakes the container
         # — a container built without the tmpfs could never be handed the token.
         argv += ["--tmpfs", f"{SANDBOX_ENV_DIR}:rw,mode=700,uid={config.uid},gid={config.gid}"]
@@ -784,6 +791,37 @@ def _why(done: _Done) -> str:
                 or "conflict" in line.lower() or "no such" in line.lower():
             return line
     return lines[-1] if lines else f"docker exited {done.rc}"
+
+
+# What the daemon says when it cannot get hold of the image at all — as opposed to failing *inside* a
+# container it did start, or failing on a mount. `Head "…/manifests/latest": denied` is GHCR's answer
+# for a package that is private *or* that does not exist yet; both are the operator's to fix, not a bug
+# in the command. `": denied"` rather than a bare `denied` on purpose: Docker's *mount* refusal is
+# `Mounts denied: …`, which needs a different remedy, and the note below only fits the case it is for.
+_IMAGE_ACCESS_MARKERS = ("pull access denied", "manifest unknown", "no such image",
+                         "repository does not exist", ": denied", "not found in the manifest",
+                         "no matching manifest for")
+
+
+def _image_note(image: str, done: _Done) -> str:
+    """The remedy to append when a failure looks like "the image could not be obtained" (#452 review,
+    blocker 3). The shipped default is published by `shell-image.yml` on every push to `main`, so
+    before the first such push the package does not exist yet — and a new GHCR container package is
+    private by default, so it can exist and still refuse. GHCR answers `denied` to both, indistinguish-
+    ably, and the daemon's line says nothing about what to do; this turns it into the things that do.
+
+    Deliberately narrow: the markers are about obtaining an image, so a mount denial or a name
+    conflict (which also say "denied"/"in use") get no note — the added text only fits the case it is
+    for, and a wrong guess would be worse than none."""
+    blob = ((done.err or "") + (done.out or "")).lower()
+    if not any(marker in blob for marker in _IMAGE_ACCESS_MARKERS):
+        return ""
+    return (f" The image {image} could not be obtained. If it is the shipped default "
+            f"`{DEFAULT_SHELL_DOCKER_IMAGE}`, three things fix it: build it for this host with "
+            f"`make shell-image`; set OPENBOT_SHELL_DOCKER_IMAGE to an image you already have (any "
+            f"image with `bash` and `setsid` works); or, if you mean to run the published one, note "
+            f"that it is published only from `main` and that a new GHCR package is private until its "
+            f"visibility is changed to public.")
 
 
 def _event_count(text: str, field_name: str) -> int | None:
@@ -1254,7 +1292,8 @@ class ShellContainerManager:
             if state is not None and state[2] != wanted:
                 raise _proxy_conflict(name, state[2], wanted)
             raise ShellContainerError(
-                f"could not start the shell sandbox's egress proxy ({self.config.image}): {_why(done)}")
+                f"could not start the shell sandbox's egress proxy ({self.config.image}): {_why(done)}"
+                f"{_image_note(self.config.image, done)}")
         proxy_id = done.out.strip()
         # A route out for the proxy itself. Without it the proxy cannot reach even an allowed host, and
         # every command looks blocked for a reason that has nothing to do with the command.
@@ -1346,7 +1385,8 @@ class ShellContainerManager:
                 done = await _docker(*plan.argv, timeout=CREATE_TIMEOUT)
             if done.rc != 0:
                 raise ShellContainerError(
-                    f"could not start a shell container for this thread: {_why(done)}")
+                    f"could not start a shell container for this thread: {_why(done)}"
+                    f"{_image_note(self.config.image, done)}")
         container_id = done.out.strip()
         if not await self._wait_ready(container_id):
             logs = await _docker("logs", container_id)

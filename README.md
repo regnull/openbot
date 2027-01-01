@@ -525,6 +525,16 @@ x64** (both variants of the same Dockerfile; one build covers both, because `gh`
 own apt repository, which publishes `amd64` and `arm64` packages). Build it with `make shell-image`
 for the host, or `make shell-image-push` to rebuild and publish both architectures.
 
+> **The published ref only exists after a push to `main`.** `.github/workflows/shell-image.yml`
+> publishes the image when the Dockerfile (or that workflow) changes on `main`, so between this
+> release and that first run the package is absent and a default install's first command reports
+> `Head "https://ghcr.io/v2/regnull/openbot-shell/manifests/latest": denied`. GHCR also makes a new
+> container package **private**, which refuses a pull the same way, so the package needs its
+> visibility changed once. Until it is reachable, either `make shell-image` (builds the same image
+> locally under the same tag) or set `OPENBOT_SHELL_DOCKER_IMAGE` to an image you already have. The
+> sandbox's own error names these remedies, so the first command says what to do rather than just
+> `denied`.
+
 Point `OPENBOT_SHELL_DOCKER_IMAGE` at your own image to replace it; an empty value means the shipped
 default, so the default path is unchanged when the setting is unset. Any image with `bash` and
 `setsid` works — `python:3.14-bookworm` and `debian:bookworm-slim` (with `util-linux` for `setsid`) do;
@@ -562,9 +572,15 @@ How the token is delivered matters more than that it is:
 
 The token is a `SecretStr` in the server's settings, so a stray `repr`, traceback or `model_dump`
 prints `**********`. The plan a container records — on a label and in the startup log line — notes
-only *that* a credential exists (`git_credential=1`), never the token or a hash of it. Turning the
-setting on therefore replaces an existing container (one built without the setting has no tmpfs to
-put a token in), while rotating the token reuses it, because delivery happens per command.
+only *that* a credential exists (`git_credential=1`), never the token or a hash of it. Whether there
+is anything to deliver is part of the plan a container is compared against, so turning the token on
+replaces an existing container (its recorded plan said `git_credential=0`), while rotating the token
+reuses it, because delivery happens per command.
+
+The identity is **not** opt-in the way the token is: it has a default
+(`openbot-shell@users.noreply.github.com`), so the environment file and its tmpfs are delivered to a
+default sandbox too, and the sourcing wrapper is the default wrapper. Only the token is absent until
+you set it.
 
 Commits also need an author, and the sandbox has no git config, so `OPENBOT_SHELL_DOCKER_GIT_IDENTITY`
 (default `OpenBot Shell <openbot-shell@users.noreply.github.com>`) is delivered the same way and used
