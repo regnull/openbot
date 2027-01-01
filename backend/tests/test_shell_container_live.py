@@ -235,6 +235,10 @@ async def test_the_servers_own_key_file_beside_the_state_dir_is_hidden(thread, m
     (server / "secret.key").write_text("PROD-SECRET-KEY")
     monkeypatch.chdir(server)
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    # The image, too: this config comes from the real `Settings`, whose default is the published
+    # sandbox image (#452) — correct for an operator, but not an image this run can pull. What is
+    # under test here is the *mask* plan, so the manager's own image is pinned in instead.
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", IMAGE)
     # Cleared on purpose: the default hidden names would cover `secret.key` anyway, so the server's
     # own key would appear protected by the *operator's* list rather than by the server itself.
     # Clearing it proves the key is masked because it is the server's, not because it is named.
@@ -264,6 +268,7 @@ async def test_a_key_file_written_after_the_container_started_is_hidden(thread, 
     (server / ".openbot").mkdir()
     monkeypatch.chdir(server)
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", IMAGE)   # the published default is not pullable here
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", "")
     from openbot.config import Settings
     config = Settings(_env_file=None).shell_docker_config
@@ -297,6 +302,7 @@ async def test_the_relative_default_env_is_hidden_from_the_servers_working_direc
     (server / ".env").write_text("OPENAI_API_KEY=sk-live-in-the-env-file")
     monkeypatch.chdir(server)
     monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IMAGE", IMAGE)   # the published default is not pullable here
     monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HIDDEN_FILES", raising=False)
     from openbot.config import Settings
     config = Settings(_env_file=None).shell_docker_config
