@@ -69,8 +69,9 @@ Two toggles sit next to the model:
 > `run_shell` runs whatever command a bot asks for, and `patch_file` applies whatever diff a bot
 > hands it. **By default both run on the host as the
 > server user**, with the server's privileges: the whole filesystem, the server environment and
-> your provider API keys — unless `SHELL_USER` is set, which runs them as that user with a minimal
-> environment (this is what `compose.yaml` does). The alternative is an **opt-in container mode**
+> your provider API keys — unless `SHELL_USER` is set, which runs `run_shell` as that user with a
+> minimal environment (this is what `compose.yaml` does); `patch_file` is **not** affected by it.
+> The alternative is an **opt-in container mode**
 > (`OPENBOT_SHELL_DOCKER=1`, environment only): each command and patch then runs in a per-thread
 > **container** with its own filesystem and process tree, only a minimal environment, and no
 > network at all (`--network none` by default, or the opt-in `egress` mode, which reaches an
