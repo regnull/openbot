@@ -53,7 +53,7 @@ One container per **thread**, created on demand and kept for the thread's life:
 5. **A backend restart reclaims containers** rather than duplicating them: containers whose
    thread still exists are adopted, and any left over from a crash are removed.
 
-### Which tools use it
+## Which tools use it
 
 Two tools run in the container: **`run_shell`** (the command) and **`patch_file`** (the diff, applied
 by the container's own `patch(1)`). Both use the thread's one container, so a patch and the command
