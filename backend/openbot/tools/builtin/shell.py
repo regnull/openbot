@@ -37,6 +37,12 @@ async def _run_in_container(command: str, runtime: ToolRuntime[RunContext],
         # own voice, so the model gets the actionable line — which host, and that only the allowlist
         # may be reached — instead of a bare timeout or refused connection.
         parts.append("the sandbox refused outbound traffic:\n" + result.blocked.decode(errors="replace"))
+    if result.limit:
+        # A resource limit, not the command's own logic, is what failed it (#451). Named separately
+        # because a limit hit can reach the caller with no stderr at all (an OOM kill is SIGKILL), so
+        # the bare exit code would leave the model guessing whether to retry, and the note says which
+        # setting bounds it.
+        parts.append(result.limit.decode(errors="replace"))
     return cap("\n".join(parts), runtime.context.shell_output_cap,
                hint="pipe through head/tail/grep or use --name-only style flags to get less output; to read code use read_file with a line range",
                workspace_root=runtime.context.workspace_root)

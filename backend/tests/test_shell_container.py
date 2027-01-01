@@ -9,10 +9,12 @@ real daemon live in `test_shell_container_live.py` under the opt-in `docker` mar
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from langchain.tools import ToolRuntime
+from pydantic import ValidationError
 
 import openbot.tools.builtin.shell as shell_mod
 import openbot.tools.builtin.shell_container as sc
@@ -31,9 +33,15 @@ def rt(root: Path, **kw) -> ToolRuntime:
                        config={}, stream_writer=lambda *_: None)
 
 
-def manager(image: str = "test/image:1") -> sc.ShellContainerManager:
+# The identity every manager in this file claims, so the startup sweep's ownership filter has
+# something to compare against. A test that wants the *unattributable* case builds its own config with
+# `owner=""`.
+OWNER = "owner-abc123"
+
+
+def manager(image: str = "test/image:1", owner: str = OWNER) -> sc.ShellContainerManager:
     return sc.ShellContainerManager(ShellDockerConfig(image=image, uid="1000", gid="1000",
-                                                      hidden_files=()))
+                                                      hidden_files=(), owner=owner))
 
 
 class FakeProc:
@@ -134,7 +142,8 @@ def test_shell_docker_is_not_runtime_editable():
 def test_plan_mounts_the_thread_workspace_and_nothing_else(tmp_path):
     ws = tmp_path / "workspace"
     ws.mkdir()
-    plan = sc.plan_container(ShellDockerConfig("img:1", "1000", "1000", ()), "t-1", ws)
+    plan_config = ShellDockerConfig("img:1", "1000", "1000", ())
+    plan = sc.plan_container(plan_config, "t-1", ws)
     argv = plan.argv
     assert plan.name == "openbot-shell-t-1"
     assert argv[:4] == ["run", "-d", "--name", "openbot-shell-t-1"]
@@ -152,8 +161,8 @@ def test_plan_mounts_the_thread_workspace_and_nothing_else(tmp_path):
     # restart) and the per-command re-check both judge a container by this label, so a `docker run`
     # without it leaves a container nothing can vouch for. Its *value* is the digest of the plan built
     # here — a container whose mounts and record disagreed could not be trusted either way.
-    assert argv[argv.index(f"{sc.MASK_LABEL}={sc.mask_signature(plan.masks)}")] == \
-        f"{sc.MASK_LABEL}={sc.mask_signature(plan.masks)}", "the mask record was not passed to docker run"
+    assert argv[argv.index(f"{sc.MASK_LABEL}={sc.plan_signature(plan_config, plan.masks)}")] == \
+        f"{sc.MASK_LABEL}={sc.plan_signature(plan_config, plan.masks)}", "the mask record was not passed to docker run"
 
 
 def test_plan_passes_no_server_environment(tmp_path, monkeypatch):
@@ -899,12 +908,12 @@ async def test_reclaim_adopts_live_threads_and_removes_orphans(services, monkeyp
     # What a container of this config hiding this mount records in its `MASK_LABEL` label. The fake
     # answers the mask-label probe (`_masks_of`, which asks for that label *alone*) with exactly that,
     # so the adoption is judged the way the real one is.
-    signature = sc.mask_signature(sc.plan_masks(mgr.config, services.settings.workspace_root))
+    signature = sc.plan_signature(mgr.config, sc.plan_masks(mgr.config, services.settings.workspace_root))
 
     async def fake_docker(*args, **kwargs):
         seen["docker"].append(args)
         if args[0] == "ps":
-            return sc._Done(0, "aaa|live-thread\nbbb|gone-thread\n", "")
+            return sc._Done(0, f"aaa|live-thread|{OWNER}\nbbb|gone-thread|{OWNER}\n", "")
         if args[0] == "inspect":
             if any(sc.MASK_LABEL in a for a in args):
                 return sc._Done(0, f"{signature}\n", "")
@@ -936,7 +945,7 @@ async def test_reclaim_removes_a_container_that_records_no_masks(services, monke
     async def fake_docker(*args, **kwargs):
         seen["docker"].append(args)
         if args[0] == "ps":
-            return sc._Done(0, "aaa|live-thread\n", "")
+            return sc._Done(0, f"aaa|live-thread|{OWNER}\n", "")
         if args[0] == "inspect":
             if any(sc.MASK_LABEL in a for a in args):
                 return sc._Done(0, "\n", "")                # no recorded masks
@@ -1051,7 +1060,7 @@ async def test_an_adopted_container_with_stale_masks_is_remade_before_the_first_
     assert len([c for c in seen["docker"] if c[0] == "run"]) == 2, \
         "the container was not made again from this command's plan"
     # And the record kept is the plan the replacement was really made from, not the stale one.
-    assert mgr._signatures["t-1"] == sc.mask_signature(sc.plan_masks(mgr.config, ws))
+    assert mgr._signatures["t-1"] == sc.plan_signature(mgr.config, sc.plan_masks(mgr.config, ws))
 
 
 async def test_an_adopted_container_that_records_no_masks_is_remade_before_the_first_command(
@@ -1069,7 +1078,7 @@ async def test_an_adopted_container_that_records_no_masks_is_remade_before_the_f
     assert container_id != "openbot-shell-t-1", \
         "the first command ran in a container that records no masks at all"
     assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
-    assert mgr._signatures["t-1"] == sc.mask_signature(sc.plan_masks(mgr.config, ws))
+    assert mgr._signatures["t-1"] == sc.plan_signature(mgr.config, sc.plan_masks(mgr.config, ws))
 
 
 # --- the network policy (#450, criteria 2-4) ----------------------------------------------------------
@@ -1803,3 +1812,627 @@ async def test_reclaim_stays_quiet_when_the_egress_network_is_unusable(services,
     monkeypatch.setattr(sc, "_docker", fake_docker)
     services.shell_containers = egress_manager()
     await sc.reclaim(services)          # must not raise
+
+# --- resource limits and the container's user (criteria 4, 5 and 6) -----------------------------------
+
+def test_a_container_is_created_with_the_limits_the_config_asks_for(tmp_path):
+    """Criterion 4: the ceilings go on `docker run`, where they cannot be left off by accident."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    config = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=(),
+                               cpus=3.0, memory="3g", pids_limit=256)
+    argv = sc.plan_container(config, "t-1", ws).argv
+    assert argv[argv.index("--cpus") + 1] == "3"
+    assert argv[argv.index("--memory") + 1] == "3g"
+    assert argv[argv.index("--pids-limit") + 1] == "256"
+
+
+def test_a_container_runs_as_the_operator_and_holds_no_capabilities(tmp_path):
+    """Criterion 6, at the argument level. The measured effect on the real daemon is the live test's
+    job; what is pinned here is that the arguments are on the command at all, in the first place, and
+    that `DAC_OVERRIDE` — the one capability that would undo the file masks — is not among the adds."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    config = ShellDockerConfig(image="img:1", uid="1234", gid="5678", hidden_files=())
+    argv = sc.plan_container(config, "t-1", ws).argv
+    assert argv[argv.index("--user") + 1] == "1234:5678"
+    dropped = argv[argv.index("--cap-drop") + 1]
+    assert dropped == "ALL", "the default capability set is a host set, not a sandbox one"
+    added = [argv[i + 1] for i, a in enumerate(argv) if a == "--cap-add"]
+    assert added and "DAC_OVERRIDE" not in added, \
+        "DAC_OVERRIDE lets the container read a file the mask made unreadable for it"
+    assert argv[argv.index("--security-opt") + 1] == "no-new-privileges"
+
+
+def test_the_limits_user_and_capabilities_are_part_of_what_a_container_records():
+    """A `docker run` fixes all of these for the container's whole life, so the plan digest has to
+    notice a change to any of them — otherwise a container made when the limits were 2 cpus keeps
+    serving after the operator raised them. `idle_timeout` and `owner` are deliberately *not* in it:
+    they decide when a container goes and who may judge it, never how it is built."""
+    base = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=())
+    masks = sc.ContainerMasks((), ())
+
+    def digest(**kw) -> str:
+        return sc.plan_signature(replace(base, **kw), masks)
+
+    assert digest() != digest(cpus=4.0)
+    assert digest() != digest(memory="4g")
+    assert digest() != digest(pids_limit=1024)
+    assert digest() != digest(uid="0")
+    assert digest() != digest(gid="0")
+    assert digest() == digest(idle_timeout=1.0), "the idle timeout decides when, not how"
+    assert digest() == digest(owner="another-server")
+
+
+async def test_a_raised_limit_replaces_the_container_rather_than_reusing_it(tmp_path, monkeypatch, calls):
+    """Criterion 4, from the other direction: the operator changes the limit and the *next* command
+    must run under it. `docker run` froze the old ceiling, so the only correct behaviour is to drop the
+    container and make another. Driven through the real `run`, so the digest comparison is exercised
+    rather than described."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 1
+    mgr.config = replace(mgr.config, memory="8g")
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    trace = [list(c) for c in seen["docker"]]
+    assert ["rm", "-f", "openbot-shell-t-1"] in trace
+    assert len([c for c in trace if c[0] == "run"]) == 2
+
+
+async def test_an_oom_kill_is_reported_as_the_memory_limit(monkeypatch):
+    """Criterion 5. The exit code cannot carry this on its own: the kernel's OOM killer stops the
+    process with SIGKILL, exactly as a person's `kill -9` does, so both report 137. The cgroup's own
+    counter is what tells them apart (measured on a real daemon: a plain `kill -9` leaves `oom_kill` at
+    0 while exceeding `--memory` takes it to 1)."""
+    async def fake_docker(*args, **kwargs):
+        assert args == ("exec", "cid", "cat", sc.MEMORY_EVENTS), args
+        return sc._Done(0, "low 0\nhigh 0\nmax 873\noom 1\noom_kill 1\noom_group_kill 0\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    note = await sc._limit_note("cid", 137, b"Killed\n")
+    assert b"memory limit" in note
+    assert b"OPENBOT_SHELL_DOCKER_MEMORY" in note, "the note must name the setting that bounds it"
+
+
+async def test_a_plain_sigkill_is_not_reported_as_a_limit(monkeypatch):
+    """The same 137, the other cause. Reporting a memory limit here would send the bot off to free
+    memory it does not hold — the false explanation is worse than none."""
+    async def fake_docker(*args, **kwargs):
+        return sc._Done(0, "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    assert await sc._limit_note("cid", 137, b"") == b""
+
+
+async def test_the_process_limit_is_reported_from_the_refused_fork(monkeypatch):
+    """Criteria 4 and 5 for `--pids-limit`. Measured: a container at its process limit exits 2 and
+    prints `sh: 0: Cannot fork`; the cgroup's own `pids.events` counter is *unreadable* in that state
+    (starting `cat` needs a process too), so the shell's line is the evidence that survives."""
+    async def unreachable_docker(*args, **kwargs):
+        raise AssertionError(f"the process limit must not be read from the cgroup: {args}")
+    monkeypatch.setattr(sc, "_docker", unreachable_docker)
+    note = await sc._limit_note("cid", 2, b"sh: 0: Cannot fork\n")
+    assert b"process limit" in note and b"OPENBOT_SHELL_DOCKER_PIDS_LIMIT" in note
+
+
+async def test_the_process_limit_is_recognised_in_bashs_wording(monkeypatch):
+    monkeypatch.setattr(sc, "_docker", lambda *a, **k: sc._Done(0, "", ""))
+    note = await sc._limit_note("cid", 254, b"bash: fork: retry: Resource temporarily unavailable\n")
+    assert b"process limit" in note
+
+
+async def test_an_unrelated_failure_is_not_mistaken_for_a_limit(monkeypatch):
+    """`Resource temporarily unavailable` is EAGAIN, which any network call can produce. The match is
+    narrowed to the fork wordings so a failed connection is not blamed on the process limit."""
+    async def unreachable_docker(*args, **kwargs):
+        raise AssertionError(f"nothing should have been read from the daemon: {args}")
+    monkeypatch.setattr(sc, "_docker", unreachable_docker)
+    assert await sc._limit_note("cid", 1, b"curl: (7) connection error: Resource temporarily "
+                                          b"unavailable\n") == b""
+    assert await sc._limit_note("cid", 0, b"") == b""
+
+
+def test_the_cgroup_reader_says_it_cannot_tell_rather_than_guessing():
+    """`0` is the answer that means "not a limit hit", so it must never be the answer to "I could not
+    read the file" — cgroup v1 has no `*.events` at all and an old kernel has no such field."""
+    assert sc._event_count("low 0\nhigh 0\nmax 873\noom 1\noom_kill 3\n", "oom_kill") == 3
+    assert sc._event_count("low 0\nhigh 0\n", "oom_kill") is None
+    assert sc._event_count("", "oom_kill") is None
+    assert sc._event_count("oom_kill not-a-number\n", "oom_kill") is None
+
+
+# --- the idle sweeper (criterion 2) --------------------------------------------------------------------
+
+def idle_manager(idle_timeout: float = 900.0) -> sc.ShellContainerManager:
+    return sc.ShellContainerManager(ShellDockerConfig(image="test/image:1", uid="1000", gid="1000",
+                                                      hidden_files=(), owner=OWNER,
+                                                      idle_timeout=idle_timeout))
+
+
+async def test_a_container_that_has_gone_quiet_is_removed(monkeypatch, calls):
+    seen, _ = calls
+    mgr = idle_manager()
+    mgr.adopt("t-1", "cid")
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 100
+    assert await mgr.sweep(timeout=60) == ["t-1"]
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+    assert mgr._ids == {} and "t-1" not in mgr._used, \
+        "the manager still believes the container it just removed is there"
+
+
+async def test_a_container_that_was_just_used_is_kept(monkeypatch, calls):
+    """The clock starts at the last *use*, not at creation: a conversation full of commands must not
+    have its container removed half way through because it is old."""
+    mgr = idle_manager()
+    mgr.adopt("t-1", "cid")          # adopt stamps the clock
+    assert await mgr.sweep(timeout=60) == []
+    assert mgr._ids == {"t-1": "cid"}
+
+
+async def test_a_command_restamps_the_idle_clock(tmp_path, monkeypatch, calls):
+    """The clock starts at the last *use*, so a busy thread's container must not be reaped however long
+    it has existed. Driven through the real `run`, so the stamp is the manager's own and not one a test
+    wrote into `_used`."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    # Age the clock artificially, then run again: a second command must reset it.
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 10_000
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert await mgr.sweep(timeout=60) == [], "the container was reaped just after it was used"
+
+
+async def test_a_non_positive_idle_timeout_turns_the_sweep_off(monkeypatch, calls):
+    mgr = idle_manager(idle_timeout=0)
+    mgr.adopt("t-1", "cid")
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 10_000
+    assert await mgr.sweep() == []
+    assert mgr._ids == {"t-1": "cid"}
+
+
+async def test_the_sweep_never_removes_a_container_a_command_is_running_in(tmp_path, monkeypatch, calls):
+    """The one thing the sweeper must never do. A build or a test suite runs longer than any sane idle
+    timeout, so "quiet" cannot be read off the clock alone — a command in flight is what makes the
+    clock stale. Driven through the real `run` (not by poking `_active`), so the claim it takes and
+    releases is the manager's own."""
+    seen, _ = calls
+    holder: dict[str, FakeProc] = {}
+
+    async def slow_spawn(*argv):
+        seen["spawned"].append(argv)
+        holder["proc"] = FakeProc(hang=True)
+        return holder["proc"]
+
+    monkeypatch.setattr(sc, "_spawn", slow_spawn)
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    task = asyncio.create_task(mgr.run(thread_id="t-1", workspace_root=ws, command="sleep 300",
+                                       timeout=2))
+    for _ in range(200):
+        if "proc" in holder:
+            break
+        await asyncio.sleep(0.005)
+    await holder["proc"].started.wait()
+    # As far as the clock is concerned the container has been idle for ages — which is exactly the
+    # state a long command produces.
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 100
+    assert await mgr.sweep(timeout=60) == []
+    assert mgr._ids == {"t-1": "containerid"}
+    result = await task
+    assert result.timed_out
+    # And once it *is* over the claim is released, so the next sweep sees a container it may remove.
+    assert mgr._active == {}
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 100
+    assert await mgr.sweep(timeout=60) == ["t-1"]
+
+
+async def test_a_sweep_during_an_ensure_does_not_remove_the_container_the_command_is_heading_for(
+        tmp_path, monkeypatch, calls):
+    """Round-2 blocker 1. `_ensure` awaits, and in that window it can `rm -f` a container whose mask plan
+    no longer fits and make a new one — on a real daemon that is the whole `docker run`, readiness poll
+    included. The claim used to be taken *after* `_ensure`, so a sweep landing in that window read the
+    clock as idle and removed the very container the command was on its way to exec into; the command
+    then failed with `No such container`.
+
+    Driven through the real `run`, and the sweep fires from inside the real `_ensure` (wrapped, not
+    replaced) — so the claim being tested is the manager's own, taken at the point the fix moved it to.
+    """
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    original = mgr._ensure
+    removed: list[str] = []
+
+    async def ensure_then_sweep(thread_id, workspace_root):
+        container_id = await original(thread_id, workspace_root)
+        # The sweeper firing while the command is still on its way to `docker exec`.
+        mgr._used[thread_id] = asyncio.get_running_loop().time() - 10_000
+        removed.extend(await mgr.sweep(timeout=60))
+        return container_id
+
+    monkeypatch.setattr(mgr, "_ensure", ensure_then_sweep)
+    result = await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert removed == [], "the idle sweeper removed the container this command was starting in"
+    assert result.exit_code == 0
+    assert mgr._ids == {"t-1": "containerid"}
+
+
+async def test_a_command_that_cannot_start_releases_its_claim(tmp_path, monkeypatch, calls):
+    """Round-2 blocker 2. The claim used to sit outside both `try` blocks while a `_spawn` failure
+    re-raised, so the count stuck at 1 for the life of the process: that thread's container could never
+    be swept again, and the leak was silent.
+
+    Against the *old* code the first assertion is what fails. The sweep at the end is the consequence,
+    asserted rather than described — a claim that is dropped only from the success path is still a leak.
+    """
+    # `calls` for its `_docker` stub (the fixture), which `_ensure` needs; the trace itself is not read.
+
+    async def no_docker(*argv):
+        raise FileNotFoundError("no docker binary on this machine")
+
+    monkeypatch.setattr(sc, "_spawn", no_docker)
+    mgr = manager()
+    ws = tmp_path / "workspace"
+    with pytest.raises(sc.ShellContainerError, match="docker is not available"):
+        await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    assert mgr._active == {}, "the thread stayed claimed, so its container could never be swept"
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 10_000
+    assert await mgr.sweep(timeout=60) == ["t-1"], "the container was left un-sweepable"
+
+
+async def test_the_sweeper_task_reaps_an_idle_container(services, monkeypatch, calls):
+    """The loop, not just `sweep`: the sleeper is what makes this a lifecycle rather than a hook."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "SWEEP_INTERVAL", 0.01)
+    mgr = idle_manager(idle_timeout=0.01)
+    mgr.adopt("t-1", "cid")
+    mgr._used["t-1"] = asyncio.get_running_loop().time() - 100
+    services.shell_containers = mgr
+    await sc.start_sweeper(services)
+    for _ in range(200):
+        if not mgr._ids:
+            break
+        await asyncio.sleep(0.01)
+    await sc.stop_sweeper(services)
+    assert mgr._ids == {}, "the idle container was never reaped by the sweeper task"
+    assert ["rm", "-f", "openbot-shell-t-1"] in [list(c) for c in seen["docker"]]
+
+
+async def test_the_sweeper_task_can_be_started_and_stopped(services):
+    services.shell_containers = manager()
+    await sc.start_sweeper(services)
+    assert isinstance(services._shell_sweeper, asyncio.Task)
+    task = services._shell_sweeper
+    await sc.stop_sweeper(services)
+    assert services._shell_sweeper is None and task.done()
+
+
+async def test_the_sweeper_is_not_started_without_the_mode(services):
+    """Off means off: no task, and stopping one that was never started is not an error."""
+    services.shell_containers = None
+    await sc.start_sweeper(services)
+    assert getattr(services, "_shell_sweeper", None) is None
+    await sc.stop_sweeper(services)
+    assert getattr(services, "_shell_sweeper", None) is None
+
+
+async def test_a_failing_sweep_does_not_kill_the_sweeper(services, monkeypatch):
+    """The daemon going away for a moment must not turn into an unretrieved task exception; the next
+    interval tries again."""
+    monkeypatch.setattr(sc, "SWEEP_INTERVAL", 0.01)
+    calls = {"n": 0}
+
+    async def flaky_sweep(timeout=None):
+        calls["n"] += 1
+        raise sc.ShellContainerError("docker is not reachable")
+
+    mgr = manager()
+    monkeypatch.setattr(mgr, "sweep", flaky_sweep)
+    services.shell_containers = mgr
+    await sc.start_sweeper(services)
+    for _ in range(200):
+        if calls["n"] >= 3:
+            break
+        await asyncio.sleep(0.01)
+    await sc.stop_sweeper(services)
+    assert calls["n"] >= 3, "the loop stopped after the first failure"
+
+
+# --- which server a container belongs to (criterion 3) -------------------------------------------------
+
+async def test_the_startup_sweep_leaves_another_servers_containers_alone(services, monkeypatch, calls):
+    """A Docker daemon is machine-wide, so a sweep that took "every container for a thread I do not
+    know" would delete the other server's live work. Ours are adopted or removed; anything recording a
+    different owner — or, worse, no owner at all, which cannot be attributed — is not touched."""
+    seen, _ = calls
+    from openbot.db.models import Thread
+    async with services.session_factory() as session:
+        session.add(Thread(id="live-thread", kind="chat", title="t", default_bot_actor_id=None))
+        await session.commit()
+
+    mgr = manager()
+    signature = sc.plan_signature(mgr.config, sc.plan_masks(mgr.config, services.settings.workspace_root))
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, f"aaa|live-thread|{OWNER}\n"      # ours, thread still live: adopt
+                               f"bbb|gone-thread|{OWNER}\n"      # ours, thread gone: the crash leftover
+                               f"ccc|other-thread|other-server\n"
+                               f"ddd|other-thread-2|\n", "")     # no owner at all: unattributable
+        if args[0] == "inspect":
+            if any(sc.MASK_LABEL in a for a in args):
+                return sc._Done(0, f"{signature}\n", "")
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    services.shell_containers = mgr
+    await sc.reclaim(services)
+
+    assert mgr._ids == {"live-thread": "aaa"}, "our own live container was not adopted"
+    touched = [a for c in seen["docker"] for a in c]
+    assert "bbb" in touched, "our own crash leftover was not removed"
+    assert "ccc" not in touched and "ddd" not in touched, \
+        "the sweep touched a container it cannot attribute to this server"
+
+
+async def test_the_startup_sweep_sweeps_nothing_when_the_server_has_no_identity(services, monkeypatch,
+                                                                                calls):
+    """An empty owner is *not* a wildcard. A container that cannot be attributed is one that must not
+    be removed, and "I cannot tell whose this is" reads as "not mine"."""
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "ps":
+            return sc._Done(0, "aaa|some-thread|\nbbb|another-thread|\n", "")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    mgr = manager(owner="")
+    services.shell_containers = mgr
+    await sc.reclaim(services)
+    assert mgr._ids == {}
+    assert not [c for c in seen["docker"] if c[0] in ("rm", "run")]
+
+
+async def test_a_container_of_another_server_holding_our_name_fails_the_command(tmp_path, monkeypatch,
+                                                                                calls):
+    """The narrow case the owner label exists for, inside a single server: the name is ours by
+    construction, so a container under it that records *another* server cannot be ours to keep and
+    cannot be ours to remove either. Fail closed, and say why."""
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(125, "", "Conflict. The container name is already in use")
+        if args[0] == "inspect":
+            return sc._Done(0, "true|t-1|other-server-owner\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    with pytest.raises(sc.ShellContainerError, match="another OpenBot server"):
+        await manager()._ensure("t-1", tmp_path)
+    assert not [c for c in seen["docker"] if c[0] == "rm"], \
+        "another server's container was removed rather than left alone"
+
+
+def test_the_container_records_which_server_owns_it(tmp_path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    config = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=(), owner="abc123")
+    argv = sc.plan_container(config, "t-1", ws).argv
+    assert f"{sc.OWNER_LABEL}=abc123" in argv
+
+
+def test_an_owner_that_is_not_label_safe_is_neutralised():
+    """A label is one line; an operator's state path could in principle carry a newline or an `=`,
+    either of which would truncate the label or split it into two. An empty result reads as "not
+    mine", which is the safe direction."""
+    assert sc._label_value("abc123") == "abc123"
+    assert sc._label_value("a\nb=c d") == "abcd"
+    assert sc._label_value("\n") == ""
+
+
+# --- what the bot is told (criterion 5, at the tool's edge) --------------------------------------------
+
+async def test_run_shell_shows_the_limit_note_alongside_the_commands_output(tmp_path, monkeypatch, calls):
+    """Criterion 5 end to end: an OOM kill reaches the caller with *no stderr at all* (SIGKILL leaves
+    the command no chance to print), so the bare `exit code: 137` is all the model would see without
+    this note. Driven through the real `run` and the real `_limit_note`, so nothing about the
+    classification is stubbed out here."""
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "containerid\n", "")
+        if args[0] == "exec" and sc.MEMORY_EVENTS in args:
+            return sc._Done(0, "oom_kill 1\n", "")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+
+    async def oom_spawn(*argv):
+        seen["spawned"].append(argv)
+        return FakeProc(b"", b"", 137)
+    monkeypatch.setattr(sc, "_spawn", oom_spawn)
+
+    out = await run_shell.ainvoke({"command": "python -c 'x = bytearray(10 ** 9)'", "timeout": 5,
+                                   "runtime": rt(tmp_path, shell_containers=manager())})
+    assert "exit code: 137" in out
+    assert "memory limit" in out and "OPENBOT_SHELL_DOCKER_MEMORY" in out
+
+
+async def test_run_shell_says_nothing_extra_when_no_limit_was_hit(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[0] == "run":
+            return sc._Done(0, "containerid\n", "")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+
+    async def failing_spawn(*argv):
+        seen["spawned"].append(argv)
+        return FakeProc(b"", b"boom\n", 1)
+    monkeypatch.setattr(sc, "_spawn", failing_spawn)
+
+    out = await run_shell.ainvoke({"command": "false", "timeout": 5,
+                                   "runtime": rt(tmp_path, shell_containers=manager())})
+    assert "exit code: 1" in out and "boom" in out
+    assert "limit" not in out
+
+
+# --- the settings that carry all of the above (criteria 2, 3, 4) --------------------------------------
+
+def test_the_shipped_defaults_are_the_ones_the_documentation_names(monkeypatch):
+    """Criterion 4's other half: "with defaults that can run this repository's test suite". The
+    numbers are the ones the README and the manual publish, so a change here is a docs change too."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    for key in ("OPENBOT_SHELL_DOCKER_CPUS", "OPENBOT_SHELL_DOCKER_MEMORY",
+                "OPENBOT_SHELL_DOCKER_PIDS_LIMIT", "OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT"):
+        monkeypatch.delenv(key, raising=False)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert (config.cpus, config.memory, config.pids_limit, config.idle_timeout) == \
+        (2.0, "2g", 512, 900.0)
+
+
+def test_an_empty_limit_means_the_default_not_an_unlimited_container(monkeypatch):
+    """An operator uncommenting a line in `.env.example` and leaving it blank gets the default, not an
+    unparseable value and not "no ceiling" — removing the ceiling is the change #451 exists to make."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    for key in ("OPENBOT_SHELL_DOCKER_CPUS", "OPENBOT_SHELL_DOCKER_MEMORY",
+                "OPENBOT_SHELL_DOCKER_PIDS_LIMIT", "OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT"):
+        monkeypatch.setenv(key, "")
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert (config.cpus, config.memory, config.pids_limit, config.idle_timeout) == \
+        (2.0, "2g", 512, 900.0)
+
+
+@pytest.mark.parametrize("field", ["CPUS", "PIDS_LIMIT"])
+def test_a_resource_limit_of_zero_is_refused_at_startup(monkeypatch, field):
+    """Docker reads `--cpus 0` and `--pids-limit 0` as *no* ceiling, so accepting them would hand the
+    container the whole host — silently, and in the opposite direction to the setting's purpose."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv(f"OPENBOT_SHELL_DOCKER_{field}", "0")
+    with pytest.raises(ValidationError, match=f"OPENBOT_SHELL_DOCKER_{field}"):
+        Settings(_env_file=None)
+
+
+def test_an_idle_timeout_of_zero_is_kept_as_zero(monkeypatch):
+    """Unlike the resource limits, 0 is meaningful here: it turns the sweeper off. Falling back to the
+    default would silently ignore the setting."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT", "0")
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.idle_timeout == 0
+
+
+def test_two_servers_with_different_state_do_not_share_an_identity(tmp_path, monkeypatch):
+    """Either half of the material is enough to tell two servers apart. The database is *held equal*
+    here, so only the state directory can account for the difference — otherwise a version that read
+    the database alone would still pass, which is the point of splitting this from the test below."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example.com/openbot")
+    monkeypatch.setenv("OPENBOT_ROOT_DIRECTORY", str(tmp_path / "one"))
+    one = Settings(_env_file=None).shell_docker_owner
+    monkeypatch.setenv("OPENBOT_ROOT_DIRECTORY", str(tmp_path / "two"))
+    two = Settings(_env_file=None).shell_docker_owner
+    assert one and two and one != two
+
+
+def test_one_server_keeps_one_identity_and_it_is_not_its_path(tmp_path, monkeypatch):
+    """A label is visible to anything that can talk to the daemon, and a host path says more than it
+    needs to."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_ROOT_DIRECTORY", str(tmp_path / "state"))
+    first = Settings(_env_file=None).shell_docker_owner
+    second = Settings(_env_file=None).shell_docker_owner
+    assert first == second
+    assert "/" not in first and str(tmp_path) not in first
+
+
+def test_a_server_that_cannot_say_where_it_is_has_no_identity(monkeypatch):
+    """An empty owner is the fail-safe direction, and it needs *both* halves to be missing: a server
+    with an external database still names itself by whatever state it keeps, and a server with no root
+    directory still names itself by its own database URL. The sweep then runs for the containers that
+    carry that value and nothing is swept when there is genuinely nothing to compare against."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_ROOT_DIRECTORY", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example.com/openbot")
+    owner = Settings(_env_file=None).shell_docker_owner
+    assert owner, "a server with a database URL still has an identity to record"
+    # And its own identity, distinct from any other server's, which is the property the sweep needs.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example.com/other")
+    assert Settings(_env_file=None).shell_docker_owner != owner
+
+
+def test_the_new_settings_are_not_runtime_editable():
+    """Criterion 4's boundary, the same shape as `shell_docker` itself: a limit a bot can raise through
+    the settings API is not a limit. Env-only, deliberately."""
+    from openbot.runtime.app_settings import TUNABLES
+    for field in ("shell_docker_cpus", "shell_docker_memory", "shell_docker_pids_limit",
+                  "shell_docker_idle_timeout"):
+        assert field not in TUNABLES
+        assert field.removeprefix("shell_docker_") not in TUNABLES
+
+
+# --- the wiring the settings travel through (criteria 2, 4) -------------------------------------------
+
+
+def test_the_settings_reach_the_container_the_sandbox_starts(tmp_path, monkeypatch):
+    """The wiring, not just the formatter. `_limit_args` is unit-tested against a config built by hand,
+    so a bug in `Settings.shell_docker_config` — a field left at its default, or an argument passed to
+    the wrong key — would keep every one of those tests green while the real container got the wrong
+    ceiling. This drives env → `Settings` → the `docker run` argv."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_CPUS", "4")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_MEMORY", "4g")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_PIDS_LIMIT", "256")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT", "60")
+    monkeypatch.setenv("OPENBOT_ROOT_DIRECTORY", str(tmp_path / "state"))
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    argv = sc.plan_container(config, "t-1", ws).argv
+    assert argv[argv.index("--cpus") + 1] == "4"
+    assert argv[argv.index("--memory") + 1] == "4g"
+    assert argv[argv.index("--pids-limit") + 1] == "256"
+    assert config.idle_timeout == 60, "the sweeper's clock did not come from the setting"
+
+
+async def test_startup_and_shutdown_wire_the_sweeper(settings, monkeypatch):
+    """Criterion 2's wiring, at the only place that can get it wrong: `start_sweeper`/`stop_sweeper`
+    are unit-tested above, but a helper nobody calls reaps nothing. Driven through the real lifespan —
+    `start_background` and `stop_background` — so a dropped call fails here.
+
+    `reclaim` is stubbed for the same reason `test_logging` stubs it: the real one queries the daemon
+    and removes every `openbot.shell=1` container it does not recognise, which is the machine of
+    whoever is validating this. The `_docker` tripwire is the guard on that stub."""
+    from asgi_lifespan import LifespanManager
+
+    from openbot.main import create_app
+
+    async def no_reclaim(_services):  # records nothing; the point is only that the daemon is not hit
+        pass
+
+    async def no_docker(*args, **kwargs):
+        raise AssertionError(f"the unit suite reached the real Docker daemon: docker {args[0]}")
+
+    monkeypatch.setattr(sc, "reclaim", no_reclaim)
+    monkeypatch.setattr(sc, "_docker", no_docker)
+    monkeypatch.setattr(settings, "shell_docker", True)
+    monkeypatch.setattr(settings, "shell_docker_image", "python:3.14-bookworm")
+    app = create_app(settings)
+    async with LifespanManager(app):
+        task = getattr(app.state.services, "_shell_sweeper", None)
+        assert isinstance(task, asyncio.Task), "startup did not start the idle sweeper"
+    assert task.done(), "shutdown did not stop the idle sweeper"

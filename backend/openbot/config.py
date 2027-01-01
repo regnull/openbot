@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 from dataclasses import dataclass
@@ -24,6 +25,16 @@ DEFAULT_SHELL_ALLOW_HOSTS = (
     "raw.githubusercontent.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org",
     "deb.debian.org", "security.debian.org",
 )
+# Resource limits for a thread's shell container (#451). These are the *defaults* the sandbox ships
+# with, and the promise they carry is that the limits are on from the start yet wide enough for the
+# ordinary work a bot does in a thread: a `git clone`, a dependency install, this repository's own
+# test suite (2 cpus / 2 GiB heap / 512 processes — measured, see the README's shell-sandbox
+# section). A limit is never off: an unbounded container is what #451 exists to remove, so these are
+# the floor for an unconfigured install, not a fallback the operator has to opt into.
+DEFAULT_SHELL_IDLE_TIMEOUT = 900.0     # seconds a thread's container may sit unused before it is reaped
+DEFAULT_SHELL_CPUS = 2.0               # CPUs the container's commands may use between them
+DEFAULT_SHELL_MEMORY = "2g"            # memory ceiling, in Docker's format (2g, 1536m, ...)
+DEFAULT_SHELL_PIDS_LIMIT = 512         # processes and threads in the container, `sleep infinity` included
 
 
 @dataclass(frozen=True)
@@ -64,6 +75,25 @@ class ShellDockerConfig:
     network: str = "none"
     egress_network: str = "openbot-egress"
     allow_hosts: tuple[str, ...] = ()
+
+    # Resource limits (#451), applied at `docker run` as `--cpus`/`--memory`/`--pids-limit`. They are
+    # part of the plan a container records, so changing one replaces the container rather than leaving
+    # a command running under limits the operator has since moved. The defaults here are the shipped
+    # ones (`DEFAULT_SHELL_*` above); a caller that builds this dataclass directly gets them too,
+    # because a boundary whose absence only shows up in production is not a boundary.
+    cpus: float = DEFAULT_SHELL_CPUS
+    memory: str = DEFAULT_SHELL_MEMORY
+    pids_limit: int = DEFAULT_SHELL_PIDS_LIMIT
+    # How long a thread's container may sit unused before the sweeper removes it (criterion 2). Not
+    # part of the plan digest: it decides *when* a container goes, never how one is built. 0 disables
+    # the sweeper, which only a test asks for — the shipped default always reaps.
+    idle_timeout: float = DEFAULT_SHELL_IDLE_TIMEOUT
+    # This server's identity among the containers on a shared daemon (criterion 3). Two OpenBot
+    # servers on one machine must not reap each other's containers, so the startup sweep is scoped to
+    # the containers that carry *this* value and leaves every other one alone. Derived from where this
+    # server keeps its state and its database, i.e. from what actually distinguishes it; empty means
+    # "no identity recorded", and then nothing is swept (see `reclaim`).
+    owner: str = ""
 
 
 def _default_uid() -> str:
@@ -254,6 +284,23 @@ class Settings(BaseSettings):
     # (GitHub, PyPI, the Debian and npm mirrors).
     shell_docker_allow_hosts: Annotated[list[str], NoDecode] = Field(
         default=[], validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_ALLOW_HOSTS"))
+    # Resource limits for the containers (#451), applied as `docker run --cpus/--memory/--pids-limit`.
+    # The defaults are the shipped ones and are wide enough for this repository's own test suite; see
+    # the README's shell-sandbox section for the measurement. Env only, like the rest of this group:
+    # these cap what a bot can spend, so the settings API must not be able to widen them — a bot that
+    # could raise its own pids limit could exhaust the host, which is the thing being prevented.
+    shell_docker_cpus: float = Field(default=DEFAULT_SHELL_CPUS,
+                                     validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_CPUS"))
+    shell_docker_memory: str = Field(default=DEFAULT_SHELL_MEMORY,
+                                     validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_MEMORY"))
+    shell_docker_pids_limit: int = Field(default=DEFAULT_SHELL_PIDS_LIMIT,
+                                         validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_PIDS_LIMIT"))
+    # How long a thread's container may sit idle before the sweeper removes it (criterion 2). 0 turns
+    # the sweeper off, which is a diagnostic, not a supported steady state: containers then live until
+    # the thread is deleted or the server restarts.
+    shell_docker_idle_timeout: float = Field(
+        default=DEFAULT_SHELL_IDLE_TIMEOUT,
+        validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT"))
 
     @property
     def shell_docker_config(self) -> ShellDockerConfig | None:
@@ -272,7 +319,34 @@ class Settings(BaseSettings):
                                  network=_network_mode(self.shell_docker_network),
                                  egress_network=self.shell_docker_egress_network.strip() or "openbot-egress",
                                  allow_hosts=tuple(raw.strip() for raw in self.shell_docker_allow_hosts
-                                                   if raw.strip()) or DEFAULT_SHELL_ALLOW_HOSTS)
+                                                   if raw.strip()) or DEFAULT_SHELL_ALLOW_HOSTS,
+                                 cpus=self.shell_docker_cpus,
+                                 memory=self.shell_docker_memory,
+                                 pids_limit=self.shell_docker_pids_limit,
+                                 idle_timeout=self.shell_docker_idle_timeout,
+                                 owner=self.shell_docker_owner)
+
+    @property
+    def shell_docker_owner(self) -> str:
+        """This server's identity among the containers on a shared Docker daemon (criterion 3).
+
+        Derived from what actually distinguishes one OpenBot server from another on the same machine:
+        where it keeps its state and which database it uses. Two servers sharing both are — for this
+        purpose — the same server, and sharing their containers is correct; two servers with different
+        state directories or databases must not reap each other's containers, which is exactly what
+        the label this value goes into is for. A digest, not a path, because a label is visible to
+        anything that can talk to the daemon and a host path says more than it needs to.
+
+        Empty only when this server has *nothing* to be identified by — no state directory and no
+        database URL at all — and an empty owner is *not* a wildcard: `reclaim` then sweeps nothing
+        rather than guessing, because a container it cannot attribute is one it must not remove. (In
+        practice the default configuration is always identifiable: the default database is a file
+        under the state directory, so either half of the material is present.)
+        """
+        material = f"{self._resolved_state_dir() or ''}|{self.database_url or ''}"
+        if material == "|":
+            return ""
+        return hashlib.sha256(material.encode()).hexdigest()[:12]
 
     def _resolved_state_dir(self) -> str | None:
         """This server's state directory as an absolute path, for the shell container to mask. With a
@@ -338,6 +412,38 @@ class Settings(BaseSettings):
     def _split_shell_docker_hidden_files(cls, v):
         if isinstance(v, str):
             return [p.strip() for p in v.split(",") if p.strip()]
+        return v
+
+    @field_validator("shell_docker_memory", mode="before")
+    @classmethod
+    def _empty_shell_docker_memory_means_default(cls, v):
+        """An empty `OPENBOT_SHELL_DOCKER_MEMORY` — what an operator gets by uncommenting a line and
+        leaving it blank — must mean the default, not an unparseable value or an unlimited one.
+        Removing the ceiling is exactly the change #451 exists to prevent."""
+        return cls.model_fields["shell_docker_memory"].default if v in ("", None) else v
+
+    @field_validator("shell_docker_cpus", "shell_docker_pids_limit", "shell_docker_idle_timeout",
+                     mode="before")
+    @classmethod
+    def _empty_shell_docker_limit_means_default(cls, v, info):
+        """The same rule for the numeric limits. Only an empty value falls back to the default: an
+        explicit `0` is meaningful for the idle timeout (sweeper off) and is refused for the other two
+        below, so it must not be swallowed here."""
+        if v in ("", None):
+            return cls.model_fields[info.field_name].default
+        return v
+
+    @field_validator("shell_docker_cpus", "shell_docker_pids_limit")
+    @classmethod
+    def _a_resource_limit_must_be_positive(cls, v, info):
+        """A limit of zero or less is not a limit: Docker reads `--cpus 0` as "no ceiling" and
+        `--pids-limit 0` as "unlimited", so accepting them would silently hand the container the
+        whole host — the opposite of what this group of settings is for. Refused at startup."""
+        if v <= 0:
+            raise ValueError(
+                f"OPENBOT_SHELL_DOCKER_{info.field_name.removeprefix('shell_docker_').upper()} must be "
+                f"greater than zero (it caps the shell sandbox containers); set a value, or leave it "
+                f"empty for the default")
         return v
 
     @model_validator(mode="after")

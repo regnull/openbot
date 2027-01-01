@@ -42,15 +42,47 @@ One container per **thread**, created on demand and kept for the thread's life:
    reloaded between commands, so files an earlier command left behind are still there — unless a
    file the plan hides appears in the workspace afterwards, which replaces the container (and
    loses whatever was in `/tmp`) rather than leaving that file readable.
-3. **Removed** when the thread is deleted, or when a backend restart finds its thread gone
-   from the database. There is no idle sweeper yet — a container lives until its thread is
-   deleted or the backend restarts. Two threads never share a container, so one thread cannot
+3. **Removed** when the thread is deleted, when the sweeper finds it unused for
+   `OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` seconds (default 900), or when a backend restart finds
+   its thread gone from the database. Two threads never share a container, so one thread cannot
    see another's files or processes.
 4. **Cancelling a run stops the command, not the thread's work.** OpenBot kills the running
    command — normally leaving the container in place, and in the fallback case removing and
    recreating it — so the thread keeps its files either way.
 5. **A backend restart reclaims containers** rather than duplicating them: containers whose
    thread still exists are adopted, and any left over from a crash are removed.
+
+## Resource limits and isolation
+
+A thread's container is created with the following, all set at `docker run`:
+
+- **`--cpus`, `--memory`, `--pids-limit`** bound CPU, memory and process count. The defaults are
+  the ones measured to run *this repository's own test suite* inside the container — 2 CPUs,
+  2 GiB, 512 processes — not round numbers chosen by eye. A command that exceeds a limit is
+  killed by the kernel, and OpenBot recognises the two shapes that produces (the OOM killer's exit
+  137 against the cgroup's memory counter, and `Resource temporarily unavailable` / a refused
+  `fork` against the pids cap) and reports them to the model as a resource-limit error naming the
+  limit that was hit. An ordinary `kill -9` is *not* reported that way: the classification is a
+  positive identification, and when the cgroup evidence is unreadable OpenBot says it cannot tell
+  rather than guessing.
+- **Non-root, with capabilities dropped.** The container is created with `--user <uid>:<gid>`
+  (the operator's uid/gid by default, or `OPENBOT_SHELL_DOCKER_UID`/`_GID`), so it is non-root from
+  its first process; each `docker exec` passes the same uid/gid. `--cap-drop ALL` drops every
+  capability and then exactly the ones a shell needs are added back; `--security-opt
+  no-new-privileges` stops a setuid or setcap binary inside the container from gaining anything.
+  Creating the container as the same uid the commands run as is deliberate — the workspace is a
+  bind mount that keeps host ownership, so one uid is right for both.
+
+These are environment-only, like the rest of the group, so a bot cannot widen the limits it runs
+under through the settings API. A limit of zero (or a negative number) is refused at startup rather
+than silently meaning "unlimited":
+
+| Variable | Meaning |
+| --- | --- |
+| `OPENBOT_SHELL_DOCKER_CPUS` | CPUs the container's commands may use between them. Default `2`. |
+| `OPENBOT_SHELL_DOCKER_MEMORY` | Memory ceiling in Docker's format (`2g`, `1536m`). Default `2g`. |
+| `OPENBOT_SHELL_DOCKER_PIDS_LIMIT` | Processes and threads in the container, `sleep infinity` included. Default `512`. |
+| `OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` | Seconds a container may sit unused before the sweeper removes it. Default `900`. `0` turns the sweeper off (a diagnostic, not a supported steady state). Thread deletion always removes the container whatever this is set to. |
 
 ## What is mounted
 
@@ -205,8 +237,10 @@ several things stay outside it:
   state directory, is refused instead, as is a configured name that resolves to no path at all. So the
   confinement covers the paths the mode reaches — it
   is not a filesystem jail for the whole host.
-- **Resource use is not bounded here.** A runaway command is not capped on CPU, memory, disk
-  or process count. Resource limits are a separate, still-open piece of work (#451).
+- **Resource use is bounded, except disk.** A command is capped at `--cpus` / `--memory` /
+  `--pids-limit` (defaults 2 CPUs / 2 GiB / 512 processes, see the settings above), and a command
+  killed by a cap comes back as a resource-limit error rather than a bare exit code. **Disk is not
+  capped**: the workspace is a bind mount that grows with the host filesystem.
 - **If the backend is given the host's Docker socket, nothing is confined.** See below.
 
 ### The host Docker socket

@@ -161,7 +161,12 @@ backend itself.
   container**, so thread-to-thread reachability is not confined: what is confined is the outside.
   `http_request`/`fetch_url` are outside all of this (they run in the backend), so a bot can still
   reach anything the backend can through them.
-- **Resource use** (cpu, memory, disk, pids) is not bounded here; #451 covers the limits.
+- **Resource use is bounded as of #451, not by this note.** `docker run` sets `--cpus`, `--memory`
+  and `--pids-limit` (defaults 2 CPUs / 2 GiB / 512 processes, all `OPENBOT_SHELL_DOCKER_*`
+  environment-only), so a command is capped and a command killed by the cap is reported as a
+  resource-limit error rather than a bare exit code. What is still unbounded is **disk**: the
+  workspace is a bind mount and takes whatever the host filesystem allows, and `/tmp` inside the
+  container is only as small as the tmpfs makes it.
 - **The host Docker daemon**, if the backend is given the socket, is not confined at all (section 6).
 
 ## Follow-ups

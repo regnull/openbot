@@ -154,8 +154,11 @@ async def start_background(services: Services) -> None:
     if services.shell_containers is not None:
         # Adopt this server's containers for threads that still exist and remove the rest, before any
         # run can start a second one for the same thread.
-        from openbot.tools.builtin.shell_container import reclaim
+        from openbot.tools.builtin.shell_container import reclaim, start_sweeper
         await reclaim(services)
+        # ...and then the idle sweeper, so a container whose thread has gone quiet is removed without
+        # waiting for the next restart (design note section 2).
+        await start_sweeper(services)
     if services.actors is not None:
         await services.actors.start()
     if services.scheduler is not None:
@@ -204,6 +207,11 @@ async def start_background(services: Services) -> None:
 
 
 async def stop_background(services: Services) -> None:
+    # Stop the shell sweeper first: no `docker rm` should be in flight while the rest of the process
+    # (the workspace, the database) is being closed underneath it.
+    if services.shell_containers is not None:
+        from openbot.tools.builtin.shell_container import stop_sweeper
+        await stop_sweeper(services)
     # Stop the channel ingress clients (before actors, so no new messages enter).
     for attr in ("_telegram_poller", "_discord_gateway", "_slack_socket"):
         client = getattr(services, attr)
