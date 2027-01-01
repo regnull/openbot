@@ -16,6 +16,7 @@ import pytest
 from langchain.tools import ToolRuntime
 from pydantic import ValidationError
 
+import openbot.tools.builtin.files as files_mod
 import openbot.tools.builtin.shell as shell_mod
 import openbot.tools.builtin.shell_container as sc
 from openbot.config import (
@@ -24,6 +25,7 @@ from openbot.config import (
     Settings,
     ShellDockerConfig,
 )
+from openbot.tools.builtin.files import patch_file
 from openbot.tools.builtin.shell import run_shell
 from openbot.tools.context import RunContext
 
@@ -2768,3 +2770,268 @@ def test_the_token_is_a_secret_to_pydantic_but_the_identity_is_not(monkeypatch):
     assert settings.shell_docker_github_token.get_secret_value() == "ghp_SECRET_4b1"
     # The identity is documentation, not a credential, and belongs plainly readable.
     assert "***" not in settings.shell_docker_git_identity
+
+
+# --- `patch_file` in the same container (#456) --------------------------------------------------------
+
+
+class _PatchProc:
+    """A command client that records the stdin it was given, so a test can prove the *diff* travelled
+    on the pipe rather than in an argument (visible in `ps` on the host)."""
+
+    def __init__(self, out: bytes = b"patching file hello.txt\n", err: bytes = b"", rc: int = 0,
+                 hang: bool = False) -> None:
+        self._out, self._err, self._rc, self._hang = out, err, rc, hang
+        self.got: bytes | None = None
+        self.killed = False
+        self.returncode: int | None = None
+
+    async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+        self.got = input
+        if self._hang:
+            await asyncio.Event().wait()          # never returns; the caller's timeout fires
+        self.returncode = self._rc
+        return self._out, self._err
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    async def wait(self) -> int | None:
+        return self.returncode
+
+
+DIFF_456 = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-World\n+Universe\n"
+
+
+def patch_tool(runtime: ToolRuntime, **kwargs: object) -> object:
+    return {"path": "hello.txt", "diff_input": DIFF_456, "runtime": runtime, **kwargs}
+
+
+def container_runtime(root: Path, manager) -> ToolRuntime:
+    root.mkdir(parents=True, exist_ok=True)
+    ctx = RunContext("b", "bot", "Bot", "t-1", "r", root, None, shell_containers=manager)
+    return ToolRuntime(context=ctx, store=None, state={}, tool_call_id="c", config={},
+                       stream_writer=lambda *_: None)
+
+
+def _spy_host_exec(monkeypatch) -> list:
+    """Fail the test if anything runs `patch(1)` on the host: the whole point of #456 is that it does
+    not. Returns the (empty) call list for an explicit assertion."""
+    seen: list = []
+
+    async def no_host(*argv, **kwargs):
+        seen.append(argv)
+        raise AssertionError(f"the host path ran: {argv}")
+
+    monkeypatch.setattr(files_mod.asyncio, "create_subprocess_exec", no_host)
+    return seen
+
+
+async def test_patch_execs_patch_inside_the_container_with_the_diff_on_stdin(tmp_path, monkeypatch,
+                                                                            calls):
+    """#456 criterion 1: the patch is applied by the container's own `patch(1)`, and the diff travels
+    on stdin — not in `docker exec`'s argv, where `ps` on the host would show it."""
+    seen, _ = calls
+    proc = _PatchProc()
+
+    async def fake_spawn(*argv):
+        seen["spawned"].append(argv)
+        return proc
+
+    monkeypatch.setattr(sc, "_spawn", fake_spawn)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    target = ws / "hello.txt"
+    target.write_text("World\n")
+    result = await patch_file.ainvoke(patch_tool(container_runtime(ws, manager())))
+    assert result == "patching file hello.txt"
+    argv = seen["spawned"][0]
+    assert argv[0] == "exec" and "-i" in argv, "the diff has nowhere to travel without `-i`"
+    assert argv[argv.index("--workdir") + 1] == sc.WORKSPACE
+    # The command is the container's `patch`, with the in-container path of the target file.
+    assert argv[-1] == f"patch -p1 --posix {sc.WORKSPACE}/hello.txt"
+    assert DIFF_456 not in " ".join(argv), "the diff was passed as an argument"
+    assert proc.got == DIFF_456.encode(), "the diff did not arrive on the pipe"
+
+
+async def test_patch_runs_in_the_same_container_run_shell_made(tmp_path, monkeypatch, calls):
+    """#456 criterion 1: one container per thread — the patch reuses the container `run_shell` made
+    rather than starting its own, and the `rm`/re-plan rules apply to it unchanged."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = manager()
+    await mgr.run(thread_id="t-1", workspace_root=ws, command="true", timeout=5)
+    await mgr.patch(thread_id="t-1", workspace_root=ws, path=ws / "hello.txt",
+                    patch_content=DIFF_456, dry_run=False, backup=False, strip_level=1)
+    assert len([c for c in seen["docker"] if c[0] == "run"]) == 1, \
+        "the patch started a second container instead of joining the thread's"
+    assert not [c for c in seen["docker"] if c[0] == "rm"]
+
+
+async def test_the_claim_is_given_back_when_the_patch_fails(tmp_path, monkeypatch, calls):
+    """The lifecycle `run` and `patch` share: a claim taken by `prepare` is released by `finish` even
+    when the command cannot start, or the thread's container could never be swept again."""
+    _, _ = calls
+
+    async def no_spawn(*argv):
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(sc, "_spawn", no_spawn)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    mgr = manager()
+    with pytest.raises(sc.ShellContainerError):
+        await mgr.patch(thread_id="t-1", workspace_root=ws, path=ws / "f", patch_content=DIFF_456,
+                        dry_run=False, backup=False, strip_level=1)
+    assert mgr._active == {}, "the failed patch left the thread claimed for the life of the process"
+
+
+async def test_a_timed_out_patch_stops_the_tree_and_reports_it(tmp_path, monkeypatch, calls):
+    seen, _ = calls
+    proc = _PatchProc(hang=True)
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _as_proc(proc))
+    monkeypatch.setattr(sc, "_docker", _kill_works(seen))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    result = await manager().patch(thread_id="t-1", workspace_root=ws, path=ws / "f",
+                                   patch_content=DIFF_456, dry_run=False, backup=False,
+                                   strip_level=1, timeout=0.05)
+    assert result.timed_out and result.exit_code == -1
+    assert any(c[0] == "exec" and "kill" in " ".join(c) for c in seen["docker"]), \
+        "the patch tree inside the container was not stopped"
+
+
+async def _as_proc(proc):
+    return proc
+
+
+def _kill_works(seen):
+    async def fake_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        joined = " ".join(args)
+        if args[:1] == ("exec",) and "cat" in args:
+            return sc._Done(0, "7\n", "")
+        if "kill -s KILL" in joined:
+            return sc._Done(0, "", "")
+        if "kill -s 0" in joined:
+            return sc._Done(1, "", "")            # the group is gone: the kill in place worked
+        if args[:1] == ("exec",):
+            return sc._Done(0, "", "")
+        if args[0] == "run":
+            return sc._Done(0, "containerid\n", "")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    return fake_docker
+
+
+async def test_patch_file_reports_a_failed_patch_the_host_way(tmp_path, monkeypatch, calls):
+    """The result contract is the host's, so a bot that handles `patch_file` today handles it in the
+    sandbox unchanged: non-zero exit becomes `error: patch failed (exit N): ...`."""
+    _, _ = calls
+    proc = _PatchProc(out=b"", err=b"Hunk #1 FAILED at 1.\n", rc=1)
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _as_proc(proc))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("World\n")
+    result = await patch_file.ainvoke(patch_tool(container_runtime(ws, manager())))
+    assert result.startswith("error: patch failed (exit 1):")
+    assert "Hunk #1 FAILED" in result
+
+
+async def test_patch_file_never_patches_on_the_host_when_the_container_is_unavailable(tmp_path,
+                                                                                     monkeypatch):
+    """#456 criterion 2, at the tool's edge: a container that cannot start is an error result. The
+    host `patch(1)` is not reached — this test fails if it is."""
+    seen_host = _spy_host_exec(monkeypatch)
+
+    async def no_docker(*args, **kwargs):
+        raise sc.ShellContainerError("docker is not available (FileNotFoundError: docker)")
+
+    monkeypatch.setattr(sc, "_docker", no_docker)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    target = ws / "hello.txt"
+    target.write_text("World\n")
+    mgr = sc.ShellContainerManager(ShellDockerConfig(image="img:1", uid="1000", gid="1000",
+                                                     hidden_files=()))
+    result = await patch_file.ainvoke(patch_tool(container_runtime(ws, mgr)))
+    assert result.startswith("error:")
+    assert "docker is not available" in result
+    assert seen_host == [], "the host `patch(1)` was reached"
+    assert target.read_text() == "World\n", "the patch was applied on the host anyway"
+
+
+async def test_patch_file_on_the_host_keeps_its_behaviour_when_the_mode_is_off(tmp_path,
+                                                                             monkeypatch):
+    """#456 criterion 3: with the container mode off — the default, and what every inline `RunContext`
+    gets — the tool runs the host `patch(1)` exactly as before and never consults the container."""
+    async def host_patch(*argv, **kwargs):
+        class _P:
+            returncode = 0
+
+            async def communicate(self, input=None):
+                return b"patching file hello.txt\n", b""
+        return _P()
+
+    monkeypatch.setattr(files_mod.asyncio, "create_subprocess_exec", host_patch)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("World\n")
+    ctx = RunContext("b", "bot", "Bot", "t-1", "r", ws, None, shell_containers=None)
+    rt = ToolRuntime(context=ctx, store=None, state={}, tool_call_id="c", config={},
+                     stream_writer=lambda *_: None)
+    result = await patch_file.ainvoke(patch_tool(rt))
+    assert result == "patching file hello.txt"
+
+
+def test_an_in_container_path_outside_the_workspace_is_a_bug_not_a_fallback():
+    """`_in_container` translates only within the mount; a path outside it is already refused by
+    `resolve_in_workspace` at the tool's edge, so reaching here with one raises rather than quietly
+    patching somewhere else."""
+    with pytest.raises(ValueError):
+        sc.ShellContainerManager._in_container(Path("/tmp/workspace"), Path("/etc/passwd"))
+
+
+async def test_the_command_client_is_given_a_stdin_pipe_so_a_patch_can_travel(monkeypatch):
+    """The seam the *live* suite broke on (#456), which no faked `_spawn` could see.
+
+    `_exec` hands the diff to `communicate(input)`, and `communicate` writes **nothing at all** when
+    the client has no stdin of its own: no error, the bytes never leave the host, and the container's
+    `patch` reads an empty diff and exits 0 — a "successful" patch that changed no file. Every unit
+    test faked `_spawn` and so recorded the `input` it was handed regardless, which is exactly why the
+    real daemon was needed to find it. This pins the property at the seam.
+
+    A real `cat` stands in for `docker`, spawned with the very kwargs `_spawn` chose, so the test
+    proves the bytes arrive rather than merely that a keyword was passed."""
+    kwargs_seen: dict = {}
+    real = asyncio.create_subprocess_exec
+
+    async def spawn_cat(*argv, **kwargs):
+        kwargs_seen.update(kwargs)
+        return await real("cat", **kwargs)
+
+    monkeypatch.setattr(sc.asyncio, "create_subprocess_exec", spawn_cat)
+    proc = await sc._spawn("exec", "-i", "cid", "cat")
+    out, _ = await proc.communicate(b"the diff\n")
+    assert kwargs_seen.get("stdin") is asyncio.subprocess.PIPE, \
+        "without a stdin pipe of its own, `communicate(input)` silently writes nothing"
+    assert out == b"the diff\n", "the diff never reached the command"
+
+
+async def test_run_shell_still_hands_the_command_no_stdin(tmp_path, monkeypatch, calls):
+    """The other half of the seam: a `run_shell` command does not read a diff, so its exec carries no
+    `-i` — the container's process sees stdin as it did before #456, even though the *client* now
+    always holds a pipe."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    await manager().run(thread_id="t-1", workspace_root=ws, command="echo hi", timeout=5)
+    assert "-i" not in seen["spawned"][0], "`run_shell` was given a stdin it never had"
+    await manager().patch(thread_id="t-1", workspace_root=ws, path=ws / "f",
+                          patch_content=DIFF_456, dry_run=False, backup=False, strip_level=1)
+    assert "-i" in seen["spawned"][-1], "the patch got no stdin to travel on"

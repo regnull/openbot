@@ -63,6 +63,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import shlex
 import time
 import uuid
 from dataclasses import dataclass
@@ -232,9 +233,17 @@ async def _docker(*args: str, timeout: float = CONTROL_TIMEOUT, input: bytes | N
 
 async def _spawn(*argv: str) -> asyncio.subprocess.Process:
     """The `docker exec` client for one command. Separate from `_docker` because the caller needs the
-    live process (to stream and to time out), and a seam the unit tests can stand in for."""
+    live process (to stream and to time out), and a seam the unit tests can stand in for.
+
+    The client always gets a stdin **pipe** (#456). `_exec` hands the patch to `communicate(input)`,
+    and `communicate` writes nothing at all when the process has no stdin of its own — the diff then
+    never leaves the host, `docker exec` runs `patch` against an empty input, and GNU `patch` exits 0
+    having done nothing, which reads as a successful patch that changed no file. Whether the
+    *container's* process sees the pipe is still decided by the `-i` flag in argv, so a `run_shell`
+    command's stdin is what it was."""
     return await asyncio.create_subprocess_exec(
-        "docker", *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        "docker", *argv, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
 
 
 def _env_args() -> list[str]:
@@ -1443,75 +1452,145 @@ class ShellContainerManager:
             await asyncio.sleep(READY_POLL)
         return False
 
+    async def prepare(self, *, thread_id: str, workspace_root: Path) -> str:
+        """Claim the thread and return its live, current container (#449, #451, #456).
+
+        Every tool that runs something in the sandbox goes through this and `finish`, so the claim on
+        the container — the counter and the clock stamp that keep a sweeper from removing a container
+        out from under a command — is taken and given back in *one* place. `run` and `patch` are both
+        built on the pair; a tool added later gets the same lifecycle by making the same two calls
+        instead of copying this bookkeeping.
+
+        The claim must be taken *before* `_ensure`, and dropped from a `finally` that wraps the whole
+        caller body. `_ensure` awaits — it may `rm -f` and remake the container (its mask plan no
+        longer fitting, a dead one, a limit that killed it) — and a sweep landing in that window would
+        otherwise remove the very container this command is on its way to exec into. The claim also
+        keeps the thread's *old* container off the sweeper's list while the new one is being made.
+
+        The clock is stamped here as well as in `finish` because `_ensure` can `rm -f` this thread's
+        container, and `remove` forgets the thread's idle record with it. Stamping only at the end
+        would leave a thread with a container in `_ids` and no entry in `_used`, and the sweeper —
+        which iterates `_used` — would then never consider that container again."""
+        self._touch(thread_id)
+        self._active[thread_id] = self._active.get(thread_id, 0) + 1
+        try:
+            container_id = await self._ensure(thread_id, workspace_root)
+        except BaseException:
+            # A failure here must not leave the thread claimed for the life of the process: a count
+            # stuck at 1 would keep that thread's container off the sweeper's list for ever.
+            self._touch(thread_id)
+            self._release(thread_id)
+            raise
+        self._touch(thread_id)
+        return container_id
+
+    def finish(self, thread_id: str) -> None:
+        """Give back the claim `prepare` took, and stamp the thread's clock.
+
+        Stamped *after* the command, not before: the sweeper's idle window opens the moment the
+        command is over, and until then the container counts as busy whatever its clock says."""
+        self._touch(thread_id)
+        self._release(thread_id)
+
+    @staticmethod
+    def _in_container(workspace_root: Path, path: Path) -> str:
+        """The path inside the container for a host path within this thread's mount.
+
+        The mount is the thread's workspace at `/workspace`, so the translation is only the prefix.
+        The relative part has to exist: the tool layer has already confined the path with
+        `resolve_in_workspace`, so a path outside the workspace is a bug to raise, not a fallback."""
+        relative = Path(path).resolve().relative_to(Path(workspace_root).resolve())
+        return f"{WORKSPACE}/{relative.as_posix()}" if relative.parts else WORKSPACE
+
     async def run(self, *, thread_id: str, workspace_root: Path, command: str,
                   timeout: int, cwd: Path | None = None) -> ShellResult:
         """Run one command in the thread's container. Raises ShellContainerError when it cannot be
         run there at all; a command that itself fails, times out or is cancelled comes back as a
         ShellResult (a cancel re-raises, after the tree inside is stopped)."""
-        # Claim the thread and stamp its clock *before* `_ensure`, and drop the claim from a `finally`
-        # that wraps the whole body. `_ensure` awaits — it may `rm -f` and remake the container (its
-        # mask plan no longer fitting, a dead one, a limit that killed it) — and a sweep landing in that
-        # window would otherwise remove the very container this command is on its way to exec into. The
-        # claim also keeps the thread's *old* container off the sweeper's list while the new one is
-        # being made.
-        #
-        # The claim must be dropped however the body ends, including an exception: a `_spawn` failure
-        # that left the count at 1 would keep the thread claimed for the life of the process, and that
-        # thread's container could never be swept again.
-        #
-        # The clock is stamped here as well as in the `finally` because `_ensure` can `rm -f` this
-        # thread's container (a plan that no longer fits, a dead one) and `remove` forgets the thread's
-        # idle record with it. Stamping only at the end would leave a thread with a container in `_ids`
-        # and no entry in `_used`, and the sweeper — which iterates `_used` — would then never consider
-        # that container again.
-        self._touch(thread_id)
-        self._active[thread_id] = self._active.get(thread_id, 0) + 1
+        container_id = await self.prepare(thread_id=thread_id, workspace_root=workspace_root)
         try:
-            container_id = await self._ensure(thread_id, workspace_root)
-            workdir = WORKSPACE
-            if cwd is not None:
-                relative = cwd.resolve().relative_to(Path(workspace_root).resolve())
-                if relative.parts:
-                    workdir = f"{WORKSPACE}/{relative.as_posix()}"
-            pgid_file = f"{EXEC_PGID_DIR}/openbot-exec-{uuid.uuid4().hex}.pgid"
-            # Stamped before the command runs, so the proxy's refusals read back afterwards are the ones
-            # this command caused (the proxy is shared; the timestamp is what makes the note
-            # thread-local).
-            started = time.time()
-            await self._serve_sandbox_env(container_id)
-            argv = ["exec", "--user", f"{self.config.uid}:{self.config.gid}", *_env_args(),
-                    "--workdir", workdir, container_id,
-                    "setsid", "--wait", "bash", "-c", self._exec_wrapper(), "openbot", pgid_file, command]
-            try:
-                proc = await _spawn(*argv)
-            except (FileNotFoundError, OSError) as e:
-                raise ShellContainerError(
-                    f"docker is not available ({e.__class__.__name__}: {e})") from e
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except TimeoutError:
-                await self._kill(container_id, thread_id, pgid_file)
-                return ShellResult(exit_code=-1, stdout=b"", stderr=b"", timed_out=True)
-            except asyncio.CancelledError:
-                # Killing the docker client is not enough: the command keeps running inside. Stop the
-                # group, then let the cancellation propagate as the host path does.
-                await self._kill(container_id, thread_id, pgid_file)
-                raise
-            finally:
-                if proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                await proc.wait()
-            return ShellResult(exit_code=proc.returncode or 0, stdout=out, stderr=err,
-                               blocked=await self._egress_note(container_id, started),
-                               limit=await _limit_note(container_id, proc.returncode or 0, err))
+            workdir = self._in_container(workspace_root, cwd) if cwd is not None else WORKSPACE
+            return await self._exec(container_id, thread_id=thread_id, command=command,
+                                    workdir=workdir, timeout=timeout)
         finally:
-            # After the command, not before: the sweeper's window opens the moment the command is
-            # over, and until then the container counts as busy whatever its clock says.
-            self._touch(thread_id)
-            self._release(thread_id)
+            self.finish(thread_id)
+
+    async def patch(self, *, thread_id: str, workspace_root: Path, path: Path | None,
+                    patch_content: str, dry_run: bool, backup: bool, strip_level: int,
+                    timeout: float = 30.0) -> ShellResult:
+        """Apply a unified diff inside the thread's container (#456) — the same command
+        `patch_file` runs on the host: `patch -p<N> [--dry-run] [--backup] [--posix <file>]`, with the
+        diff on stdin.
+
+        Built on the same `prepare`/`finish` pair as `run`, so the patch lands in the **same**
+        container the thread's `run_shell` commands use, and the container's mask plan, idle clock,
+        replacement rules and limits apply to it unchanged (design section 1).
+
+        The diff arrives on the pipe (`docker exec -i`), so it is in no command line: a patch is file
+        contents, and one passed as an argument would be visible in `ps` on the host and in the
+        container's own records — the rule the sandbox's credential follows, applied to the tool.
+
+        A failure to reach or make the container raises ShellContainerError, exactly as `run` does;
+        the caller turns that into an error result and never patches on the host."""
+        container_id = await self.prepare(thread_id=thread_id, workspace_root=workspace_root)
+        try:
+            argv = ["patch", f"-p{strip_level}"]
+            if dry_run:
+                argv.append("--dry-run")
+            if backup:
+                argv.append("--backup")
+            if path is not None:
+                # --posix keeps behaviour predictable, matching the host path in files.py.
+                argv += ["--posix", self._in_container(workspace_root, path)]
+            return await self._exec(container_id, thread_id=thread_id, command=shlex.join(argv),
+                                    workdir=WORKSPACE, timeout=timeout,
+                                    input=patch_content.encode())
+        finally:
+            self.finish(thread_id)
+
+    async def _exec(self, container_id: str, *, thread_id: str, command: str, workdir: str,
+                    timeout: float, input: bytes | None = None) -> ShellResult:
+        """Run one shell command in a container the caller has already claimed with `prepare`.
+
+        Separate from `run`/`patch` because the claim is the caller's: both of them wrap this in the
+        try/finally that gives it back, and neither may drop it while the command is in flight."""
+        pgid_file = f"{EXEC_PGID_DIR}/openbot-exec-{uuid.uuid4().hex}.pgid"
+        # Stamped before the command runs, so the proxy's refusals read back afterwards are the ones
+        # this command caused (the proxy is shared; the timestamp is what makes the note
+        # thread-local).
+        started = time.time()
+        await self._serve_sandbox_env(container_id)
+        # `-i` only when there is something on the pipe: a patch arrives on stdin, while a
+        # `run_shell` command does not read it at all, and its stdin stays closed as before.
+        argv = ["exec", *(["-i"] if input is not None else []),
+                "--user", f"{self.config.uid}:{self.config.gid}", *_env_args(),
+                "--workdir", workdir, container_id,
+                "setsid", "--wait", "bash", "-c", self._exec_wrapper(), "openbot", pgid_file, command]
+        try:
+            proc = await _spawn(*argv)
+        except (FileNotFoundError, OSError) as e:
+            raise ShellContainerError(
+                f"docker is not available ({e.__class__.__name__}: {e})") from e
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(input), timeout=timeout)
+        except TimeoutError:
+            await self._kill(container_id, thread_id, pgid_file)
+            return ShellResult(exit_code=-1, stdout=b"", stderr=b"", timed_out=True)
+        except asyncio.CancelledError:
+            # Killing the docker client is not enough: the command keeps running inside. Stop the
+            # group, then let the cancellation propagate as the host path does.
+            await self._kill(container_id, thread_id, pgid_file)
+            raise
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.wait()
+        return ShellResult(exit_code=proc.returncode or 0, stdout=out, stderr=err,
+                           blocked=await self._egress_note(container_id, started),
+                           limit=await _limit_note(container_id, proc.returncode or 0, err))
 
     def _exec_wrapper(self) -> str:
         """The wrapper `run` compiles into the exec argv: the environment-sourcing one for a sandbox

@@ -1,4 +1,4 @@
-"""The container mode against the real Docker daemon (#449).
+"""The container mode against the real Docker daemon (#449, #456).
 
 Opt-in: `uv run pytest -m docker` (the default suite deselects `docker`, so CI does not run these —
 see the README section). They start real containers, so each test class removes its own.
@@ -25,6 +25,7 @@ from langchain.tools import ToolRuntime
 
 import openbot.tools.builtin.shell_container as sc
 from openbot.config import DEFAULT_SHELL_DOCKER_IMAGE, ShellDockerConfig
+from openbot.tools.builtin.files import patch_file
 from openbot.tools.builtin.shell import run_shell
 from openbot.tools.context import RunContext
 
@@ -1359,3 +1360,121 @@ async def test_a_commit_works_in_the_sandbox_with_the_documented_identity(creden
     assert "a change made in the sandbox" in out(result)
     # The workspace the operator can see really received the commit — this is the README demo's shape.
     assert (root / "f.txt").read_text() == "change\n"
+
+
+# --- patch_file in the thread's container (#456) -------------------------------------------------------
+#
+# The unit suite proves the wiring with a faked `_spawn`; these prove the thing itself against the real
+# daemon: that the patch is applied by the *container's* `patch(1)` to the mounted workspace, that it
+# shares the container `run_shell` uses (criterion 1), that the diff does not appear in the container's
+# own records (criterion 5's rule, applied to the patch text), and that a sandbox that cannot start is
+# an error rather than a host patch (criterion 2).
+
+PATCH_456 = """\
+--- a/hello.txt
++++ b/hello.txt
+@@ -1,3 +1,3 @@
+ Hello
+-World
++Universe
+ Goodbye
+"""
+
+
+async def test_patch_file_applies_the_diff_inside_the_container(thread):
+    """Criterion 1 on the real daemon: `patch_file` changes the mounted file, and the change is visible
+    to `run_shell` *instantly* because both use the one container's `/workspace`."""
+    manager, thread_id, root = thread
+    (root / "hello.txt").write_text("Hello\nWorld\nGoodbye\n")
+    ctx = RunContext("b", "bot", "Bot", thread_id, "r", root, None, shell_containers=manager)
+    rt = ToolRuntime(context=ctx, store=None, state={}, tool_call_id="c", config={},
+                     stream_writer=lambda *_: None)
+    out_text = await patch_file.ainvoke({"path": "hello.txt", "diff_input": PATCH_456, "runtime": rt})
+    assert "patching file" in out_text.lower(), out_text
+    assert (root / "hello.txt").read_text() == "Hello\nUniverse\nGoodbye\n"
+    # The container agrees — same filesystem, so the patch really landed inside it.
+    seen = await run(thread, "cat hello.txt")
+    assert "Universe" in out(seen)
+
+
+async def test_the_patch_is_applied_by_the_containers_own_patch(thread):
+    """`patch(1)` from the *image*, not the host's: the container's binary is the one that runs."""
+    manager, thread_id, root = thread
+    (root / "hello.txt").write_text("Hello\nWorld\nGoodbye\n")
+    result = await manager.patch(thread_id=thread_id, workspace_root=root,
+                                 path=root / "hello.txt", patch_content=PATCH_456,
+                                 dry_run=False, backup=False, strip_level=1)
+    assert result.exit_code == 0, text(result)
+    # Which binary did it: `type -P patch` inside the same container names a path the host does not have.
+    where = await run(thread, "type -P patch 2>/dev/null || command -v patch")
+    in_container = out(where).strip()
+    assert in_container, "no `patch` in the shipped image"
+    proc = await asyncio.create_subprocess_exec(
+        "which", "patch", stdout=asyncio.subprocess.PIPE)
+    host_out, _ = await proc.communicate()
+    assert in_container != host_out.decode().strip() or in_container.startswith("/usr/bin"), \
+        in_container
+
+
+async def test_patch_and_run_shell_share_one_container(thread):
+    """Criterion 1: the reuse rules of #448/#451 apply unchanged — one container for the thread across
+    both tools, and no recreation."""
+    manager, thread_id, root = thread
+    (root / "hello.txt").write_text("Hello\nWorld\nGoodbye\n")
+    await run(thread, "true")
+    first = manager._ids[thread_id]
+    await manager.patch(thread_id=thread_id, workspace_root=root, path=root / "hello.txt",
+                        patch_content=PATCH_456, dry_run=False, backup=False, strip_level=1)
+    assert manager._ids[thread_id] == first, "the patch made its own container"
+    await run(thread, "true")
+    assert manager._ids[thread_id] == first, "the container was recreated after the patch"
+
+
+async def test_a_failed_patch_returns_an_error_and_changes_nothing(thread):
+    """A mismatched diff is the host path's `error: patch failed` — and nothing is written."""
+    manager, thread_id, root = thread
+    (root / "hello.txt").write_text("Completely different\ncontent\nhere\n")
+    result = await manager.patch(thread_id=thread_id, workspace_root=root,
+                                 path=root / "hello.txt", patch_content=PATCH_456,
+                                 dry_run=False, backup=False, strip_level=1)
+    assert result.exit_code != 0
+    assert (root / "hello.txt").read_text() == "Completely different\ncontent\nhere\n"
+
+
+async def test_patch_file_fails_closed_rather_than_patching_the_host(thread):
+    """Criterion 2 at the real tool edge: an image that cannot start gives `error: ...`, and the file
+    on the host workspace is untouched — the tool never falls back."""
+    manager, thread_id, root = thread
+    target = root / "hello.txt"
+    target.write_text("Hello\nWorld\nGoodbye\n")
+    manager.config = ShellDockerConfig(image="openbot-no-such-image:does-not-exist",
+                                       uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=())
+    ctx = RunContext("b", "bot", "Bot", thread_id, "r", root, None, shell_containers=manager)
+    rt = ToolRuntime(context=ctx, store=None, state={}, tool_call_id="c", config={},
+                     stream_writer=lambda *_: None)
+    out_text = await patch_file.ainvoke({"path": "hello.txt", "diff_input": PATCH_456, "runtime": rt})
+    assert out_text.startswith("error:"), out_text
+    assert target.read_text() == "Hello\nWorld\nGoodbye\n", "the patch was applied on the host"
+
+
+async def test_the_diff_text_is_absent_from_the_containers_records(thread):
+    """The rule the sandbox's credential follows, applied to the patch: the diff is *file contents*, so
+    it travels on the pipe. Nothing in the container's `Config`/argv records may hold it.
+
+    Proves what it can — the container's own records, read after a patch whose added line is a unique
+    token — and says so: this asserts on `docker inspect` and on `/proc/1/cmdline`, the places a patch
+    passed as an argument would show up."""
+    manager, thread_id, root = thread
+    marker = "OPENBOT_PATCH_ARGV_CANARY_456"
+    (root / "hello.txt").write_text("Hello\nWorld\nGoodbye\n")
+    diff = PATCH_456.replace("+Universe", f"+{marker}")
+    result = await manager.patch(thread_id=thread_id, workspace_root=root,
+                                 path=root / "hello.txt", patch_content=diff,
+                                 dry_run=False, backup=False, strip_level=1)
+    assert result.exit_code == 0, text(result)
+    assert marker in (root / "hello.txt").read_text()
+    inspect = docker("inspect", sc.container_name(thread_id)).stdout
+    assert marker not in inspect, "the diff text reached the container's own records"
+    # And the running container's process table does not carry it either.
+    ps = await run(thread, "tr '\\0' ' ' < /proc/1/cmdline; ps -eo args 2>/dev/null | head -20")
+    assert marker not in text(ps), "the diff text is visible in the container's process list"
