@@ -1556,6 +1556,97 @@ async def test_a_proxy_another_server_won_the_race_for_is_adopted(monkeypatch, c
     assert len(runs) == 1, f"expected only our own lost `run`, saw {len(runs)}: {runs}"
 
 
+async def test_a_run_that_lost_the_name_waits_out_a_transiently_invisible_container(
+        monkeypatch, calls):
+    """Blocker A' (#450 review). The daemon can answer "no such object" for a name it has *just* handed
+    out, so the loser's first `inspect` after its own `run` failed on `Conflict` can come back empty even
+    though the winner's container is there and about to run. Reading that one sample as "nothing took the
+    name" made the loser report the daemon's `Conflict ... already in use` hint — refusing a command whose
+    proxy was up, as the review measured on the PR's own guard (8 of 20 runs). The probe here answers
+    empty for the first two polls and then shows *this* plan running, which is the shape that must be
+    waited out. Without the wait this test fails with the raw `Conflict`; with it the proxy is adopted."""
+    seen, _ = calls
+    needed = sc.proxy_signature(egress_manager().config)
+    manager = egress_manager()
+    state = {"run_failed": False, "polls": 0}
+
+    async def flaky_inspect_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[0] == "inspect" and sc.PROXY_LABEL in args[2]:
+            if not state["run_failed"]:
+                return sc._Done(1, "", "No such object")            # free: we will `docker run`
+            state["polls"] += 1
+            if state["polls"] <= 2:
+                return sc._Done(1, "", "No such object")            # just taken: the daemon has no record yet
+            return sc._Done(0, f"true|running|{needed}\n", "")      # ...and now it is plainly up
+        if args[0] == "run" and sc.PROXY_LABEL in " ".join(args):
+            state["run_failed"] = True
+            return sc._Done(125, "", "docker: Error response from daemon: Conflict. The container "
+                                     "name is already in use")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", flaky_inspect_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    await manager._ensure_proxy()          # must not raise: the name was taken and its proxy is used
+    assert state["polls"] >= 3, "the loser gave up on the first empty sample instead of waiting"
+    runs = [list(c) for c in seen["docker"] if c[0] == "run"]
+    assert len(runs) == 1, f"expected only our own lost `run`, saw {len(runs)}: {runs}"
+    assert not [c for c in seen["docker"] if c[0] == "rm"], \
+        "the winner's proxy was removed rather than adopted"
+
+
+async def test_a_run_that_loses_the_name_to_a_dead_proxy_reports_the_cause(monkeypatch, calls):
+    """The other half of A': once the name has been waited for and no proxy of this plan stands under it,
+    the command must still fail — and fail with the daemon's *cause*, not the `docker run` usage hint."""
+    seen, _ = calls
+    manager = egress_manager()
+
+    async def dead_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[0] == "inspect" and sc.PROXY_LABEL in args[2]:
+            return sc._Done(1, "", "No such object")               # never comes back
+        if args[0] == "run" and sc.PROXY_LABEL in " ".join(args):
+            return sc._Done(125, "", "docker: Error response from daemon: Conflict. The container "
+                                     "name is already in use")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", dead_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    monkeypatch.setattr(sc, "READY_TIMEOUT", 0.05)         # the bounded wait, kept short for the test
+    with pytest.raises(sc.ShellContainerError, match="Conflict"):
+        await manager._ensure_proxy()
+
+
+async def test_a_proxy_the_daemon_itself_refuses_is_not_retried(monkeypatch, calls):
+    """The other side of `_lost_the_name`: a `docker run` the *daemon* refused — an image it cannot use,
+    a mount it denies — did not lose a race, and another `run` would fail identically. It must be
+    reported straight away, with the daemon's own cause, not treated as a name conflict and re-run."""
+    seen, _ = calls
+    manager = egress_manager()
+
+    async def no_image_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[0] == "inspect" and sc.PROXY_LABEL in args[2]:
+            return sc._Done(1, "", "No such object")
+        if args[0] == "run" and sc.PROXY_LABEL in " ".join(args):
+            return sc._Done(125, "", "Unable to find image 'nope:1' locally")
+        return sc._Done(0, "true\n", "")
+    monkeypatch.setattr(sc, "_docker", no_image_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    with pytest.raises(sc.ShellContainerError, match="Unable to find image"):
+        await manager._ensure_proxy()
+    runs = [c for c in seen["docker"] if c[0] == "run" and sc.PROXY_LABEL in " ".join(c)]
+    assert len(runs) == 1, f"a refusal the daemon itself made was run {len(runs)} times, not once"
+
+
 async def test_a_container_still_being_created_by_another_plan_is_left_alone(monkeypatch, calls):
     """The `created` half of blocker A's rule, and the half CI can see: a container that is only
     *created* is another server's `docker run` in flight, and `.State.Running` is `false` for it. Read on
@@ -1584,16 +1675,17 @@ async def test_a_container_still_being_created_by_another_plan_is_left_alone(mon
 
 async def test_a_run_that_keeps_losing_the_name_names_the_other_plan(monkeypatch, calls):
     """The `docker run` hint is the last thing an operator should see when the real cause is a second
-    server: the daemon prints "Conflict. The container name is already in use" and the failure is
-    reported as a broken image (`... needs python3`) — the same misdiagnosis as blocker B, only reached
-    through the second pass. When the run cannot be made to take the name and what holds it serves
-    another plan, both plans are named instead."""
+    server: the daemon prints "Conflict. The container name is already in use" and the failure was
+    reported as a broken image (`... needs python3`) — the same misdiagnosis as blocker B. Once our own
+    `run` has lost the name, what holds it is inspected: serving another plan, it is refused with both
+    plans named rather than reported as a broken image or a usage error (#450 review, blockers B and A')."""
     seen, _ = calls
     other_plan = sc.proxy_signature(egress_manager(allow_hosts=("example.org",)).config)
     manager = egress_manager()
-    # Scripted, because the point is the *final* check after both passes have failed: the name is free at
-    # each of our own `run`s (so nobody wins it from us) and holds the other server's proxy afterwards.
-    scripted = ["absent", "created", "absent", "created", "created"]
+    # Scripted: the name is free when we first look (so our own `run` goes out and loses it), and it
+    # serves the other server's proxy from the moment that `run` comes back — the shape the loser meets
+    # right after a cross-server race.
+    scripted = ["absent", "created"]
 
     async def scripted_docker(*args, **kwargs):
         seen["docker"].append(args)

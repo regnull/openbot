@@ -883,6 +883,41 @@ async def test_two_servers_racing_for_the_proxy_do_not_churn_it(tmp_path, egress
     assert not failures, f"{len(failures)}/{rounds} rounds were refused: {failures}"
 
 
+async def test_a_proxy_another_server_just_took_is_adopted_rather_than_refused(tmp_path, egress_net, monkeypatch):
+    """Blocker A' (#450 review) against the real daemon. The loser of the race learns it lost from the
+    daemon's `Conflict ... already in use`, and right then `inspect` can still answer "no such object"
+    for the name it has just handed out — the losing command read that one empty sample as "nothing took
+    the name" and reported the raw `Conflict`, refusing a command whose proxy was up (8 of 20 runs of
+    the race guard above). Every call here really goes to the daemon; the daemon's own transient absence
+    is *injected* for the two probes that follow the taken name, because it is a race to hit that window
+    naturally and this test has to be deterministic. The command must end with the winner's proxy up."""
+    name = sc.proxy_name(EGRESS_NETWORK)
+    wanted = sc.proxy_signature(egress_thread(tmp_path)[0].config)
+    docker("rm", "-f", name, check=False)
+    # The winner's proxy, really running under the name both servers derive.
+    docker("run", "-d", "--name", name, "--label", f"{sc.PROXY_LABEL}={wanted}",
+           "--network", EGRESS_NETWORK, "--entrypoint", "sleep", IMAGE, "infinity")
+    real_docker = sc._docker
+    hidden = {"n": 0}
+
+    async def absent_just_after_the_name_is_taken(*args, **kwargs):
+        # The name is claimed before the daemon can answer for it: the loser's look *before* its `run`
+        # (so the run goes out) and its look *right after* both come back empty.
+        if args[0] == "inspect" and sc.PROXY_LABEL in args[2] and hidden["n"] < 2:
+            hidden["n"] += 1
+            return sc._Done(1, "", "No such object")
+        return await real_docker(*args, **kwargs)
+    monkeypatch.setattr(sc, "_docker", absent_just_after_the_name_is_taken)
+    manager, _, _ = egress_thread(tmp_path)
+    try:
+        await manager._ensure_network()     # must not raise: the name was taken and its proxy adopted
+        assert hidden["n"] == 2, "the transient absence was not met where this test needs it"
+        up = docker("ps", "--filter", f"name={name}", "--format", "{{.Names}}").stdout.split()
+        assert up == [name], f"the adopted proxy is not up: {up}"
+    finally:
+        docker("rm", "-f", name, check=False)
+
+
 async def test_a_real_unit_test_run_does_not_delete_the_developers_egress_proxy(thread):
     """The #449 lesson applied to this feature: the unit tests that switch the container mode *on* now
     also start a proxy, and `reclaim` at startup removes labelled containers. A proxy left on this

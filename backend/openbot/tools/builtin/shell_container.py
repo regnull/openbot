@@ -485,6 +485,14 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
                          network=config.network, egress_network=config.egress_network)
 
 
+def _lost_the_name(done: _Done) -> bool:
+    """Whether a failed `docker run` failed *because the name was taken* — a race lost to another
+    server, and recoverable — rather than at the daemon's own hand (an image it cannot use, a mount it
+    denies), which another `run` would only repeat. Docker's wording is
+    `Conflict. The container name "/x" is already in use` (#450 review, blocker A')."""
+    return "conflict" in (done.err or done.out or "").lower()
+
+
 def _why(done: _Done) -> str:
     """Docker's own message, so "Mounts denied", "No such image" and friends reach the model.
 
@@ -694,6 +702,38 @@ class ShellContainerManager:
             await asyncio.sleep(READY_POLL)
         return False
 
+    async def _adopt_after_conflict(self, name: str, wanted: str) -> bool:
+        """Judge what took the proxy's name from our own just-failed `docker run`.
+
+        The daemon can answer `inspect` with "no such object" for a name it has *just* given out — the
+        loser's probe lands in the instant between the name being claimed and the winner's container
+        becoming visible to `inspect` — so a single `None` right here is the one thing it must not be
+        read as. The name *was* taken; that is why our `run` lost. Reading it as "nothing took the name"
+        sent the loser on to report the daemon's `Conflict. The container name … is already in use` hint
+        as its failure, refusing a command whose proxy another server was already bringing up — with an
+        independent `inspect`, from the same process and the same instant, answering `running` (#450
+        review, blocker A'). So wait, bounded, for it to show itself, and adopt it once it records this
+        plan and is up. A container recording *another* plan is that server's to keep and is refused,
+        both plans named; a name that never appears, or whose container is already down, is left to the
+        caller's second pass."""
+        deadline = asyncio.get_running_loop().time() + READY_TIMEOUT
+        while asyncio.get_running_loop().time() < deadline:
+            state = await self._proxy_state(name)
+            if state is None:
+                await asyncio.sleep(READY_POLL)
+                continue
+            running, status, recorded = state
+            if recorded != wanted:
+                raise _proxy_conflict(name, recorded, wanted)
+            if running:
+                log.info("adopted egress proxy %s after our own run lost the name to it", name)
+                return True
+            if status in ("created", "restarting") and await self._wait_proxy_up(name, wanted):
+                log.info("adopted egress proxy %s while another server started it", name)
+                return True
+            return False                    # it is down now, so the next pass replaces it
+        return False
+
     async def _adopt_ready_proxy(self, name: str, wanted: str, *, lost_race: bool) -> bool:
         """Deal with whatever already holds the proxy's name before the caller `docker run`s it.
 
@@ -758,10 +798,21 @@ class ShellContainerManager:
                 str(EGRESS_PORT), "--allow", ",".join(self.config.allow_hosts), timeout=CREATE_TIMEOUT)
             if done.rc == 0:
                 break
-            if await self._proxy_state(name) is None:
-                # Nothing took the name, so the failure was the daemon's own (an image it cannot use,
-                # say) and another `run` would fail the same way: the error below is the one to report.
+            if not _lost_the_name(done):
+                # The daemon's own refusal — an image it cannot use, a mount it denies: nothing took
+                # the name, and a second `run` would fail the same way. Report this failure.
                 break
+            # The name was taken from us. Losing it is the expected outcome of a cross-server race,
+            # and the winner is very likely bringing up *our* plan: judge the name now, adopt it if it
+            # serves this plan, and refuse — both plans named — if it serves another. Judging it from
+            # the name rather than from the daemon's `run` hint is what closes blocker A'.
+            if await self._adopt_after_conflict(name, wanted):
+                return
+            # Nothing of ours is up under it: the name is free again (the winner's start died, or the
+            # probe simply never saw it), or a container of *this* plan sits there already down. One
+            # more pass judges it afresh — `_adopt_ready_proxy` replaces a proxy of our own that is not
+            # running — and is bounded, so a name contested twice reports rather than loops.
+            continue
         if done.rc != 0:
             # Two servers on one daemon can be configured differently, and the name is derived from the
             # network alone: if what holds it now serves another plan, that is the cause to report, not
