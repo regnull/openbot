@@ -4,9 +4,17 @@ The proxy is what makes an *enforceable* network policy possible. A container on
 can reach the host, the LAN and OpenBot's own API (a bridge is a route to everything the host can
 reach); no Docker option closes that. A container on an **internal** network cannot — the kernel gives
 it no route off the network — but then it cannot reach GitHub either. So the container joins an
-internal network whose only other member is this proxy, and the proxy is what has a route out (it is
-also attached to a normal bridge). The container's `/etc/resolv.conf` points at the proxy's address, so
-`http_proxy`/`https_proxy` are the only route, and the proxy decides host by host.
+internal network the proxy is also on, and the proxy is what has a route out (it is also attached to a
+normal bridge). The manager points the command's tools at the proxy with `http_proxy`/`https_proxy`.
+That is the only route out, and not because anything redirects: on an `--internal` network Docker's
+embedded DNS (`127.0.0.11`) is all `/etc/resolv.conf` holds, and **name resolution simply fails** from
+inside the container, so a command that ignores the proxy variables still cannot resolve an allowed
+host, let alone reach one.
+
+The network is not a per-thread isolation boundary: every egress-mode thread's container is on it too,
+so a command can reach a sibling thread's address directly, without the proxy and with no `BLOCKED`
+line. What the network confines is the *outside* (host, LAN, OpenBot's API); isolating threads from each
+other would need a network per thread and is not built here.
 
 Policy, in order:
 

@@ -99,8 +99,12 @@ which should reach your LAN or the providers.
 The container is started with `--network none` unless you turn the opt-in `egress` mode on, and
 in **both** modes a command has no route to the host, to your LAN, or to OpenBot's own API.
 That last part holds in `egress` mode too, and on purpose: the mode is not "switch the network
-on" but "join an internal network whose only way out is a filtering proxy OpenBot runs", so the
-kernel keeps the host unreachable while the named destinations are reachable.
+on" but "join an internal network where a filtering proxy OpenBot runs is the only way off it", so the
+kernel keeps the host unreachable while the named destinations are reachable. The proxy is the only way
+*off* the network, but it is not the only other member of it — every egress-mode thread's container is
+there as well, so one thread's command can reach another's container address directly, without the
+proxy and with no blocked-host note. That is a thread-isolation gap, described under "What is not
+confined" below; it does not widen what a command can reach on the host or the network.
 
 | Destination | `none` (default) | `egress` |
 | --- | --- | --- |
@@ -108,6 +112,7 @@ kernel keeps the host unreachable while the named destinations are reachable.
 | A host not on the allowlist | no | no — refused, with a note saying so |
 | The Docker host (including OpenBot's API) | no | no |
 | Your LAN (other machines, routers) | no | no |
+| Another egress-mode thread's container | no route | yes — directly, without the proxy |
 
 ### Turning egress on
 
@@ -165,6 +170,11 @@ proxy is what decides whether it works, and the note above is what says why it d
 The sandbox confines **`run_shell` commands**. It is not a confinement of the backend, and
 several things stay outside it:
 
+- **Threads on the same egress network are not isolated from each other.** In `egress` mode every
+  thread's container joins the one internal network, so one thread's command can reach another's
+  container address directly — no proxy, no blocked-host note — and read whatever that container
+  exposes. The network is what confines the *outside* (the host, your LAN, OpenBot's API); a network per
+  thread is a named follow-up, not built here.
 - **The kernel is shared.** A container is namespaces and cgroups, not a virtual machine. A
   kernel bug is an escape route. Hardening that would take gVisor or Firecracker, which
   OpenBot does not use.

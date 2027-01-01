@@ -524,10 +524,14 @@ Still shared or unaddressed:
 - **`none`** (the default). The container is started with `--network none`: no route out at all — not
   the internet, not the host, not the operator's LAN, not OpenBot's own API.
 - **`egress`**. The container joins a Docker network that **must be `--internal`**, so the kernel still
-  gives it no route to the host, the LAN or OpenBot's API. The only way out is an allowlisting proxy
-  that OpenBot runs as a small sidecar container on that network; the command reaches the internet
-  *through* it and nothing else, and the proxy resolves a name itself and refuses any address that is
-  not globally routable, so a name that resolves to a private address is refused rather than dialled.
+  gives it no route to the host, the LAN or OpenBot's API. The way out is an allowlisting proxy that
+  OpenBot runs as a small sidecar container on that network; the command reaches the internet *through*
+  it, and the proxy resolves a name itself and refuses any address that is not globally routable, so a
+  name that resolves to a private address is refused rather than dialled. The proxy is the only way
+  *out* — but it is not the only other member: every egress-mode thread's container is on that network
+  too, so a command can reach a sibling thread's container address directly, without the proxy and with
+  no blocked-host note. The internal network confines the outside (host, LAN, OpenBot's API); it does
+  not isolate threads from one another.
 
 Create the network first, once:
 
@@ -557,6 +561,11 @@ destinations a build needs without granting those. Because the kernel enforces t
 misconfigured network cannot silently widen the policy: a network that is missing, or is not
 `--internal`, is **refused** and the command comes back as `error: ...` rather than running somewhere
 the operator did not ask for.
+
+The internal network confines the outside, not the threads inside it: every egress-mode thread's
+container is on it, so a command can reach a sibling thread's container address directly. See "What is
+not confined" in the [user manual](docs/user-manual/shell-sandbox.md) — a network per thread is a
+follow-up.
 
 When the proxy refuses a host, the result carries a note naming what was blocked and what may be
 reached, so the model can act on it instead of retrying:

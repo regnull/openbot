@@ -157,8 +157,10 @@ backend itself.
   follow.
 - **A command given the network** (#450) is on an *internal* network, so the kernel — not policy — is
   what keeps the host, the LAN and OpenBot's own API unreachable; what it can reach beyond that is the
-  egress proxy's allowlist. `http_request`/`fetch_url` are outside all of this (they run in the
-  backend), so a bot can still reach anything the backend can through them.
+  egress proxy's allowlist. The network's members are that proxy **and every other egress-mode thread's
+  container**, so thread-to-thread reachability is not confined: what is confined is the outside.
+  `http_request`/`fetch_url` are outside all of this (they run in the backend), so a bot can still
+  reach anything the backend can through them.
 - **Resource use** (cpu, memory, disk, pids) is not bounded here; #451 covers the limits.
 - **The host Docker daemon**, if the backend is given the socket, is not confined at all (section 6).
 
@@ -168,3 +170,5 @@ backend itself.
 - #450 — network policy.
 - #451 — reuse, cleanup and resource limits.
 - #452 — default image and git credentials.
+- A **network per thread** (named in section 8): the egress network currently carries every thread's
+  container, so threads are not isolated from one another. Owned by no issue yet.

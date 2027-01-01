@@ -526,9 +526,11 @@ def egress_net():
     docker("network", "create", "--internal", EGRESS_NETWORK)
     docker("network", "create", f"{EGRESS_NETWORK}-open")
     yield EGRESS_NETWORK
+    # The proxy first: it is attached to the network, and Docker refuses to remove a network that still
+    # has a container on it, so removing the network first leaves the proxy behind and the network up.
+    docker("rm", "-f", sc.proxy_name(EGRESS_NETWORK), check=False)
     docker("network", "rm", EGRESS_NETWORK, check=False)
     docker("network", "rm", f"{EGRESS_NETWORK}-open", check=False)
-    docker("rm", "-f", sc.proxy_name(EGRESS_NETWORK), check=False)
 
 
 @pytest.fixture
@@ -664,6 +666,57 @@ async def test_an_allowed_request_adds_no_block_note(thread, tmp_path, egress_ne
         assert result.blocked == b"", result.blocked
     finally:
         await manager.remove(thread_id)
+
+
+async def test_a_block_in_an_earlier_command_is_not_reported_for_the_next_one(tmp_path, egress_net):
+    """The `--since` stamp is what keeps a block to the command that caused it. With a whole-second
+    floor the following command reaches back into the previous one's refusals, so a command that was
+    perfectly fine comes back with a block note — live 3 times out of 3 before the fix (#450 review,
+    blocker 1)."""
+    manager, thread_id, root = egress_thread(tmp_path)
+    try:
+        blocked = await manager.run(thread_id=thread_id, workspace_root=root,
+                                    command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                            "https://evil.example.com", timeout=60)
+        assert b"evil.example.com" in blocked.blocked, text(blocked)
+        # A second command in the *same* container, immediately after: nothing of its own to report.
+        clean = await manager.run(thread_id=thread_id, workspace_root=root,
+                                  command="curl -s -m 20 -o /dev/null -w '%{http_code}' "
+                                          "https://api.github.com", timeout=60)
+        assert out(clean).strip() == "200", text(clean)
+        assert clean.blocked == b"", \
+            f"the previous command's refusal was reported for this one: {clean.blocked!r}"
+    finally:
+        await manager.remove(thread_id)
+
+
+async def test_concurrent_first_commands_start_one_proxy_live(tmp_path, egress_net):
+    """Four threads' first commands at once, against the real daemon, on one manager — the shape a
+    server has. Before the per-network lock, three of the four were refused with `Conflict. The
+    container name ... is already in use` — surfaced to the model as a `docker run --help` hint — and an
+    orphan proxy was left up (#450 review, blocker 2). All four must now get a container, and exactly
+    one proxy must exist."""
+    manager, _, _ = egress_thread(tmp_path)
+    roots = []
+    thread_ids = []
+    for i in range(4):
+        root = tmp_path / f"concurrent-{i}"
+        root.mkdir()
+        roots.append(root)
+        thread_ids.append(f"live-race-{os.urandom(4).hex()}")
+    try:
+        results = await asyncio.gather(*[
+            manager.run(thread_id=thread_ids[i], workspace_root=roots[i], command="true", timeout=60)
+            for i in range(4)], return_exceptions=True)
+        failures = [r for r in results if isinstance(r, BaseException)]
+        assert not failures, f"a concurrent first command was refused: {failures}"
+        assert all(r.exit_code == 0 for r in results), [text(r) for r in results]
+        names = docker("ps", "--filter", f"name={sc.proxy_name(EGRESS_NETWORK)}",
+                       "--format", "{{.Names}}").stdout.split()
+        assert len(names) == 1, f"expected one proxy, found {names}"
+    finally:
+        for thread_id in thread_ids:
+            await manager.remove(thread_id)
 
 
 async def test_the_proxy_is_reused_across_commands_and_threads(tmp_path, egress_net):

@@ -240,8 +240,11 @@ class Settings(BaseSettings):
     # What the sandboxed commands may reach (#450). Empty or "none" (the default) is `--network none`:
     # no route out. "egress" attaches the container to an *internal* Docker network the operator
     # creates, so the kernel gives it no route to the host, the LAN, the router or OpenBot's own API,
-    # and runs an allowlisting proxy on that network as the only way out. Env only, like the rest of
-    # this group: it is a security boundary, so the settings API must not be able to widen it.
+    # and runs an allowlisting proxy on that network. The proxy is the only way *off* the network, but
+    # not its only other member: every egress-mode thread's container is on it too, so threads can
+    # reach each other's container address directly (a per-thread network is a named follow-up). Env
+    # only, like the rest of this group: it is a security boundary, so the settings API must not be
+    # able to widen it.
     shell_docker_network: str = Field(default="none",
                                       validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_NETWORK"))
     shell_docker_egress_network: str = Field(

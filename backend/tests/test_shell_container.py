@@ -1372,8 +1372,10 @@ async def test_a_blocked_request_becomes_an_actionable_note_on_the_result(tmp_pa
     assert b"172.20.0.9" not in result.blocked, "another thread's block leaked into this result"
     assert b"other.example.com" not in result.blocked, "another thread's block leaked into this result"
     logs = next(c for c in seen["docker"] if c[0] == "logs")
-    assert int(logs[logs.index("--since") + 1]) >= before, \
+    stamp = logs[logs.index("--since") + 1]
+    assert float(stamp) >= before, \
         "the proxy log was read without a timestamp, so an earlier command's blocks would be reported"
+    assert "." in stamp, f"the stamp was floored to a whole second: {stamp!r}"
 
 
 async def test_a_block_leaves_the_command_result_alone_when_the_proxy_says_nothing(
@@ -1410,6 +1412,148 @@ async def test_a_containers_address_on_another_network_is_not_read(monkeypatch):
                                                  address="\n"))
     note = await egress_manager()._egress_note("cid", 0)
     assert note == b"", "the note was built without knowing this container's address"
+
+
+async def test_a_sibling_address_that_shares_a_prefix_is_not_matched(monkeypatch):
+    """The peer filter matches the whole `BLOCKED <addr>:<port>` field, not a substring. Two threads on
+    the network can hold addresses where one is a prefix of the other (`172.20.0.5` and `172.20.0.55`),
+    and a `peer in line` test would then hand this thread its neighbour's refusals — the leak the
+    reviewer reproduced (#450 review, blocker 1)."""
+    monkeypatch.setattr(sc, "_docker", note_fake(
+        "BLOCKED 172.20.0.55:4001 host 'theirs.example.com' is not in the allowlist\n"
+        "BLOCKED 172.20.0.5:4002 host 'mine.example.com' is not in the allowlist\n",
+        address="172.20.0.5\n"))
+    note = await egress_manager()._egress_note("cid", 0.0)
+    assert b"mine.example.com" in note
+    assert b"theirs.example.com" not in note, "a sibling address that shares a prefix leaked in"
+
+
+async def test_the_since_stamp_keeps_its_fraction(monkeypatch, calls):
+    """`docker logs --since` is given the fractional stamp. A whole-second floor (`str(int(since))`)
+    reaches *back* up to a second, so the command that starts right after another one reads that
+    command's refusals as its own — and Docker hands a recreated container an address a sibling just
+    held, which is how the reviewer reproduced it live (#450 review, blocker 1)."""
+    seen, _ = calls
+    monkeypatch.setattr(sc, "_docker", note_fake("", seen=seen))
+    await egress_manager()._egress_note("cid", 1_700_000_000.25)
+    logs = next(c for c in seen["docker"] if c[0] == "logs")
+    stamp = logs[logs.index("--since") + 1]
+    assert stamp == "1700000000.250000", f"the fraction was dropped: {stamp!r}"
+    assert float(stamp) == 1_700_000_000.25
+
+
+async def test_the_note_dedupes_repeated_refusals_of_the_same_host(monkeypatch):
+    """One line per reason: a command that makes eight refused requests to one host should not produce
+    eight identical lines for the model to read."""
+    monkeypatch.setattr(sc, "_docker", note_fake(
+        "BLOCKED 172.20.0.5:4001 host 'evil.example.com' is not in the allowlist\n"
+        "BLOCKED 172.20.0.5:4002 host 'evil.example.com' is not in the allowlist\n",
+        address="172.20.0.5\n"))
+    note = await egress_manager()._egress_note("cid", 0.0)
+    assert note.count(b"evil.example.com") == 1, note
+
+
+async def test_concurrent_first_commands_start_one_proxy(tmp_path, monkeypatch, calls):
+    """Four threads' first commands arriving together must produce one proxy and four containers.
+    Without a lock the `docker run`s race on the proxy's name: all but one fail with `Conflict. The
+    container name ... is already in use` and the command is refused, which is what the reviewer
+    reproduced 3 times out of 4 (#450 review, blocker 2)."""
+    seen = []
+    state = {"proxy": None}
+
+    async def fake_docker(*args, **kwargs):
+        seen.append(args)
+        # A real `_docker` awaits a subprocess, so control passes to the other tasks between these
+        # calls. Without the yield nothing interleaves and the race this test exists for never happens
+        # (verified: with no yield the test passed against a deliberately lock-less `_ensure_proxy`).
+        await asyncio.sleep(0)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("network", "connect"):
+            return sc._Done(0, "connected\n", "")
+        if args[0] == "inspect":
+            if sc.PROXY_LABEL in args[2]:
+                # The proxy's own record: absent until one is started, then whatever was started.
+                return sc._Done(1, "", "No such object") if state["proxy"] is None \
+                    else sc._Done(0, f"true|{state['proxy']}\n", "")
+            return sc._Done(0, "true\n", "")
+        if args[0] == "run":
+            if sc.PROXY_LABEL in " ".join(args):
+                if state["proxy"] is not None:
+                    return sc._Done(125, "", "docker: Error response from daemon: Conflict. The "
+                                             "container name is already in use\n"
+                                             "Run 'docker run --help' for more information")
+                state["proxy"] = needed
+                return sc._Done(0, "proxyid\n", "")
+            return sc._Done(0, f"cid-{len(seen)}\n", "")
+        return sc._Done(0, "", "")
+    needed = sc.proxy_signature(egress_manager().config)
+    monkeypatch.setattr(sc, "_docker", fake_docker)
+    monkeypatch.setattr(sc, "_spawn", lambda *a: _ok(seen, a))
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    # One manager, four threads: what a server has. The per-thread locks cannot serialise this, because
+    # `_ensure_network` runs before any of them is taken.
+    manager = egress_manager()
+    roots = []
+    for i in range(4):
+        root = tmp_path / f"w{i}"
+        root.mkdir()
+        roots.append(root)
+    results = await asyncio.gather(*[
+        manager._ensure(f"t-{i}", roots[i]) for i in range(4)])
+    assert all(results), "a concurrent first command was refused instead of serialised"
+    runs = [c for c in seen if c[0] == "run"]
+    proxy_runs = [c for c in runs if sc.PROXY_LABEL in " ".join(c)]
+    # One attempt, not one survivor: the lock is what stops the other three from ever issuing a
+    # conflicting `docker run` (and leaving the churn the reviewer saw). Adopt-on-conflict alone would
+    # keep the commands working but only *after* three losing runs.
+    assert len(proxy_runs) == 1, f"the proxy was run {len(proxy_runs)} times, not once"
+    assert len(runs) - len(proxy_runs) == 4, "not every thread got a container"
+
+
+async def test_a_proxy_another_server_won_the_race_for_is_adopted(monkeypatch, calls):
+    """The lock covers this process only. A second server on the same daemon has its own lock and can
+    take the proxy's name between our `rm` and our `run`; when what is now there records *this* plan it
+    is the proxy the command needs, so it is adopted rather than failing the command on someone else's
+    success."""
+    seen, _ = calls
+    needed = sc.proxy_signature(egress_manager().config)
+    manager = egress_manager()
+    # The race, in order: the first `inspect` says the name is free (so we `docker run`), the `run`
+    # loses it to a second server, and the post-conflict `inspect` shows a *matching* proxy there.
+    # `_start_proxy` must adopt it rather than raise on someone else's success.
+    calls_state = {"n": 0}
+
+    async def racing_docker(*args, **kwargs):
+        seen["docker"].append(args)
+        if args[:2] == ("network", "inspect"):
+            return sc._Done(0, "true\n", "")
+        if args[:2] == ("network", "connect"):
+            return sc._Done(0, "connected\n", "")
+        if args[0] == "inspect" and sc.PROXY_LABEL in args[2]:
+            calls_state["n"] += 1
+            return sc._Done(1, "", "No such object") if calls_state["n"] == 1 \
+                else sc._Done(0, f"true|{needed}\n", "")
+        if args[0] == "run" and sc.PROXY_LABEL in " ".join(args):
+            return sc._Done(125, "", "docker: Error response from daemon: Conflict. The container "
+                                     "name is already in use")
+        if args[0] == "inspect":
+            return sc._Done(0, "true\n", "")
+        return sc._Done(0, "", "")
+    monkeypatch.setattr(sc, "_docker", racing_docker)
+    monkeypatch.setattr(sc, "READY_POLL", 0.0)
+    await manager._ensure_proxy()          # must not raise: the other server's proxy is used
+
+
+def test_a_failed_run_reports_the_cause_not_the_usage_hint():
+    """`_why` picks the line that says what went wrong. Docker prints the conflict *and then*
+    `Run 'docker run --help' for more information`; the last line is the hint, which is why blocker 2
+    read as a usage error rather than a name conflict (#450 review)."""
+    done = sc._Done(125, "", "docker: Error response from daemon: Conflict. The container name "
+                             '"/openbot-shell-proxy" is already in use.\n'
+                             "Run 'docker run --help' for more information\n")
+    assert "already in use" in sc._why(done)
+    assert "--help" not in sc._why(done)
 
 
 def test_the_network_boundary_is_not_runtime_editable():

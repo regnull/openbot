@@ -15,9 +15,12 @@ What the command gets (design sections 3-5):
 * the thread's workspace (`RunContext.workspace_root`) mounted at ``/workspace``, which is also its
   working directory; `cwd` stays relative to the workspace, as before;
 * ``--network none`` — no route out of the container; or, with `OPENBOT_SHELL_DOCKER_NETWORK=egress`,
-  an *internal* network whose only way out is the allowlisting proxy in `shell_egress_proxy.py`
-  (issue #450 — see `_network_args`, `_ensure_network`). Neither mode has a route to the Docker host,
-  the operator's LAN or OpenBot's own API;
+  an *internal* network the allowlisting proxy in `shell_egress_proxy.py` is also on (issue #450 — see
+  `_network_args`, `_ensure_network`). Neither mode has a route to the Docker host, the operator's LAN
+  or OpenBot's own API. In `egress` mode the network's members are that proxy **and every other
+  egress-mode thread's container**, so a command can reach a sibling thread's address directly —
+  without the proxy and with no `BLOCKED` line. The network confines the *outside*; it does not
+  isolate threads from each other (a per-thread network is a named follow-up);
 * no part of the server's environment. The container's environment is the image's own plus the
   allowlist in `_env_args`; the client's environment is never forwarded, and the backend's
   ``/proc/<pid>/environ`` is in another pid namespace;
@@ -82,7 +85,8 @@ STATE_DIR_NAME = ".openbot"
 STATE_DIR_IN_CONTAINER = f"{WORKSPACE}/{STATE_DIR_NAME}"
 HOME_IN_CONTAINER = "/tmp"
 # The name the egress proxy answers to on the egress network. A fixed alias is enough because the proxy
-# is per *network*, not per thread, and the network has no other members.
+# is per *network*, not per thread. Every egress-mode thread's container is on that network as well, so
+# the alias is what distinguishes the proxy's address from a sibling thread's.
 PROXY_ALIAS = "openbot-shell-proxy"
 # PATH inside the container: the standard one, not the server's (which points at its venv).
 CONTAINER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -166,10 +170,10 @@ def _proxy_env(config: ShellDockerConfig) -> list[str]:
     """The variables that point the command's tools at the egress proxy (#450), in the cases each
     tool reads: `http_proxy`/`https_proxy` for curl, git and pip; the uppercase forms for the ones
     that only read those; `all_proxy` for the rest. `no_proxy` is *cleared* rather than inherited —
-    an image that sets `NO_PROXY=*` would otherwise let a command talk straight out, and the internal
-    network has no other route, so the variables must be the only way out. It is deliberately not a
-    confinement of its own: the internal network is what confines, and these make the allowed route
-    usable without a per-tool configuration."""
+    an image that sets `NO_PROXY=*` would otherwise let a command try to talk straight out, and off this
+    network there is no route and no name resolution, so the proxy is the only way to an allowed host.
+    It is deliberately not a confinement of its own: the internal network is what confines, and these
+    make its one route usable without a per-tool configuration."""
     url = f"http://{PROXY_ALIAS}:{EGRESS_PORT}"
     return ["-e", f"http_proxy={url}", "-e", f"https_proxy={url}", "-e", f"all_proxy={url}",
             "-e", f"HTTP_PROXY={url}", "-e", f"HTTPS_PROXY={url}", "-e", f"ALL_PROXY={url}",
@@ -179,7 +183,9 @@ def _proxy_env(config: ShellDockerConfig) -> list[str]:
 def _network_args(config: ShellDockerConfig) -> list[str]:
     """The `docker run` arguments for the configured network mode (#450). "none" is the default: no
     route at all. "egress" joins the internal network the caller has already been checked to be
-    internal, whose only other member is the proxy, and points the command's tools at it."""
+    internal, and points the command's tools at the proxy on it. That network carries the proxy and
+    every other egress-mode thread's container; the kernel is what keeps the command off the host and
+    the LAN, and `_proxy_env` is what directs it to the proxy rather than to a sibling."""
     if config.network == "egress":
         return ["--network", config.egress_network, *_proxy_env(config)]
     return ["--network", "none"]
@@ -469,9 +475,21 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
 
 
 def _why(done: _Done) -> str:
-    """Docker's own message, so "Mounts denied", "No such image" and friends reach the model."""
-    text = (done.err or done.out or "").strip()
-    return text.splitlines()[-1] if text else f"docker exited {done.rc}"
+    """Docker's own message, so "Mounts denied", "No such image" and friends reach the model.
+
+    The *matching* line, not blindly the last one: when `docker run` fails on a name conflict it prints
+    `Conflict. The container name "/x" is already in use` and *then* a usage hint
+    (`Run 'docker run --help' for more information`), so taking the last line hands the model the hint
+    and hides the cause (#450 review). The last line is still the answer when nothing identifies
+    itself, because some daemon errors are a single line."""
+    lines = [line.strip() for line in (done.err or done.out or "").splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith(("Run '", "See '")):
+            continue
+        if line.startswith("docker:") or "error" in line.lower() or "denied" in line.lower() \
+                or "conflict" in line.lower() or "no such" in line.lower():
+            return line
+    return lines[-1] if lines else f"docker exited {done.rc}"
 
 
 class ShellContainerManager:
@@ -489,6 +507,9 @@ class ShellContainerManager:
         # `reclaim`; within a process this is what the per-command check compares against.
         self._signatures: dict[str, str] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        # One lock per egress network, holding the proxy's start. Separate from the per-thread locks
+        # because the proxy is shared by every thread and is ensured *before* a thread lock is taken.
+        self._proxy_locks: dict[str, asyncio.Lock] = {}
 
     def _lock(self, thread_id: str) -> asyncio.Lock:
         # A plain dict is safe here: asyncio runs one task at a time between awaits.
@@ -600,14 +621,32 @@ class ShellContainerManager:
                 f"recreate it with `docker network create --internal {network}`")
         await self._ensure_proxy()
 
+    def _proxy_lock(self, network: str) -> asyncio.Lock:
+        # Per *network*, not per thread: the proxy is shared by every thread on it, so the first
+        # command of several threads can arrive at `_ensure_proxy` at the same instant. Without a lock
+        # they all `docker run` the same container name and all but one lose their first command to
+        # `Conflict. The container name … is already in use`, with an orphan proxy left behind. The
+        # per-thread locks cannot help: this runs before `_ensure` has one. A plain dict is safe here,
+        # as in `_lock`: asyncio runs one task at a time between awaits.
+        lock = self._proxy_locks.get(network)
+        if lock is None:
+            lock = self._proxy_locks[network] = asyncio.Lock()
+        return lock
+
     async def _ensure_proxy(self) -> None:
-        """Bring up the allowlisting proxy for this egress network if it is not already running. It is
-        one per network, not per thread: every container on the network shares it, and so does a second
-        server on the same daemon. It is attached to the internal network under the fixed alias the
-        commands' proxy variables point at, and to the default bridge — the only route it, and so an
-        allowed command, has off the internal network. Its allowlist is the config's, so a changed
-        allowlist is a changed container: the proxy is replaced rather than reused when the plan it
-        records no longer matches (the same rule the per-thread containers follow)."""
+        """Bring up the allowlisting proxy for this egress network if it is not already running. The
+        start is serialised per network (`_proxy_lock`) so concurrent first commands cannot race on the
+        container name. It is one per network, not per thread: every container on the network shares it,
+        and so does a second server on the same daemon. It is attached to the internal network under
+        the fixed alias the commands' proxy variables point at, and to the default bridge — the only
+        route it, and so an allowed command, has off the internal network. Its allowlist is the
+        config's, so a changed allowlist is a changed container: the proxy is replaced rather than
+        reused when the plan it records no longer matches (the same rule the per-thread containers
+        follow)."""
+        async with self._proxy_lock(self.config.egress_network):
+            await self._start_proxy()
+
+    async def _start_proxy(self) -> None:
         name = proxy_name(self.config.egress_network)
         wanted = proxy_signature(self.config)
         state = await _docker("inspect", "-f",
@@ -626,6 +665,14 @@ class ShellContainerManager:
             "--entrypoint", "python", self.config.image, "-c", proxy_source(), "--port",
             str(EGRESS_PORT), "--allow", ",".join(self.config.allow_hosts), timeout=CREATE_TIMEOUT)
         if done.rc != 0:
+            # A second server on the same daemon has its own lock and can win the race for the name
+            # between our `rm` and this `run`. If what is there now records *this* plan, it is the proxy
+            # this command needs — adopt it rather than failing the command on someone else's success.
+            adopted = await _docker("inspect", "-f",
+                                    f'{{{{.State.Running}}}}|{{{{index .Config.Labels "{PROXY_LABEL}"}}}}', name)
+            if adopted.rc == 0 and adopted.out.strip() == f"true|{wanted}":
+                log.info("adopted egress proxy %s started by another server", name)
+                return
             raise ShellContainerError(
                 f"could not start the shell sandbox's egress proxy ({self.config.image}): {_why(done)}")
         proxy_id = done.out.strip()
@@ -660,17 +707,29 @@ class ShellContainerManager:
         if address.rc != 0 or not address.out.strip():
             return b""
         peer = address.out.strip()
-        done = await _docker("logs", "--since", str(int(since)), proxy_name(self.config.egress_network))
-        blocked = []
+        # Both halves of the filter are exact, not approximate (#450 review):
+        # * `--since` keeps the fraction. Docker's `logs --since` accepts it, and a whole-second floor
+        #   would read back up to a second of the *previous* command's refusals as this command's —
+        #   including when Docker hands a freshly created container the address another one just had.
+        # * the peer is matched against the proxy's `BLOCKED <addr>:<port>` field as a whole, not as a
+        #   substring: `172.20.0.5` is a prefix of `172.20.0.55`, so `peer in line` shows one thread a
+        #   sibling's refusals.
+        done = await _docker("logs", "--since", f"{since:.6f}", proxy_name(self.config.egress_network))
+        reasons = []
         for line in (done.out + done.err).splitlines():
-            if line.startswith("BLOCKED ") and peer in line and line not in blocked:
-                blocked.append(line)
-        if not blocked:
+            if not line.startswith(f"BLOCKED {peer}:"):
+                continue
+            # `BLOCKED <client addr:port> <reason>`: the reason starts after the peer field, so a line
+            # for this container is shown without the address the manager already knows.
+            reason = line.split(" ", 2)[2] if len(line.split(" ", 2)) > 2 else line
+            # Deduped by *reason*: eight refused requests to one host are one line for the model, not
+            # eight identical ones.
+            if reason not in reasons:
+                reasons.append(reason)
+        if not reasons:
             return b""
-        # `BLOCKED <client addr:port> <reason>`: the reason starts after the peer field, so a line for
-        # this container is shown without the address the manager already knows.
         note = ("the shell sandbox's egress proxy blocked:\n"
-                + "\n".join(f"  {line.split(' ', 2)[2]}" for line in blocked)
+                + "\n".join(f"  {reason}" for reason in reasons)
                 + f"\n(only {', '.join(sorted(self.config.allow_hosts))} may be reached; see "
                   "OPENBOT_SHELL_DOCKER_ALLOW_HOSTS)")
         return note.encode()
