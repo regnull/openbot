@@ -4,7 +4,8 @@ Covers:
 1. Slack event parsing (DM-only, bot/subtype echoes dropped)
 2. Thread mapping: user creates thread on first message, stays on same thread
 3. /new command creates a fresh thread
-4. Events API webhook: signature validation, url_verification, re-announcement filter
+4. Events API webhook: transport gate (socket_mode rejects), mandatory signing secret in
+   webhook mode, signature validation, url_verification, re-announcement filter
 5. Socket Mode client frame handling (inbound path, no real network)
 6. Async delivery: bot messages in Slack threads are delivered via chat.postMessage
 7. Config validation and settings API round-trip
@@ -33,7 +34,7 @@ from openbot.channels.slack import (
     process_slack_message,
     validate_slack_signature,
 )
-from openbot.db.models import Message, Thread
+from openbot.db.models import Actor, Message, Thread
 
 # ---------------------------------------------------------------------------
 # Slack event parsing tests
@@ -489,53 +490,152 @@ async def test_socket_mode_hello_is_not_acked(services):
 
 
 class TestEventsEndpoint:
-    @pytest.mark.asyncio
-    async def test_events_returns_200_for_valid_message(self, client):
-        payload = {
-            "type": "event_callback",
-            "event": _dm_event_payload("Hello bot", channel="D40000001"),
-        }
-        resp = await client.post("/api/v1/channels/slack/events", json=payload)
-        assert resp.status_code == 200
+    """The Events endpoint is webhook-transport-only and fails closed.
+
+    Covers the advisory GHSA-6rrr-v6m8-8j2h: in Socket Mode an unsigned POST must
+    not be processed, and webhook mode without a signing secret must refuse
+    rather than fall back to unauthenticated handling.
+    """
+
+    @staticmethod
+    def _use_settings(services, **updates):
+        """Point the live services at a settings copy for the request's per-request gate.
+
+        The endpoint reads ``services.settings`` on every call (both keys are
+        runtime tunables), so replacing the settings object here is exactly what a
+        ``PATCH /settings`` would do between two requests.
+        """
+        services.settings = services.settings.model_copy(update=updates)
+
+    async def _assert_no_slack_state(self, services, user_id: str, channel: str):
+        """The gate must not create the actor, the DM thread or a message."""
+        async with services.session_factory() as session:
+            actor = (
+                await session.execute(select(Actor).where(Actor.handle == f"sl_{user_id}"))
+            ).scalar_one_or_none()
+            assert actor is None, "gate created a Slack actor"
+            thread = (
+                await session.execute(select(Thread).where(Thread.external_ref == f"slack:{channel}"))
+            ).scalar_one_or_none()
+            assert thread is None, "gate created a Slack DM thread"
 
     @pytest.mark.asyncio
-    async def test_events_answers_url_verification(self, client):
+    async def test_socket_mode_rejects_unsigned_post_and_creates_nothing(self, client, services):
+        """(a) socket_mode (default), API key set, no signing secret: unsigned POST is refused."""
+        # An API key being configured must not change the outcome: the endpoint is
+        # public (Slack cannot send X-API-Key), so this proves the gate stands alone.
+        self._use_settings(services, openbot_api_key="secret", slack_transport="socket_mode")
+        payload = {
+            "type": "event_callback",
+            "event": _dm_event_payload("Hello bot", channel="D50000001", user="U50000001"),
+        }
+        resp = await client.post("/api/v1/channels/slack/events", json=payload)
+        assert resp.status_code == 404
+        await self._assert_no_slack_state(services, "U50000001", "D50000001")
+
+    @pytest.mark.asyncio
+    async def test_socket_mode_rejects_even_with_a_signing_secret(self, client, services):
+        """Transport alone decides: a stray secret must not re-open the endpoint."""
+        self._use_settings(services, slack_transport="socket_mode", slack_signing_secret="unused-secret")
+        payload = {
+            "type": "event_callback",
+            "event": _dm_event_payload("Hello", channel="D50000002", user="U50000002"),
+        }
+        resp = await client.post("/api/v1/channels/slack/events", json=payload)
+        assert resp.status_code == 404
+        await self._assert_no_slack_state(services, "U50000002", "D50000002")
+
+    @pytest.mark.asyncio
+    async def test_webhook_without_signing_secret_is_refused(self, client, services):
+        """(b) webhook mode with no signing secret fails closed (never processes unsigned)."""
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret=None)
+        payload = {
+            "type": "event_callback",
+            "event": _dm_event_payload("Hello", channel="D50000003", user="U50000003"),
+        }
+        resp = await client.post("/api/v1/channels/slack/events", json=payload)
+        assert resp.status_code == 503
+        assert "signing secret" in resp.text.lower()
+        await self._assert_no_slack_state(services, "U50000003", "D50000003")
+
+    @pytest.mark.asyncio
+    async def test_webhook_without_signing_secret_rejects_url_verification(self, client, services):
+        """The challenge is not exempt: an unverifiable URL must not be confirmed."""
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret=None)
         resp = await client.post(
             "/api/v1/channels/slack/events",
             json={"type": "url_verification", "challenge": "abc123"},
         )
-        assert resp.status_code == 200
-        assert resp.json()["challenge"] == "abc123"
+        assert resp.status_code == 503
+        assert resp.json().get("challenge") is None
 
     @pytest.mark.asyncio
-    async def test_events_rejects_invalid_json(self, client):
+    async def test_webhook_rejects_missing_signature(self, client, services):
+        """(c) webhook mode with a valid secret: an unsigned request is rejected (403)."""
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret="test-signing-secret")
+        payload = {
+            "type": "event_callback",
+            "event": _dm_event_payload("Hello", channel="D50000004", user="U50000004"),
+        }
+        resp = await client.post("/api/v1/channels/slack/events", json=payload)
+        assert resp.status_code == 403
+        assert "signature" in resp.text.lower()
+        await self._assert_no_slack_state(services, "U50000004", "D50000004")
+
+    @pytest.mark.asyncio
+    async def test_events_rejects_invalid_json_after_signature_ok(self, client, services):
+        secret = "test-signing-secret-json"
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret=secret)
+        body = b"not json"
+        ts = str(int(time.time()))
         resp = await client.post(
             "/api/v1/channels/slack/events",
-            content=b"not json",
-            headers={"content-type": "application/json"},
+            content=body,
+            headers={
+                "content-type": "application/json",
+                "X-Slack-Request-Timestamp": ts,
+                "X-Slack-Signature": _sign(secret, ts, body),
+            },
         )
         assert resp.status_code == 400
 
     @pytest.mark.asyncio
     async def test_events_rejects_bad_signature_when_secret_configured(self, client, services):
-        services.settings = services.settings.model_copy(
-            update={"slack_signing_secret": "test-signing-secret"}
-        )
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret="test-signing-secret")
         payload = {
             "type": "event_callback",
-            "event": _dm_event_payload("Hello", channel="D40000002"),
+            "event": _dm_event_payload("Hello", channel="D50000005", user="U50000005"),
         }
         resp = await client.post("/api/v1/channels/slack/events", json=payload)
         assert resp.status_code == 403
         assert "signature" in resp.text.lower()
 
     @pytest.mark.asyncio
+    async def test_events_answers_url_verification_with_valid_signature(self, client, services):
+        secret = "test-signing-secret-uv"
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret=secret)
+        body = json.dumps({"type": "url_verification", "challenge": "abc123"}).encode()
+        ts = str(int(time.time()))
+        resp = await client.post(
+            "/api/v1/channels/slack/events",
+            content=body,
+            headers={
+                "content-type": "application/json",
+                "X-Slack-Request-Timestamp": ts,
+                "X-Slack-Signature": _sign(secret, ts, body),
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["challenge"] == "abc123"
+
+    @pytest.mark.asyncio
     async def test_events_accepts_valid_signature(self, client, services):
+        """(c) webhook mode with a valid secret + signature still processes as before."""
         secret = "test-signing-secret-2"
-        services.settings = services.settings.model_copy(update={"slack_signing_secret": secret})
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret=secret)
         payload = {
             "type": "event_callback",
-            "event": _dm_event_payload("/start", channel="D40000003"),
+            "event": _dm_event_payload("/start", channel="D50000006", user="U50000006"),
         }
         body = json.dumps(payload).encode()
         ts = str(int(time.time()))
@@ -551,17 +651,162 @@ class TestEventsEndpoint:
         assert resp.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_status_endpoint(self, client, services):
+    async def test_runs_endpoint_still_requires_api_key(self, settings, services):
+        """(d) the API-key guard is intact: /api/v1/runs 401s without the key."""
+        from asgi_lifespan import LifespanManager
+        from httpx import ASGITransport, AsyncClient
+
+        from openbot.main import create_app
+
+        settings.openbot_api_key = "secret"
+        app = create_app(settings, services=services)
+        async with LifespanManager(app), AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            assert (await c.get("/api/v1/runs")).status_code == 401
+            assert (await c.get("/api/v1/runs", headers={"X-API-Key": "secret"})).status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_status_reports_disabled_for_socket_mode(self, client, services):
         resp = await client.get("/api/v1/channels/slack/status")
         assert resp.status_code == 200
         body = resp.json()
         assert body["configured"] is False  # no token in test
         assert body["transport"] == "socket_mode"
+        assert body["events_endpoint"] == "disabled"
+
+    @pytest.mark.asyncio
+    async def test_status_reports_misconfigured_webhook_without_secret(self, client, services):
+        """The webhook-without-secret state is visible on /status, not only in the logs."""
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret=None)
+        resp = await client.get("/api/v1/channels/slack/status")
+        assert resp.status_code == 200
+        assert resp.json()["events_endpoint"] == "misconfigured"
+
+    @pytest.mark.asyncio
+    async def test_status_reports_enabled_webhook_with_secret(self, client, services):
+        self._use_settings(services, slack_transport="webhook", slack_signing_secret="s")
+        resp = await client.get("/api/v1/channels/slack/status")
+        assert resp.status_code == 200
+        assert resp.json()["events_endpoint"] == "enabled"
+
+
+class TestSocketModeGateDoesNotResetThread:
+    """The advisory's PoC reset must not work through the gated endpoint.
+
+    The PoC sends ``/new`` to the Events endpoint: the reset sequence clears a
+    known DM thread's ``external_ref`` (see channels/slack.py handle_slack_command)
+    and then starts a fresh thread. With the gate in place the request is refused
+    before any of that, so the pre-existing thread keeps its ``external_ref`` —
+    and no replacement thread appears.
+    """
+
+    @pytest.mark.asyncio
+    async def test_socket_mode_new_post_does_not_clear_external_ref(self, client, services):
+        from openbot.channels.slack import get_or_create_slack_actor, get_or_create_thread
+
+        # Seed the DM thread the attacker knows the id of.
+        async with services.session_factory() as session:
+            actor = await get_or_create_slack_actor(session, "U60000001")
+            thread = await get_or_create_thread(services, session, "D60000001", actor)
+            thread_id = thread.id
+            await session.commit()
+
+        # socket_mode (default): replay the PoC's /new against the Events endpoint.
+        async with services.session_factory() as session:
+            session.add(
+                Message(thread_id=thread_id, sender_kind="external", sender_name="U60000001",
+                        content="Hello bot")
+            )
+            await session.commit()
+
+        payload = {
+            "type": "event_callback",
+            "event": _dm_event_payload("/new", channel="D60000001", user="U60000001"),
+        }
+        resp = await client.post("/api/v1/channels/slack/events", json=payload)
+        assert resp.status_code == 404
+
+        async with services.session_factory() as session:
+            original = await session.get(Thread, thread_id)
+            assert original is not None
+            assert original.external_ref == "slack:D60000001", "the gate let the PoC reset the thread"
+            others = (
+                await session.execute(select(Thread).where(Thread.external_ref == "slack:D60000001"))
+            ).scalars().all()
+            # Exactly one thread still owns the ref: no fresh replacement was created.
+            assert len(others) == 1
+            assert others[0].id == thread_id
+            messages = (
+                await session.execute(select(Message).where(Message.thread_id == thread_id))
+            ).scalars().all()
+            assert [m.content for m in messages] == ["Hello bot"]
+
+    @pytest.mark.asyncio
+    async def test_webhook_without_secret_new_post_does_not_clear_external_ref(self, client, services):
+        """Same PoC via webhook mode with no secret: still refused, ref preserved."""
+        from openbot.channels.slack import get_or_create_slack_actor, get_or_create_thread
+
+        async with services.session_factory() as session:
+            actor = await get_or_create_slack_actor(session, "U60000002")
+            thread = await get_or_create_thread(services, session, "D60000002", actor)
+            thread_id = thread.id
+            await session.commit()
+
+        services.settings = services.settings.model_copy(
+            update={"slack_transport": "webhook", "slack_signing_secret": None}
+        )
+        payload = {
+            "type": "event_callback",
+            "event": _dm_event_payload("/new", channel="D60000002", user="U60000002"),
+        }
+        resp = await client.post("/api/v1/channels/slack/events", json=payload)
+        assert resp.status_code == 503
+
+        async with services.session_factory() as session:
+            row = await session.get(Thread, thread_id)
+            assert row is not None
+            assert row.external_ref == "slack:D60000002", "the gate let the PoC reset the thread"
 
 
 # ---------------------------------------------------------------------------
 # Config tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_webhook_without_secret_warns_at_startup(services, caplog):
+    """start_background wires the visibility: switching to webhook mode with no signing secret
+    must warn at boot, not only refuse each request."""
+    import logging
+
+    from openbot.main import start_background
+
+    services.settings = services.settings.model_copy(
+        update={"slack_bot_token": "xoxb-test", "slack_transport": "webhook", "slack_signing_secret": None}
+    )
+    with caplog.at_level(logging.WARNING, logger="openbot.main"):
+        await start_background(services)
+    assert any(
+        "SLACK_SIGNING_SECRET is unset" in r.getMessage() for r in caplog.records
+    ), caplog.text
+
+
+@pytest.mark.asyncio
+async def test_webhook_with_secret_does_not_warn_at_startup(services, caplog):
+    """No false alarm: a correctly configured webhook transport logs no such warning."""
+    import logging
+
+    from openbot.main import start_background
+
+    services.settings = services.settings.model_copy(
+        update={"slack_bot_token": "xoxb-test", "slack_transport": "webhook", "slack_signing_secret": "s"}
+    )
+    with caplog.at_level(logging.WARNING, logger="openbot.main"):
+        await start_background(services)
+    assert not any(
+        "SLACK_SIGNING_SECRET is unset" in r.getMessage() for r in caplog.records
+    ), caplog.text
 
 
 def test_slack_config_empty_tokens_mean_unset():
