@@ -138,6 +138,33 @@ secret; the sandbox then confines nothing. So this is **not supported as a defau
    and accept a weaker sandbox than the backend's own isolation — documented as "this backend can own your
    host".
 
+**Shipped (this note's follow-up PR).** Options 1 and 2 are not code in this repository (they are choices
+about where you deploy), so what is implemented here is option 3, made explicit rather than implicit:
+
+- `compose.yaml` is **unchanged** and mounts no socket; a plain `docker compose up` therefore never gets the
+  sandbox. `backend/tests/test_compose_shell_optin.py` pins both directions of that — that the base file
+  reaches no socket, and that the override still mounts the one the mode needs — because either alone is
+  satisfiable by an accident.
+- `compose.shell-optin.yaml` is the opt-in, applied only by naming it (`docker compose -f compose.yaml -f
+  compose.shell-optin.yaml up`). It sets `OPENBOT_SHELL_DOCKER=1` and bind-mounts `/var/run/docker.sock`,
+  and its header states the consequence in those words: *this backend can own your host*.
+- **The host-path mapping.** Giving the daemon the socket exposes a real bug rather than just a risk: a bind
+  mount's source is resolved by the daemon against **its own** filesystem, and a containerised backend sees
+  `WORKSPACE_ROOT=/workspace`, so `docker run -v <source>` would mount the *host's* `/workspace` instead of
+  the directory OpenBot serves. `OPENBOT_SHELL_DOCKER_HOST_PATHS` (environment-only, `seen=on-host` pairs,
+  longest prefix wins) is the operator's statement of how the two line up, applied in `to_host()` to the one
+  path that escapes to the daemon — the `-v` source in `_plan` (`shell_container.py`). Mask targets are
+  *container* paths, so they need no translation. The map is part of the plan digest, so changing it remakes
+  the container rather than leaving it running against the old host path.
+- **Two fail-closed refusals.** With a map configured, a workspace path no pair covers is **refused** (`to_host`
+  raises — it never guesses); and if the mode is on, the process is in a container, a daemon is reachable, and
+  no map is configured at all, the server **refuses to start** (`config.py`'s
+  `_shell_docker_in_a_container_needs_a_host_path_map`), naming the setting. Both are about running a command
+  somewhere the operator did not choose; the second would be silent otherwise, since the daemon would happily
+  mount the host's own `/workspace`.
+
+Still not done here: a rootless/remote daemon (option 2) is a deployment choice no code can ship.
+
 ## 7. Which tools are covered
 
 `run_shell` is the main one, and `patch_file` the second — it `exec`s the host `patch(1)`
@@ -184,6 +211,12 @@ container it cannot reach is an error result, never a host fallback.
   workspace is a bind mount and takes whatever the host filesystem allows, and `/tmp` inside the
   container is only as small as the tmpfs makes it.
 - **The host Docker daemon**, if the backend is given the socket, is not confined at all (section 6).
+- **The path a containerised backend mounts from is only as right as its mapping.** The daemon resolves a
+  bind mount's source on the *host*, so with the socket mounted the operator must state the correspondence
+  (`OPENBOT_SHELL_DOCKER_HOST_PATHS`); an uncovered workspace path is refused and a containerised backend
+  with no mapping at all refuses to start (section 6). What that does not do is verify the mapping is
+  *correct*: if it names a host directory that is not the one the backend serves, OpenBot mounts what it was
+  told to.
 - **A configured GitHub credential** (#452), once set: the file is per container, not per command, so every
   `run_shell` command in every container of that server can read the whole token. What confines it is the
   token's own fine-grained repository scope on GitHub's side, not anything OpenBot enforces; unset (the
