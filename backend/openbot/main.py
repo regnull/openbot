@@ -204,6 +204,13 @@ async def start_background(services: Services) -> None:
                 log.info("Slack bot token set but no app-level token; Socket Mode not started (webhook transport available)")
         else:
             log.info("Slack webhook transport selected; Socket Mode not started")
+            if not services.settings.slack_signing_secret:
+                # The Events endpoint fails closed without a secret (api/slack.py), so every
+                # Slack request will be refused. Say so loudly at boot, not only per request.
+                log.warning(
+                    "Slack webhook transport selected but SLACK_SIGNING_SECRET is unset: "
+                    "/api/v1/channels/slack/events refuses every request until it is configured"
+                )
 
 
 async def stop_background(services: Services) -> None:
@@ -372,7 +379,10 @@ def create_app(settings: Settings | None = None, services: Services | None = Non
     # Telegram webhook must be public (Telegram sends updates without our API key).
     # Mounted at /api/v1/channels/telegram/* — no API-key guard.
     app.include_router(telegram_api.router, prefix="/api/v1")
-    # Slack Events API needs the same openness; Discord is gateway-only, so its router is status only.
+    # Slack's Events API endpoint also cannot carry our API key, so it is mounted here too — but it
+    # authenticates itself: the POST is refused unless slack_transport == "webhook" and a signing
+    # secret is set (checked per request; see api/slack.py). Discord is gateway-only, so its router
+    # is status only.
     app.include_router(slack_api.router, prefix="/api/v1")
     app.include_router(discord_api.router, prefix="/api/v1")
 
