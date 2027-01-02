@@ -2,6 +2,8 @@
  *
  * A bot's inbox is unbounded, so the page asks the backend for only the newest slice (`BOT_INBOX_LIMIT`,
  * mirrored by `BOT_INBOX_LIMIT` in `backend/openbot/api/bots.py`) and previews each body as a few lines.
+ * The bound may be raised by the request until the backend's own ceiling (200) — this constant is what the
+ * page asks for, and the server never returns more than its cap however the caller asks.
  */
 
 /** Newest N messages the bot page requests and renders. Kept in step with the backend's query cap. */
@@ -24,6 +26,12 @@ export function previewText(text: string): string {
   return clipped.join("\n");
 }
 
-/** Whether a body has anything hidden by the preview: i.e. the preview differs from the full text.
- * Short bodies render in full with no toggle, so nothing is ever hidden without a way to reveal it. */
-export const previewNeeded = (text: string): boolean => previewText(text) !== (text ?? "");
+/** Whether a body has anything hidden by the preview: i.e. the preview differs from the full text once
+ * trailing whitespace is ignored. Trailing blank lines are invisible to the reader, so a body that ends in
+ * `"\n"` (real bot replies are joined with `"\n\n"`) renders in full with no toggle — otherwise the button
+ * would announce "Show more" while revealing nothing. Short bodies likewise render whole, so nothing is
+ * ever hidden without a way to reveal it. */
+export const previewNeeded = (text: string): boolean => {
+  const full = text ?? "";
+  return previewText(full).replace(/\s+$/, "") !== full.replace(/\s+$/, "");
+};

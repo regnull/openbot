@@ -106,18 +106,25 @@ function InboxRow({ item }: { item: BotInboxItem }) {
   const state = inboxRowState(item);
   const from = item.message?.sender_name ?? (item.kind === "resume" ? "answer" : item.kind);
   const incoming = item.message?.content ?? (item.kind === "resume" ? String(item.payload?.resume ?? "") : "");
+  const stamp = parseTs(item.created_at).toLocaleString();
+  const reply = item.reply;
+  // Sub-minute distinctness matters for the accessible name: rows can share a sender and a displayed minute.
+  const asName = (d: Date) => d.toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
+  const replyAt = reply ? parseTs(reply.created_at || item.created_at) : null;
   return (
     <Card className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
         <Badge tone={state.tone} pulse={state.open}>{state.label}</Badge>
-        <time className="text-faint" dateTime={item.created_at}>{parseTs(item.created_at).toLocaleString()}</time>
+        <time className="text-faint" dateTime={item.created_at}>{stamp}</time>
         <span>{item.thread_kind === "direct" ? "direct post" : <Link className="hover:text-fg hover:underline" to={`/threads/${item.thread_id}`}>from thread</Link>}</span>
         {state.open && <Spinner />}
       </div>
-      <MessageBody text={incoming} label={<span className="font-mono text-xs text-muted">{from} </span>} />
-      {item.reply && (
-        <MessageBody className="rounded-ui border-l-2 border-line bg-sunken/60 px-3 py-2" text={item.reply.content}
-          label={<span className="font-mono text-xs text-muted">{item.reply.sender_name} </span>} />
+      {/* The sender alone repeats across a bot's replies, so the toggle's accessible name carries the row's
+          own timestamp too — otherwise every row on the page offers the same "Show more". */}
+      <MessageBody text={incoming} who={`${from}, ${asName(parseTs(item.created_at))}`} label={<span className="font-mono text-xs text-muted">{from} </span>} />
+      {reply && (
+        <MessageBody className="rounded-ui border-l-2 border-line bg-sunken/60 px-3 py-2" text={reply.content} who={`${reply.sender_name}, ${asName(replyAt ?? parseTs(item.created_at))}`}
+          label={<span className="font-mono text-xs text-muted">{reply.sender_name} </span>} />
       )}
       {item.last_error && <div className="text-xs text-danger">{item.last_error}</div>}
     </Card>

@@ -46,6 +46,15 @@ describe("messagePreview", () => {
     expect(previewNeeded(oneLine)).toBe(true);
     expect(previewText(oneLine).length).toBeLessThan(oneLine.length);
   });
+
+  it("wants no toggle when all that is hidden is an invisible trailing newline", () => {
+    // Real bot replies are joined with "\n\n", so bodies ending in a blank line are common; expanding them
+    // would reveal nothing visible, so the toggle must not appear at all.
+    expect(previewNeeded("a\nb\nc\n")).toBe(false);
+    expect(previewNeeded("a\nb\nc")).toBe(false);
+    expect(previewNeeded("a\n\n\n")).toBe(false);
+    expect(previewNeeded("a\nb\nc\nd")).toBe(true);        // a genuinely hidden 4th line still toggles
+  });
 });
 
 describe("MessageBody", () => {
@@ -85,5 +94,45 @@ describe("MessageBody", () => {
   it("keeps the sender label with the collapsed preview", () => {
     mount("a\nb\nc\nd\ne", <span>Eng </span>);
     expect(el.textContent).toContain("Eng");
+  });
+
+  it("offers no toggle for a body whose only hidden content is a trailing blank line", () => {
+    // Real bot replies are joined with "\n\n", so a short reply commonly ends in a blank line. The clamp
+    // hides that newline, but expanding would reveal nothing visible, so no toggle may appear.
+    mount("All done, sir.\n\n");
+    expect(el.querySelector("button")).toBeNull();
+    expect(el.textContent).toContain("All done, sir.");
+    el.remove();
+
+    mount("one\ntwo\nthree\n");          // exactly PREVIEW_LINES visible lines, plus a trailing newline
+    expect(el.querySelector("button")).toBeNull();
+    expect(el.textContent).toContain("three");
+    el.remove();
+
+    mount("one\ntwo\nthree\nfour");      // a genuinely hidden 4th line still gets its toggle
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("gives each row's toggle a distinct accessible name", () => {
+    el = document.createElement("div");
+    document.body.appendChild(el);
+    root = createRoot(el);
+    act(() => {
+      root.render(
+        <>
+          <MessageBody text={"one\ntwo\nthree\nfour"} who="Eng" />
+          <MessageBody text={"alpha\nbeta\ngamma\ndelta"} who="Reviewer" />
+        </>,
+      );
+    });
+    const names = Array.from(el.querySelectorAll("button")).map((b) => b.getAttribute("aria-label"));
+    expect(names).toHaveLength(2);
+    expect(names[0]).toBe("Show more: Eng");
+    expect(names[1]).toBe("Show more: Reviewer");
+    expect(new Set(names).size).toBe(2);                 // not a run of identical "Show more" buttons
+    act(() => { (el.querySelectorAll("button")[0] as HTMLButtonElement).click(); });
+    const first = el.querySelectorAll("button")[0];
+    expect(first.getAttribute("aria-label")).toBe("Show less: Eng");   // the name tracks the state
+    expect(first.getAttribute("aria-expanded")).toBe("true");
   });
 });

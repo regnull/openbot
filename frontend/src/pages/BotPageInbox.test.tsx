@@ -21,9 +21,9 @@ const message = (id: string, content: string): Message => ({
   id, thread_id: "t1", sender_actor_id: "you", sender_kind: "user", sender_name: "You", content,
   mentions: [], hop: 0, run_id: null, metadata: {}, created_at: "2026-01-01T00:00:00Z",
 });
-const item = (id: string, content: string): BotInboxItem => ({
+const item = (id: string, content: string, createdAt = "2026-01-01T00:00:00Z"): BotInboxItem => ({
   id, actor_id: "b1", thread_id: "t1", kind: "message", message_id: `m-${id}`, run_id: null, payload: {},
-  status: "done", attempts: 1, last_error: null, created_at: "2026-01-01T00:00:00Z", processed_at: null,
+  status: "done", attempts: 1, last_error: null, created_at: createdAt, processed_at: null,
   message: message(`m-${id}`, content), thread_kind: "direct", run_status: "completed", reply: null,
 });
 
@@ -81,5 +81,29 @@ describe("BotPage inbox bounds and previews messages", () => {
     expect(text()).toContain("line 11");
     act(() => { el.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')!.click(); });
     expect(text()).not.toContain("line 11");
+  });
+
+  it("names each row's toggle distinctly, so a page of previews is not a run of identical buttons", async () => {
+    const long = (word: string) => Array.from({ length: 12 }, (_, i) => `${word} ${i}`).join("\n");
+    const withReply = { ...item("2", long("beta"), "2026-01-01T06:00:00Z"), reply: { ...message("r2", long("gamma")), created_at: "2026-01-01T06:00:30Z" } };
+    items = [
+      item("1", long("alpha"), "2026-01-01T00:00:00Z"),
+      withReply,
+    ];
+    await render();
+    await until(() => el.querySelectorAll('button[aria-expanded="false"]').length === 3, "three toggles");
+    const names = Array.from(el.querySelectorAll('button[aria-expanded="false"]'))
+      .map((b) => b.getAttribute("aria-label"));
+    expect(new Set(names).size).toBe(3);                 // row 1, row 2, and row 2's reply all differ
+    expect(names.every((n) => n?.startsWith("Show more: "))).toBe(true);
+    expect(names.some((n) => n?.includes("You,"))).toBe(true);   // the incoming side is named for the sender
+  });
+
+  it("offers no toggle when a body's only hidden content is a trailing blank line", async () => {
+    // Bot replies are joined with "\n\n", so the last line is blank; expanding that shows nothing new.
+    items = [item("1", "first\nsecond\nthird\n")];
+    await render();
+    await until(() => text().includes("third"), "body rendered");
+    expect(el.querySelector("button[aria-expanded]")).toBeNull();
   });
 });
