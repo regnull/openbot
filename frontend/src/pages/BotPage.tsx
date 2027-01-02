@@ -6,7 +6,9 @@ import type { BotInboxItem } from "../api/types";
 import BotIcon from "../components/BotIcon";
 import { Badge, Button, Card, EmptyState, ErrorText, Hint, Kbd, Spinner, Textarea } from "../components/ui";
 import { ChevronLeftIcon } from "../components/icons";
+import MessageBody from "../components/MessageBody";
 import { hasOpenItems, inboxRowState, purgeSummary } from "../lib/botInbox";
+import { BOT_INBOX_LIMIT } from "../lib/messagePreview";
 import { parseTs } from "../lib/time";
 import BotEditorPage from "./BotEditorPage";
 import { modKey } from "../lib/shortcuts";
@@ -71,7 +73,7 @@ function InboxTab({ botId }: { botId: string }) {
   const [text, setText] = useState("");
   const inbox = useQuery({
     queryKey: ["bot-inbox", botId],
-    queryFn: () => Api.getBotInbox(botId),
+    queryFn: () => Api.getBotInbox(botId, BOT_INBOX_LIMIT),
     // The event stream is per thread and an inbox spans many, so poll while anything is in flight.
     refetchInterval: (q) => (hasOpenItems(q.state.data ?? []) ? 3000 : false),
   });
@@ -103,6 +105,7 @@ function InboxTab({ botId }: { botId: string }) {
 function InboxRow({ item }: { item: BotInboxItem }) {
   const state = inboxRowState(item);
   const from = item.message?.sender_name ?? (item.kind === "resume" ? "answer" : item.kind);
+  const incoming = item.message?.content ?? (item.kind === "resume" ? String(item.payload?.resume ?? "") : "");
   return (
     <Card className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
@@ -111,8 +114,11 @@ function InboxRow({ item }: { item: BotInboxItem }) {
         <span>{item.thread_kind === "direct" ? "direct post" : <Link className="hover:text-fg hover:underline" to={`/threads/${item.thread_id}`}>from thread</Link>}</span>
         {state.open && <Spinner />}
       </div>
-      <div className="whitespace-pre-wrap font-sans text-[13px] leading-relaxed"><span className="font-mono text-xs text-muted">{from} </span>{item.message?.content ?? (item.kind === "resume" ? String(item.payload?.resume ?? "") : "")}</div>
-      {item.reply && <div className="whitespace-pre-wrap rounded-ui border-l-2 border-line bg-sunken/60 px-3 py-2 font-sans text-[13px] leading-relaxed"><span className="font-mono text-xs text-muted">{item.reply.sender_name} </span>{item.reply.content}</div>}
+      <MessageBody text={incoming} label={<span className="font-mono text-xs text-muted">{from} </span>} />
+      {item.reply && (
+        <MessageBody className="rounded-ui border-l-2 border-line bg-sunken/60 px-3 py-2" text={item.reply.content}
+          label={<span className="font-mono text-xs text-muted">{item.reply.sender_name} </span>} />
+      )}
       {item.last_error && <div className="text-xs text-danger">{item.last_error}</div>}
     </Card>
   );

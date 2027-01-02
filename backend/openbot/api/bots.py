@@ -214,6 +214,13 @@ async def delete_bot(bot_id: str, session: AsyncSession = Depends(get_session),
 
 # --- inbox --------------------------------------------------------------------------------------------------
 
+# A bot's inbox is unbounded history (it can grow forever), so the page is served only the newest slice:
+# the operator looks at recent activity, not the full log. The cap is enforced in the query below, not in
+# the browser, so the response payload is bounded too. Callers may ask for less (and a test pins the
+# bounds), but never more than this.
+BOT_INBOX_LIMIT = 100
+
+
 async def _bot_inbox_rows(session: AsyncSession, bot: Actor, items: list[InboxItem]) -> list[BotInboxItemOut]:
     msg_ids = [i.message_id for i in items if i.message_id]
     run_ids = [i.run_id for i in items if i.run_id]
@@ -239,8 +246,10 @@ async def _bot_inbox_rows(session: AsyncSession, bot: Actor, items: list[InboxIt
 
 
 @router.get("/{bot_id}/inbox", response_model=list[BotInboxItemOut])
-async def bot_inbox(bot_id: str, limit: int = Query(100, ge=1, le=200), session: AsyncSession = Depends(get_session)):
-    """The bot's mailbox as the operator sees it: every item, newest first, with the run's status and reply."""
+async def bot_inbox(bot_id: str, limit: int = Query(BOT_INBOX_LIMIT, ge=1, le=200),
+                    session: AsyncSession = Depends(get_session)):
+    """The bot's mailbox as the operator sees it: the newest `limit` items, newest first, with the run's
+    status and reply. The inbox grows without bound, so the query caps the slice (`BOT_INBOX_LIMIT`)."""
     bot = await _get_bot_or_404(session, bot_id)
     items = (await session.execute(select(InboxItem).where(InboxItem.actor_id == bot.id)
                                    .order_by(InboxItem.created_at.desc()).limit(limit))).scalars().all()
