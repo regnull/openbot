@@ -189,6 +189,41 @@ async def test_bot_inbox_lists_newest_first_across_threads(client, services):
     assert {r["thread_kind"] for r in rows} == {"direct", "chat"}
 
 
+async def test_bot_inbox_serves_only_the_newest_hundred(client, services):
+    """A bot's inbox grows without bound, so the endpoint serves only the newest slice. 125 stored items
+    come back as 100, newest first: the cap is enforced in the query, so the response payload is bounded
+    and the page never ships the full history."""
+    from datetime import timedelta
+
+    from openbot.api.bots import BOT_INBOX_LIMIT
+    from openbot.db.models import InboxItem, utcnow
+    bot = (await client.post("/api/v1/bots", json=BOT)).json()
+    base = utcnow()
+    # created_at ascends with the index, so index N-1 is the very newest and index 0 the oldest.
+    # InboxItem has no FK on thread_id, so the rows stand on their own for this query.
+    async with services.session_factory() as session:
+        session.add_all([
+            InboxItem(actor_id=bot["id"], thread_id="t", kind="message", status="done",
+                      payload={"n": i}, created_at=base + timedelta(seconds=i))
+            for i in range(BOT_INBOX_LIMIT + 25)
+        ])
+        await session.commit()
+    rows = (await client.get(f"/api/v1/bots/{bot['id']}/inbox")).json()
+    assert len(rows) == BOT_INBOX_LIMIT                                 # capped, not 125
+    stamps = [r["created_at"] for r in rows]
+    assert stamps == sorted(stamps, reverse=True)                       # newest first
+    assert rows[0]["payload"] == {"n": BOT_INBOX_LIMIT + 24}            # the newest survives, the oldest 25 are dropped
+    assert {r["payload"]["n"] for r in rows} == set(range(25, BOT_INBOX_LIMIT + 25))
+
+
+async def test_bot_inbox_limit_is_query_bounded(client, services):
+    """Callers may narrow the slice but never widen it past the cap: `limit` is validated at the boundary."""
+    bot = (await client.post("/api/v1/bots", json=BOT)).json()
+    assert (await client.get(f"/api/v1/bots/{bot['id']}/inbox?limit=5")).status_code == 200
+    assert (await client.get(f"/api/v1/bots/{bot['id']}/inbox?limit=0")).status_code == 422
+    assert (await client.get(f"/api/v1/bots/{bot['id']}/inbox?limit=500")).status_code == 422
+
+
 # --- bot memory --------------------------------------------------------------------------------------------
 
 async def test_list_and_delete_bot_memories(client, services):

@@ -6,7 +6,9 @@ import type { BotInboxItem } from "../api/types";
 import BotIcon from "../components/BotIcon";
 import { Badge, Button, Card, EmptyState, ErrorText, Hint, Kbd, Spinner, Textarea } from "../components/ui";
 import { ChevronLeftIcon } from "../components/icons";
+import MessageBody from "../components/MessageBody";
 import { hasOpenItems, inboxRowState, purgeSummary } from "../lib/botInbox";
+import { BOT_INBOX_LIMIT } from "../lib/messagePreview";
 import { parseTs } from "../lib/time";
 import BotEditorPage from "./BotEditorPage";
 import { modKey } from "../lib/shortcuts";
@@ -71,7 +73,7 @@ function InboxTab({ botId }: { botId: string }) {
   const [text, setText] = useState("");
   const inbox = useQuery({
     queryKey: ["bot-inbox", botId],
-    queryFn: () => Api.getBotInbox(botId),
+    queryFn: () => Api.getBotInbox(botId, BOT_INBOX_LIMIT),
     // The event stream is per thread and an inbox spans many, so poll while anything is in flight.
     refetchInterval: (q) => (hasOpenItems(q.state.data ?? []) ? 3000 : false),
   });
@@ -103,16 +105,27 @@ function InboxTab({ botId }: { botId: string }) {
 function InboxRow({ item }: { item: BotInboxItem }) {
   const state = inboxRowState(item);
   const from = item.message?.sender_name ?? (item.kind === "resume" ? "answer" : item.kind);
+  const incoming = item.message?.content ?? (item.kind === "resume" ? String(item.payload?.resume ?? "") : "");
+  const stamp = parseTs(item.created_at).toLocaleString();
+  const reply = item.reply;
+  // Sub-minute distinctness matters for the accessible name: rows can share a sender and a displayed minute.
+  const asName = (d: Date) => d.toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
+  const replyAt = reply ? parseTs(reply.created_at || item.created_at) : null;
   return (
     <Card className="space-y-2">
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
         <Badge tone={state.tone} pulse={state.open}>{state.label}</Badge>
-        <time className="text-faint" dateTime={item.created_at}>{parseTs(item.created_at).toLocaleString()}</time>
+        <time className="text-faint" dateTime={item.created_at}>{stamp}</time>
         <span>{item.thread_kind === "direct" ? "direct post" : <Link className="hover:text-fg hover:underline" to={`/threads/${item.thread_id}`}>from thread</Link>}</span>
         {state.open && <Spinner />}
       </div>
-      <div className="whitespace-pre-wrap font-sans text-[13px] leading-relaxed"><span className="font-mono text-xs text-muted">{from} </span>{item.message?.content ?? (item.kind === "resume" ? String(item.payload?.resume ?? "") : "")}</div>
-      {item.reply && <div className="whitespace-pre-wrap rounded-ui border-l-2 border-line bg-sunken/60 px-3 py-2 font-sans text-[13px] leading-relaxed"><span className="font-mono text-xs text-muted">{item.reply.sender_name} </span>{item.reply.content}</div>}
+      {/* The sender alone repeats across a bot's replies, so the toggle's accessible name carries the row's
+          own timestamp too — otherwise every row on the page offers the same "Show more". */}
+      <MessageBody text={incoming} who={`${from}, ${asName(parseTs(item.created_at))}`} label={<span className="font-mono text-xs text-muted">{from} </span>} />
+      {reply && (
+        <MessageBody className="rounded-ui border-l-2 border-line bg-sunken/60 px-3 py-2" text={reply.content} who={`${reply.sender_name}, ${asName(replyAt ?? parseTs(item.created_at))}`}
+          label={<span className="font-mono text-xs text-muted">{reply.sender_name} </span>} />
+      )}
       {item.last_error && <div className="text-xs text-danger">{item.last_error}</div>}
     </Card>
   );

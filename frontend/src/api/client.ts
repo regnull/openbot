@@ -5,6 +5,7 @@ export interface ScheduledMessage { id: string; thread_id: string; content: stri
 
 export interface AttachmentIn { url: string; name?: string; }
 import { ApiError, backendUnavailableEvent, isBackendUnavailable } from "./errors";
+import { BOT_INBOX_LIMIT } from "../lib/messagePreview";
 
 export { ApiError } from "./errors";
 
@@ -45,7 +46,7 @@ export const Api = {
   createBot: (b: BotInput) => api<Bot>("/bots", { method: "POST", json: b }),
   updateBot: (id: string, b: Partial<BotInput>) => api<Bot>(`/bots/${id}`, { method: "PATCH", json: b }),
   deleteBot: (id: string) => api<void>(`/bots/${id}`, { method: "DELETE" }),
-  getBotInbox: (id: string) => api<BotInboxItem[]>(`/bots/${id}/inbox`),
+  getBotInbox: (id: string, limit = BOT_INBOX_LIMIT) => api<BotInboxItem[]>(`/bots/${id}/inbox?limit=${limit}`),
   postBotInbox: (id: string, content: string) => api<BotInboxItem>(`/bots/${id}/inbox`, { method: "POST", json: { content } }),
   purgeBot: (id: string) => api<PurgeResult>(`/bots/${id}/purge`, { method: "POST" }),
   listBotMemories: (id: string) => api<BotMemory[]>(`/bots/${id}/memories`),
