@@ -414,7 +414,47 @@ def _pool(config: ShellDockerConfig) -> list[str]:
     """
     return [f"cpus={config.cpus:g}", f"memory={config.memory}", f"pids={config.pids_limit}",
             f"user={config.uid}:{config.gid}", "caps=ALL+CHOWN,FOWNER,SETUID,SETGID",
-            "nnp=1", sandbox_env_pool_entry(config)]
+            "nnp=1", sandbox_env_pool_entry(config),
+            # The mount source is translated through this map, so a container made under one map must
+            # not keep serving after the map changes: it would be running against the old host path
+            # while the operator believes the new one applies (#145, design note section 6).
+            "host_paths=" + ",".join(f"{seen}={host}" for seen, host in config.host_paths)]
+
+
+def to_host(path: Path, config: ShellDockerConfig) -> Path:
+    """Translate a path this server sees into the path the Docker daemon resolves the *same* file at.
+
+    The one place this matters is the source of the workspace bind mount (`_plan` below): `docker run
+    -v <source>:<target>` is sent to the daemon, and the daemon resolves `<source>` against **its own**
+    filesystem. Until this feature (#145, design note section 6) the two were assumed to be the same
+    machine, which is true when the backend runs on the host — but a backend **in a container** given
+    the host's Docker socket sees `WORKSPACE_ROOT=/workspace`, and the daemon would then mount the
+    *host's* `/workspace` rather than the directory OpenBot serves. `host_paths` is the operator's
+    statement of how the two line up, and this is where it is applied.
+
+    Longest prefix wins, so an operator can map a parent and refine one directory inside it. A path
+    that matches no mapping is refused rather than passed through when a mapping is configured at all:
+    with a map given, "this path is on the host too" is an assumption this server has no right to
+    make, and getting it wrong mounts the operator's own directory. With *no* mapping configured the
+    path is returned unchanged, which is the host case (and what an unstubbed unit test exercises)."""
+    if not config.host_paths:
+        return path
+    target = str(path)
+    best: tuple[int, str, str] | None = None
+    for seen, host in config.host_paths:
+        matches = target == seen or target.startswith(f"{seen.rstrip('/')}/")
+        if matches and (best is None or len(seen) > best[0]):
+            best = (len(seen), seen, host)
+    if best is None:
+        raise ShellContainerError(
+            f"{target} is not under any OPENBOT_SHELL_DOCKER_HOST_PATHS mapping "
+            f"({', '.join(f'{seen}={host}' for seen, host in config.host_paths)}), so there is no way "
+            "to tell Docker which host path to mount for this thread's workspace; add a mapping for it "
+            "(see the shell-sandbox manual's section on the host Docker socket)")
+    _, seen, host = best
+    # PR #145: the mount *source* is translated onto the Docker host before it is handed to the daemon.
+    tail = target[len(seen):].lstrip("/")
+    return Path(host if not tail else f"{host.rstrip('/')}/{tail}")
 
 
 def _proxy_env(config: ShellDockerConfig) -> list[str]:
@@ -747,7 +787,7 @@ def _plan(config: ShellDockerConfig, thread_id: str, root: Path,
             # of the label is what says "an OpenBot server made this": the sweep reads it back and
             # removes nothing it cannot attribute, so an empty value is a container no sweep touches.
             "--label", f"{OWNER_LABEL}={_label_value(config.owner)}",
-            "-v", f"{root}:{WORKSPACE}", "-w", WORKSPACE,
+            "-v", f"{to_host(root, config)}:{WORKSPACE}", "-w", WORKSPACE,
             # The cgroup ceilings (#451). Part of the create, because they cannot be changed on a
             # running container; part of the digest above, so a changed limit remakes it.
             *_limit_args(config),
