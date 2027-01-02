@@ -1,0 +1,26 @@
+# OPT-IN: give the backend container the host's Docker socket, so the shell sandbox can start its
+# per-thread command containers (design note section 6, issue #145). Applied *in addition* to the
+# base file, explicitly:
+#
+#   OPENBOT_HOST_WORKSPACE="$PWD/workspace" \
+#     docker compose -f compose.yaml -f compose.shell-optin.yaml up --build
+#
+# STATED PLAINLY: this backend can own your host. Anything that can talk to dockerd can start a
+# privileged container, mount / and read every secret, so the shell sandbox confines nothing here —
+# the socket *is* the host. That is why this never lives in compose.yaml: it is reached only by naming
+# this file with `-f`, which is what keeps a plain `docker compose up` free of the socket.
+#
+# OPENBOT_HOST_WORKSPACE is required and must be the absolute *host* path of the directory the base
+# file bind-mounts at /workspace (default `./workspace`, so usually "$PWD/workspace"). The daemon
+# resolves a bind mount's source on the *host*, so OpenBot is told how its /workspace lines up with
+# yours through OPENBOT_SHELL_DOCKER_HOST_PATHS; without that mapping the daemon would mount the
+# *host's* /workspace — a path you never meant to expose — so the backend refuses to start rather than
+# run a command somewhere the operator did not choose.
+services:
+  backend:
+    environment:
+      OPENBOT_SHELL_DOCKER: "1"
+      OPENBOT_SHELL_DOCKER_HOST_PATHS: "/workspace=${OPENBOT_HOST_WORKSPACE:?set OPENBOT_HOST_WORKSPACE to the absolute host path of the directory compose.yaml mounts at /workspace}"
+    volumes:
+      # The one thing this file is for. rw, because starting a container is not a read.
+      - /var/run/docker.sock:/var/run/docker.sock
