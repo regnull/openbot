@@ -119,6 +119,30 @@ the file tools use. A command's working directory is relative to that mount, unc
   **state directory**, which would expose the database and `secret.key`. A configured hidden
   name that resolves to no path at all is refused too, rather than starting a container that
   appears to hide it and does not. All of these come back as `error: ...`.
+- **Where the daemon resolves that mount from.** A bind mount's source is resolved by the Docker
+  daemon against **its own** filesystem. When the backend runs on the host the two are the same
+  machine and there is nothing to say. When the backend itself runs in a container holding the host
+  socket (see [The host Docker socket](#the-host-docker-socket)), they are not, and the source must be
+  translated — otherwise the daemon mounts the *host's* `/workspace` rather than the directory
+  OpenBot serves. `OPENBOT_SHELL_DOCKER_HOST_PATHS` is how the operator states the correspondence
+  (below). With it set, a workspace path no pair covers is **refused**; with the socket mounted and no
+  mapping configured at all, the server **refuses to start**.
+
+### Mapping container paths to host paths
+
+`OPENBOT_SHELL_DOCKER_HOST_PATHS` is a comma-separated list of `seen=on-host` pairs, both sides
+absolute: the path as *this backend* sees it, and the path the **Docker daemon** sees the same
+directory at. The longest matching prefix wins, so a pair can refine a directory inside a broader one,
+and a path that matches none is refused rather than passed through unchanged:
+
+```sh
+OPENBOT_SHELL_DOCKER_HOST_PATHS=/workspace=/srv/openbot/workspace
+```
+
+With no pairs set — the default, and the case for a backend on the host — the daemon is assumed to see
+the same paths, and a mount source is used exactly as the backend sees it. This is needed only when
+the backend is containerised with the host socket; `compose.shell-optin.yaml` sets it for you from
+`OPENBOT_HOST_WORKSPACE`.
 
 ## The image
 
@@ -354,20 +378,35 @@ gives the backend — and therefore any bot — control of the host.** Anything 
 `dockerd` can start a privileged container, mount `/` and read every secret, and the sandbox
 then confines nothing.
 
-For that reason the host socket is **not a default and is not shipped in `compose.yaml`.**
-The recommended setup is to **run the backend on the host** and put only the command
-containers in Docker, so no socket lives inside a container and the sandbox is real. The
-alternatives are a rootless Docker or a dedicated remote daemon on a separate host reached
-over a scoped endpoint, or — for people who accept a weaker sandbox than the backend's own
-isolation — the host socket explicitly opted in, which OpenBot treats as *"this backend can
-own your host."*
+For that reason the host socket is **not a default**: it is not in `compose.yaml` and a plain
+`docker compose up` never mounts it. The recommended setup is to **run the backend on the host** and
+put only the command containers in Docker, so no socket lives inside a container and the sandbox is
+real. The other ways to have both, in rough order of how much they confine:
 
-> This creates a tension worth knowing about: a backend **in Docker** (the
-> [Backend in Docker](../../README.md#backend-in-docker) setup) needs the host Docker socket to
-> start the command containers, and that socket is not shipped in `compose.yaml`. So a stock
-> containerised backend does **not** get the sandbox; opting in to the socket gives you the
-> sandbox only in name, since the socket gives the backend the host. Run the backend on the host
-> for a sandbox that means something.
+- a rootless Docker or a dedicated remote daemon on a separate host reached over a scoped endpoint;
+- **the host socket explicitly opted in**, for people who accept that the sandbox then confines
+  nothing against the backend itself. OpenBot treats this as *"this backend can own your host"* and
+  ships it as a separate, opt-in file — `compose.shell-optin.yaml` — that you name yourself:
+
+  ```bash
+  OPENBOT_HOST_WORKSPACE="$PWD/workspace" \
+    docker compose -f compose.yaml -f compose.shell-optin.yaml up --build
+  ```
+
+  It mounts the socket and, through `OPENBOT_SHELL_DOCKER_HOST_PATHS`, tells OpenBot where its
+  `/workspace` lives on the host (see [Mapping container paths to host
+  paths](#mapping-container-paths-to-host-paths)). `OPENBOT_HOST_WORKSPACE` is required rather than
+  defaulted, so the host path is stated rather than guessed.
+
+> **Why the mapping matters, and a refusal you may meet.** The daemon resolves a bind mount's source
+> on the *host*, so a containerised backend holding the socket must be told how its paths line up. A
+> plain `docker compose up` does not get the sandbox at all — with the mode on but no reachable
+> daemon (or no mapping to say where paths live) every `run_shell` and `patch_file` returns an
+> `error:` rather than falling back to running on the host. And if the mode is on, the backend is in a
+> container, a daemon *is* reachable, and no mapping is configured, the server **refuses to start**
+> rather than start its containers against a path you did not choose: set
+> `OPENBOT_SHELL_DOCKER_HOST_PATHS`, or use `compose.shell-optin.yaml`, which does it for you.
+
 
 ## Where to go next
 

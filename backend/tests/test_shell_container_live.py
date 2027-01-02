@@ -1478,3 +1478,56 @@ async def test_the_diff_text_is_absent_from_the_containers_records(thread):
     # And the running container's process table does not carry it either.
     ps = await run(thread, "tr '\\0' ' ' < /proc/1/cmdline; ps -eo args 2>/dev/null | head -20")
     assert marker not in text(ps), "the diff text is visible in the container's process list"
+
+
+# --- the host-path map, on the real wire (#145, design note section 6) -------------------------------
+
+async def test_the_host_path_map_decides_which_directory_the_daemon_mounts(tmp_path):
+    """The live half of the mapping, and the half no unit test can show.
+
+    `docker run -v <source>:<target>` sends *source* to the daemon, which resolves it against **its
+    own** filesystem, so the translation has to survive the wire. Here the workspace the manager
+    believes in (`workspace_root`) holds `inside.txt`, while the mapping sends the mount source to a
+    *second* directory holding `marker.txt`: only the second may appear in the container, which proves
+    the daemon mounted the translated path rather than the path this process sees.
+    """
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "inside.txt").write_text("inside\n")
+    host_dir = tmp_path / "host-dir"
+    host_dir.mkdir()
+    (host_dir / "marker.txt").write_text("marker\n")
+
+    manager = sc.ShellContainerManager(ShellDockerConfig(
+        image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=(),
+        host_paths=((str(workspace.resolve()), str(host_dir.resolve())),)))
+    thread_id = f"live-{os.urandom(4).hex()}"
+    try:
+        result = await manager.run(thread_id=thread_id, workspace_root=workspace,
+                                   command="ls", timeout=60)
+    finally:
+        await manager.remove(thread_id)
+    assert result.exit_code == 0, text(result)
+    assert out(result).split() == ["marker.txt"], \
+        "the daemon did not mount the mapped host path"
+
+
+async def test_an_unmapped_workspace_fails_closed_with_a_mapping_set(tmp_path):
+    """The other direction on the real wire: with a mapping configured, a workspace no pair covers is
+    refused *by the manager* — a `ShellContainerError` naming the setting, never a mount of some host
+    path nobody asked for, and no container started."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "inside.txt").write_text("inside\n")
+    manager = sc.ShellContainerManager(ShellDockerConfig(
+        image=IMAGE, uid=str(os.getuid()), gid=str(os.getgid()), hidden_files=(),
+        host_paths=(("/some/other/place", str(tmp_path)),)))
+    thread_id = f"live-{os.urandom(4).hex()}"
+    try:
+        with pytest.raises(sc.ShellContainerError, match="OPENBOT_SHELL_DOCKER_HOST_PATHS"):
+            await manager.run(thread_id=thread_id, workspace_root=workspace,
+                              command="ls", timeout=60)
+        assert docker("inspect", sc.container_name(thread_id), check=False).returncode != 0, \
+            "a container was started for a workspace the mapping does not cover"
+    finally:
+        await manager.remove(thread_id)

@@ -287,10 +287,28 @@ Bots work in `./workspace`, and state is in a Docker volume (`openbot-data`). Se
 if 8000 is taken. Shell commands still have network access. On Linux, create `./workspace`
 yourself before the first start, or Docker creates it owned by root.
 
-> A backend in Docker needs the host Docker socket to start the command containers, and that
-> socket is not shipped here — so shell commands in this setup do **not** get the
-> [shell sandbox](docs/user-manual/shell-sandbox.md). Run the backend on the host if you want
-> that confinement.
+> A backend in Docker needs the host Docker socket to start the command containers, and that socket is
+> **not** part of this file. Shell commands in the plain `docker compose up` above therefore do
+> **not** get the [shell sandbox](docs/user-manual/shell-sandbox.md) — they cannot reach a daemon to
+> start their container in.
+>
+> To have the sandbox *and* the backend in Docker, opt in to the socket explicitly, by naming the
+> second file — and read what it means first:
+>
+> ```bash
+> OPENBOT_HOST_WORKSPACE="$PWD/workspace" \
+>   docker compose -f compose.yaml -f compose.shell-optin.yaml up --build
+> ```
+>
+> `compose.shell-optin.yaml` mounts `/var/run/docker.sock` into the backend and tells OpenBot how its
+> `/workspace` lines up with the host's (`OPENBOT_SHELL_DOCKER_HOST_PATHS`, with
+> `OPENBOT_HOST_WORKSPACE` required so the host path is stated rather than guessed). **This backend can
+> own your host:** anything that can talk to `dockerd` can start a privileged container and mount `/`,
+> so the shell sandbox confines nothing against the server that holds the socket. That is exactly why it
+> is a separate file named with `-f` and not part of `compose.yaml`. Without a mapping — a containerised
+> backend holding the socket and nothing saying where its paths live on the host — OpenBot refuses to
+> start rather than mount the host's `/workspace`. See [The host Docker
+> socket](docs/user-manual/shell-sandbox.md#the-host-docker-socket).
 
 ## Demo walkthrough
 
@@ -356,8 +374,11 @@ For how these pieces fit together inside the backend, see [docs/architecture.md]
   and only a minimal environment — not the server's, not your provider keys. It is **not** a full
   confinement: the container shares the kernel, the thread's working directory is a shared bind
   mount, and the file tools, MCP servers and CLI bots still run as the server (as do
-  `http_request`/`fetch_url`). Only a backend running on the host gets the sandbox; one running in
-  Docker needs the host socket, which is not shipped. Without it,
+  `http_request`/`fetch_url`). A backend running on the host gets the sandbox against the host's own
+  daemon; one in Docker gets it only by mounting the host socket via
+  [`compose.shell-optin.yaml`](#backend-in-docker), which is **not** part of `compose.yaml` and means
+  the backend can own your host (see [The host Docker
+  socket](docs/user-manual/shell-sandbox.md#the-host-docker-socket)). Without either,
   `run_shell` runs on the host as before — as the server user, or as `SHELL_USER` with a minimal
   environment. See [Running shell commands in a container](#running-shell-commands-in-a-container)
   and the [shell sandbox](docs/user-manual/shell-sandbox.md).
@@ -415,6 +436,7 @@ OPENBOT_SHELL_DOCKER_IMAGE=ghcr.io/regnull/openbot-shell:latest  # any image wit
 OPENBOT_SHELL_DOCKER_UID=1000     # uid the command runs as; defaults to the server's
 OPENBOT_SHELL_DOCKER_GID=1000     # gid the command runs as; defaults to the server's
 OPENBOT_SHELL_DOCKER_HIDDEN_FILES=secret.key,.env # extra workspace files to mask; comma-separated
+OPENBOT_SHELL_DOCKER_HOST_PATHS= # only for a containerised backend with the host socket; `see=on-host` pairs
 OPENBOT_SHELL_DOCKER_NETWORK=none  # "none" (default) or "egress" — see the network section below
 OPENBOT_SHELL_DOCKER_EGRESS_NETWORK=openbot-egress # the internal network "egress" uses
 OPENBOT_SHELL_DOCKER_ALLOW_HOSTS=github.com,pypi.org # hosts the egress proxy may reach; default: common ones
@@ -600,9 +622,16 @@ This is a prototype (issue #449); the design note is
 Still shared or unaddressed:
 
 - **The kernel and the host Docker daemon.** The container shares the host kernel, and anything that
-  can reach `dockerd` can start a privileged container. Run the backend on the host (as today) so the
-  Docker socket is not inside a container; mounting the host socket into the backend gives every bot
-  host control and is **not** supported here.
+  can reach `dockerd` can start a privileged container. On the shipped setup the backend runs on the
+  host, so the socket is not inside a container at all. Mounting the host socket into a containerised
+  backend — what [`compose.shell-optin.yaml`](#backend-in-docker) does — gives every bot host control,
+  which is why that file is opt-in, separate and **not** part of `compose.yaml`, and why the sandbox
+  confines nothing once it is in play: the socket *is* the host.
+- **The workspace path the daemon resolves, when the backend is in a container.** A bind mount's source
+  is resolved on the *host*, so a containerised backend given the host socket must be told how its
+  `/workspace` lines up with the host's (`OPENBOT_SHELL_DOCKER_HOST_PATHS`). With a mapping set, a
+  workspace path no pair covers is **refused**; with the socket mounted and no mapping configured at
+  all, OpenBot refuses to *start* rather than run commands against a path the operator did not choose.
 - **Resources, except disk.** CPU, memory and process count are bounded as of #451 (see the limits
   above), and a container unused past `OPENBOT_SHELL_DOCKER_IDLE_TIMEOUT` is swept away. **Disk is
   not** — the workspace is a bind mount that grows with the host filesystem.
@@ -952,6 +981,7 @@ as `model_settings.reasoning_effort`). It applies to OpenAI, xAI, OpenRouter and
 | `OPENBOT_SHELL_DOCKER_IMAGE` | `ghcr.io/regnull/openbot-shell:latest` | Image for those containers; needs `bash` and `setsid`. Empty means the shipped default. The default image ([`docker/shell-sandbox.Dockerfile`](docker/shell-sandbox.Dockerfile), 284 MB arm64 / 259 MB x64) adds `git`, `gh`, `curl`, `patch` and `rg` so the demo walkthrough works inside a sandbox. |
 | `OPENBOT_SHELL_DOCKER_UID`, `OPENBOT_SHELL_DOCKER_GID` | the server's | User/group the container runs the command as, so files it writes into the shared workspace keep the operator's ownership. |
 | `OPENBOT_SHELL_DOCKER_HIDDEN_FILES` | `secret.key,mcp_token.key,.env` | Comma-separated workspace files to mask inside the container (mounted from `/dev/null`; an existing path only). The server's state directory and its own key files (`SECRET_KEY_FILE`, `MCP_TOKEN_KEY_FILE`) are masked automatically when they land inside the mount. |
+| `OPENBOT_SHELL_DOCKER_HOST_PATHS` | *(empty)* | How the paths *this* process sees line up with the paths the Docker daemon sees, as `seen=on-host` pairs. Only needed by a backend that is itself in a container holding the host socket ([`compose.shell-optin.yaml`](#backend-in-docker)): the daemon resolves a bind mount's source on the host, so without a mapping it would mount the host's `/workspace`. With a mapping set, a workspace path no pair covers is refused; with the socket mounted and no mapping at all, the server refuses to start. Empty means "the daemon sees the same paths I do". Environment only. |
 | `OPENBOT_SHELL_DOCKER_NETWORK` | `none` | `none` (no route out) or `egress` (an *internal* network plus an allowlisting proxy). Anything else is refused at startup. Environment only. See [Network policy](#network-policy). |
 | `OPENBOT_SHELL_DOCKER_EGRESS_NETWORK` | `openbot-egress` | The `--internal` Docker network `egress` uses. Create it with `docker network create --internal openbot-egress`; a missing or non-internal network is refused. |
 | `OPENBOT_SHELL_DOCKER_ALLOW_HOSTS` | a built-in list | Comma-separated hosts the egress proxy may reach (an entry also allows its subdomains). Empty means the built-in list of what a checkout or install needs (GitHub, PyPI, npm, Debian mirrors). |

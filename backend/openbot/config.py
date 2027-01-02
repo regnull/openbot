@@ -116,6 +116,14 @@ class ShellDockerConfig:
     # because it is a value a container reads rather than something that changes how one is built.
     git_identity: str = ""
 
+    # How this server's paths map onto the Docker host's, longest prefix first: `(path-here,
+    # path-on-the-host)` pairs (#145, design note section 6). Only a backend *in a container* with the
+    # host's Docker socket needs it, because the daemon resolves a bind mount's source on the host.
+    # Empty means "no translation". It is part of the plan's digest (`_pool`), because it decides the
+    # mount source `docker run` is given: changing the map must remake a container made under the old
+    # one, or a command would run with the old mount while the operator believes the new one applies.
+    host_paths: tuple[tuple[str, str], ...] = ()
+
 
 def _default_uid() -> str:
     # os.getuid/os.getgid are POSIX only. On Windows there is no id to pass, so commands run as the
@@ -138,6 +146,73 @@ def _network_mode(raw: str) -> str:
     if mode == "egress":
         return "egress"
     raise ValueError(f"OPENBOT_SHELL_DOCKER_NETWORK must be 'none' or 'egress', not {raw!r}")
+
+
+# Where Docker listens, and the files Docker leaves in a container's filesystem. Both only ever
+# *tighten* the sandbox: they turn the mode off with a refusal when a containerised backend could
+# reach this socket without knowing how its paths map onto the host (see
+# `Settings._shell_docker_in_a_container_needs_a_host_path_map`).
+DOCKER_SOCKET_PATH = "/var/run/docker.sock"
+CONTAINER_MARKER_FILES = ("/.dockerenv", "/run/.containerenv")
+
+
+def in_container() -> bool:
+    """Whether this process runs inside a container, decided by the marker files Docker leaves in a
+    container's filesystem rather than by an environment variable.
+
+    The marker is what the runtime itself writes, so it cannot drift from how the server was started —
+    an `OPENBOT_IN_CONTAINER=1` would be one more thing to keep in step, and the answer would be wrong
+    exactly when it matters. Tests stub this, because the machine running them is not the container."""
+    return any(os.path.exists(path) for path in CONTAINER_MARKER_FILES)
+
+
+def docker_endpoint_reachable() -> bool:
+    """Whether a Docker daemon is usable from here — the thing that makes the host path question
+    (`Settings._shell_docker_in_a_container_needs_a_host_path_map`) live.
+
+    `DOCKER_HOST` decides first when it is set: a `unix://`/`npipe://` endpoint is reachable when that
+    socket exists, and a `tcp://`/`http://` one is a remote daemon, reachable by definition. Nothing
+    else set means the default `/var/run/docker.sock`, which is what the socket-mounting override
+    provides."""
+    raw = (os.environ.get("DOCKER_HOST") or "").strip()
+    for prefix in ("unix://", "npipe://"):
+        if raw.startswith(prefix):
+            return os.path.exists(raw[len(prefix):])
+    if raw.startswith(("tcp://", "http://", "https://")):
+        return True
+    return os.path.exists(DOCKER_SOCKET_PATH)
+
+
+def host_path_map(raw: list[str]) -> tuple[tuple[str, str], ...]:
+    """Parse `OPENBOT_SHELL_DOCKER_HOST_PATHS`: `seen=on-the-host` path pairs, comma-separated.
+
+    Each pair says "what this server sees as *seen* is *on-the-host*" — the translation from the paths
+    this process names to the paths `dockerd` resolves a bind mount against. This is what a backend
+    **in a container** needs before it can be given the host socket (design note section 6): the daemon
+    resolves `-v <source>` on the *host*, so without it the daemon would mount the host's own
+    `/workspace` rather than the workspace OpenBot serves. Empty means "no translation", i.e. this
+    server is the Docker host itself, or shares the host's paths.
+
+    Both sides must be absolute. Docker resolves a relative mount source against *its own* working
+    directory, so a relative mapping would translate into something this file cannot predict — refused
+    at startup (a plain `ValueError` here, raised through the pydantic validator) rather than turning
+    into a mount nobody can explain."""
+    pairs: list[tuple[str, str]] = []
+    for entry in raw:
+        seen, sep, on_host = entry.partition("=")
+        seen, on_host = seen.strip(), on_host.strip()
+        if not sep or not seen or not on_host:
+            raise ValueError(
+                "OPENBOT_SHELL_DOCKER_HOST_PATHS entries must be `path-this-server-sees="
+                f"same-path-on-the-docker-host` pairs, not {entry!r}")
+        if not (os.path.isabs(seen) and os.path.isabs(on_host)):
+            raise ValueError(
+                f"OPENBOT_SHELL_DOCKER_HOST_PATHS entry {entry!r} must give absolute paths on both "
+                "sides: Docker resolves a relative mount source against its own working directory")
+        pair = (str(Path(seen)), str(Path(on_host)))
+        if pair not in pairs:
+            pairs.append(pair)
+    return tuple(pairs)
 
 
 # Shared regex for validating Telegram Bot API tokens (format: <bot_id>:<token>).
@@ -288,6 +363,18 @@ class Settings(BaseSettings):
     shell_docker_hidden_files: Annotated[list[str], NoDecode] = Field(
         default=["secret.key", "mcp_token.key", ".env"],
         validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_HIDDEN_FILES"))
+    # How this server's paths map onto the Docker host's, as `path-here=path-on-the-host` pairs
+    # (comma-separated). Only a backend **in a container** that has been given the host's Docker socket
+    # needs it: the daemon resolves a bind mount's source on the *host*, so without a mapping it would
+    # mount the host's own `/workspace` — not the directory this server serves — and would be handed a
+    # path the operator never meant to expose. With it, the workspace mount is translated before
+    # `docker run` sees it. Empty means "no translation": this server is the Docker host, or shares its
+    # paths. Env only, like the rest of this group, and it can only ever *tighten* the mode: a
+    # containerised server that can reach a Docker socket with no mapping is refused at startup
+    # (see the `_shell_docker_in_a_container_needs_a_host_path_map` validator), never silently mounted
+    # wrong.
+    shell_docker_host_paths: Annotated[list[str], NoDecode] = Field(
+        default=[], validation_alias=AliasChoices("OPENBOT_SHELL_DOCKER_HOST_PATHS"))
     # What the sandboxed commands may reach (#450). Empty or "none" (the default) is `--network none`:
     # no route out. "egress" attaches the container to an *internal* Docker network the operator
     # creates, so the kernel gives it no route to the host, the LAN, the router or OpenBot's own API,
@@ -368,7 +455,8 @@ class Settings(BaseSettings):
                                  owner=self.shell_docker_owner,
                                  github_token=(self.shell_docker_github_token.get_secret_value()
                                                if self.shell_docker_github_token is not None else ""),
-                                 git_identity=self.shell_docker_git_identity.strip())
+                                 git_identity=self.shell_docker_git_identity.strip(),
+                                 host_paths=host_path_map(self.shell_docker_host_paths))
 
     @property
     def shell_docker_owner(self) -> str:
@@ -457,6 +545,47 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return [p.strip() for p in v.split(",") if p.strip()]
         return v
+
+    @field_validator("shell_docker_host_paths", mode="before")
+    @classmethod
+    def _split_shell_docker_host_paths(cls, v):
+        """`OPENBOT_SHELL_DOCKER_HOST_PATHS` arrives as a CSV string in `.env`, like the other list
+        settings in this group. The pairs are parsed (and their absoluteness enforced) in
+        `host_path_map`, so the same rules apply whether the value came from the environment or a test
+        built the tuple by hand."""
+        if isinstance(v, str):
+            return [p.strip() for p in v.split(",") if p.strip()]
+        return v
+
+    @model_validator(mode="after")
+    def _shell_docker_in_a_container_needs_a_host_path_map(self):
+        """Refuse to start when this server runs in a container, can reach a Docker socket, and has no
+        host-path mapping (design note section 6).
+
+        The socket is what this check is about — exactly what the `compose.shell-optin.yaml` override
+        adds — and Docker resolves a bind mount's source on the *host*: with the socket mounted the
+        daemon would run the mount against its own `/workspace`, i.e. whatever the *host's* `/workspace`
+        happens to hold, while every agent believes the workspace is the one OpenBot serves. Every
+        subsequent `run_shell` would then read a path the operator never exposed, and the state files
+        this server masks would be masked at container paths that need not exist on the host at all.
+
+        Failing closed here — rather than at the first command — is what keeps the promise the rest of
+        the mode makes: a misconfiguration refuses, it never quietly runs somewhere else. The fix is
+        either to run the backend on the host (the recommended setup), or to say how the paths map
+        (`OPENBOT_SHELL_DOCKER_HOST_PATHS`, given by the override)."""
+        if not self.shell_docker:
+            return self
+        if host_path_map(self.shell_docker_host_paths):
+            return self
+        if in_container() and docker_endpoint_reachable():
+            raise ValueError(
+                "OPENBOT_SHELL_DOCKER is on, this server is running in a container and a Docker "
+                "daemon is reachable from it, but OPENBOT_SHELL_DOCKER_HOST_PATHS is empty: the daemon "
+                "resolves a bind mount's source on the *host*, so shell commands would run in the "
+                "host's paths instead of this server's. Either run the backend on the host, or set "
+                "OPENBOT_SHELL_DOCKER_HOST_PATHS to `path-this-server-sees=path-on-the-host` pairs "
+                "(compose.shell-optin.yaml does this for you).")
+        return self
 
     @field_validator("shell_docker_memory", mode="before")
     @classmethod

@@ -3035,3 +3035,155 @@ async def test_run_shell_still_hands_the_command_no_stdin(tmp_path, monkeypatch,
     await manager().patch(thread_id="t-1", workspace_root=ws, path=ws / "f",
                           patch_content=DIFF_456, dry_run=False, backup=False, strip_level=1)
     assert "-i" in seen["spawned"][-1], "the patch got no stdin to travel on"
+
+
+# --- the host-path map, for a backend in a container with the host's socket (#145, design section 6) --
+
+HOST_MAP = (("/workspace", "/srv/openbot/workspace"),)
+
+
+def test_to_host_without_a_map_is_the_identity(tmp_path):
+    """The host case, which is what every other test here builds: with no mapping configured there is
+    nothing to translate, and a path must reach `docker run` exactly as before."""
+    ws = tmp_path / "workspace"
+    config = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=())
+    assert sc.to_host(ws, config) == ws
+
+
+def test_to_host_translates_the_workspace_root_and_what_lies_under_it():
+    config = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=(),
+                               host_paths=HOST_MAP)
+    assert sc.to_host(Path("/workspace"), config) == Path("/srv/openbot/workspace")
+    assert sc.to_host(Path("/workspace/threads/one"), config) == \
+        Path("/srv/openbot/workspace/threads/one")
+
+
+def test_to_host_refuses_a_path_no_mapping_covers():
+    """With a map configured, "this path is on the host too" is not this server's assumption to make:
+    guessing would mount the operator's own directory — or, for a path that merely *starts* with a
+    mapped one (`/workspace-other` is a different directory from `/workspace`), mount the wrong file.
+    So it refuses, and the command fails closed."""
+    config = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=(),
+                               host_paths=HOST_MAP)
+    for uncovered in ("/workspace-other", "/workspace-other/sub", "/somewhere/else"):
+        with pytest.raises(sc.ShellContainerError, match=uncovered):
+            sc.to_host(Path(uncovered), config)
+
+
+def test_to_host_prefers_the_longest_matching_prefix():
+    config = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=(),
+                               host_paths=(("/workspace", "/srv/ws"), ("/workspace/root", "/data/root")))
+    assert sc.to_host(Path("/workspace/root/.openbot"), config) == Path("/data/root/.openbot")
+    assert sc.to_host(Path("/workspace/threads"), config) == Path("/srv/ws/threads")
+
+
+def test_the_plan_mounts_the_translated_host_path():
+    """The whole point of the map: the source handed to the daemon is the *host* path, because that is
+    the filesystem `dockerd` resolves it against."""
+    config = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=(),
+                               host_paths=HOST_MAP)
+    plan = sc.plan_container(config, "t-1", Path("/workspace"))
+    mounts = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-v"]
+    assert f"/srv/openbot/workspace:{sc.WORKSPACE}" in mounts
+    assert f"/workspace:{sc.WORKSPACE}" not in mounts, \
+        "the mount source was not translated, so the daemon would mount its own /workspace"
+
+
+def test_the_host_map_is_part_of_the_plan_so_a_change_remakes_the_container(tmp_path):
+    """A container's mount source is fixed by `docker run`. Changing the map must therefore change the
+    recorded signature, or a command would keep running against the old host path while the operator
+    believes the new one applies."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    plain = ShellDockerConfig(image="img:1", uid="1000", gid="1000", hidden_files=())
+    mapped = replace(plain, host_paths=HOST_MAP)
+    assert sc.plan_signature(plain, sc.plan_masks(plain, ws)) != \
+        sc.plan_signature(mapped, sc.plan_masks(plain, ws))
+    assert sc.plan_signature(mapped, sc.plan_masks(mapped, ws)) != \
+        sc.plan_signature(replace(mapped, host_paths=(("/workspace", "/other"),)),
+                          sc.plan_masks(mapped, ws))
+
+
+def test_shell_docker_host_paths_comes_from_the_environment_as_pairs(monkeypatch):
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HOST_PATHS",
+                       "/workspace=/srv/openbot/workspace, /data=/srv/openbot/data")
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None
+    assert config.host_paths == (("/workspace", "/srv/openbot/workspace"),
+                                 ("/data", "/srv/openbot/data"))
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HOST_PATHS", "")
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.host_paths == ()
+
+
+def test_a_relative_host_path_mapping_is_refused(monkeypatch):
+    """Docker resolves a relative mount source against *its own* working directory, so a relative
+    mapping translates into something the config cannot predict. Refused at startup."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HOST_PATHS", "workspace=./host-workspace")
+    with pytest.raises(ValidationError, match="absolute paths"):
+        Settings(_env_file=None)
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HOST_PATHS", "/workspace")
+    with pytest.raises(ValidationError, match="OPENBOT_SHELL_DOCKER_HOST_PATHS"):
+        Settings(_env_file=None)
+
+
+def test_a_containerised_backend_with_a_socket_and_no_map_is_refused(monkeypatch):
+    """Design section 6: the socket alone would make the daemon mount the *host's* /workspace. With no
+    mapping there is nothing that says how the two line up, so the server refuses to start rather than
+    run every command somewhere the operator did not choose."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HOST_PATHS", raising=False)
+    monkeypatch.setattr("openbot.config.in_container", lambda: True)
+    monkeypatch.setattr("openbot.config.docker_endpoint_reachable", lambda: True)
+    with pytest.raises(ValidationError, match="OPENBOT_SHELL_DOCKER_HOST_PATHS is empty"):
+        Settings(_env_file=None)
+
+
+def test_the_refusal_needs_both_a_container_and_a_reachable_daemon(monkeypatch):
+    """Neither half alone is a problem: a host backend resolves the paths itself, and a container with
+    no daemon simply has the mode fail closed per command (as it did before this feature)."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER_HOST_PATHS", raising=False)
+    monkeypatch.setattr("openbot.config.in_container", lambda: False)
+    monkeypatch.setattr("openbot.config.docker_endpoint_reachable", lambda: True)
+    assert Settings(_env_file=None).shell_docker_config is not None      # host backend: fine
+    monkeypatch.setattr("openbot.config.in_container", lambda: True)
+    monkeypatch.setattr("openbot.config.docker_endpoint_reachable", lambda: False)
+    assert Settings(_env_file=None).shell_docker_config is not None      # no daemon to reach: fine
+
+
+def test_a_map_lifts_the_refusal(monkeypatch):
+    """And the way out the error names: saying how the paths map makes the containerised setup valid."""
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER", "1")
+    monkeypatch.setenv("OPENBOT_SHELL_DOCKER_HOST_PATHS", "/workspace=/srv/openbot/workspace")
+    monkeypatch.setattr("openbot.config.in_container", lambda: True)
+    monkeypatch.setattr("openbot.config.docker_endpoint_reachable", lambda: True)
+    config = Settings(_env_file=None).shell_docker_config
+    assert config is not None and config.host_paths == HOST_MAP
+
+
+def test_the_refusal_does_not_apply_when_the_mode_is_off(monkeypatch):
+    monkeypatch.delenv("OPENBOT_SHELL_DOCKER", raising=False)
+    monkeypatch.setattr("openbot.config.in_container", lambda: True)
+    monkeypatch.setattr("openbot.config.docker_endpoint_reachable", lambda: True)
+    assert Settings(_env_file=None).shell_docker_config is None
+
+
+def test_docker_endpoint_reachable_honours_docker_host(tmp_path, monkeypatch):
+    """The endpoint the mode will really use decides, and `DOCKER_HOST` names it: a unix socket is
+    reachable when it exists, a TCP endpoint is a remote daemon and needs no local file, and with
+    nothing set the check is the default socket the override mounts."""
+    from openbot.config import DOCKER_SOCKET_PATH, docker_endpoint_reachable
+
+    sock = tmp_path / "docker.sock"
+    monkeypatch.setenv("DOCKER_HOST", f"unix://{sock}")
+    assert not docker_endpoint_reachable()
+    sock.touch()
+    assert docker_endpoint_reachable()
+    monkeypatch.setenv("DOCKER_HOST", "tcp://daemon.example:2375")
+    assert docker_endpoint_reachable()
+    monkeypatch.delenv("DOCKER_HOST")
+    assert docker_endpoint_reachable() == Path(DOCKER_SOCKET_PATH).exists()
+
